@@ -1,9 +1,11 @@
 preFlight Pre-Processor Scripts
 ================================
 
-Pre-processor scripts give you structured access to your sliced G-code
-before the preview renders. You can inspect and modify layers, moves,
-feedrates, temperatures, fan speeds, and more using Python.
+Preprocessing scripts run as a step of G-code generation. They give you
+structured access to the G-code as preFlight generates it: you can
+inspect and modify layers, moves, feedrates, temperatures, fan speeds,
+and more using Python. The time estimate, the statistics, the preview
+and the exported file are computed from the result.
 
 Security
 --------
@@ -153,6 +155,13 @@ GCode Object (gcode):
     gcode.settings["retract_length"]
     ... (all PrintConfig keys available)
 
+    Every value is a string. A setting that holds one value per extruder
+    is a list: numbers and enum names are comma-separated ("210,215"),
+    text values are semicolon-separated ("PLA;PETG"). The comment on each
+    setting in preFlight.py names its format. The first extruder's
+    temperature, for example:
+        int(gcode.settings.temperature.split(",")[0])
+
   Methods:
     gcode.get_line(line_id)     - read raw G-code line (1-based)
     gcode.rewrite(line_id, text, comment="")
@@ -290,7 +299,7 @@ preprocessing scripts.
     import preFlight
 
     def export(gcode: preFlight.ExportGCode):
-        with open(gcode.filename, "w") as f:
+        with open(gcode.filename, "w", encoding="utf-8", newline="") as f:
             f.writelines(gcode.data)
 
 ExportGCode Object (gcode):
@@ -300,11 +309,12 @@ ExportGCode Object (gcode):
                                   output filename format (read-only)
 
 Export notes:
-- export() runs synchronously in the application; a slow or hung
-  export blocks preFlight until it returns.
+- export() runs in the background: preFlight stays usable, the job's
+  Cancel button interrupts the script, and the preprocessing time
+  limit applies.
+- gcode.data is the same text a save to disk writes: thumbnails, the
+  settings block and the statistics are in it as comment lines.
 - Do not call sys.exit(); raise RuntimeError(...) to report failure.
-- A script file named like a standard-library module (os, json,
-  logging, ...) is rejected; rename it.
 
 IDE Setup (VS Code)
 -------------------
@@ -408,10 +418,12 @@ Version Checking
 If your script needs a specific preFlight version, check at the
 top of process() and bail out with a message if it's too old:
 
+    import re
     import preFlight
 
     def process(gcode: preFlight.GCode):
-        if tuple(int(x) for x in preFlight.version.split(".")) < (0, 9, 14):
+        # A pre-release version carries a suffix ("1.5.0-beta1"); compare the numeric part
+        if tuple(int(x) for x in re.sub(r'[^0-9.].*', '', preFlight.version).split(".")) < (0, 9, 14):
             print(f"[my_script] Requires preFlight 0.9.14+ (running {preFlight.version})")
             return
         # ... rest of script
@@ -429,12 +441,13 @@ written for in a comment within its first 20 lines:
 A script declaring a newer version than the build provides is not
 run and the slice reports why.
 
-Script file names: a preprocessing or export script cannot be named
-like a standard-library module (json.py, logging.py, os.py, ...).
-Such a script is refused with an error; rename it. The script's
+Script file names: a preprocessing or export script runs from its
+file, whatever it is called: platform.py or json.py runs as written
+and does not replace the standard-library module. The script's
 folder is appended to the end of the module search path, so helper
-modules beside the script are importable but cannot shadow the
-standard library either.
+modules beside the script are importable, but a helper named like a
+standard-library or installed module is not used: the real module
+wins.
 
 Notes
 -----

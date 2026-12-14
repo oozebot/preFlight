@@ -7,6 +7,9 @@
 
 #include <time.h>
 
+#include <chrono>
+#include <thread>
+
 #include <boost/algorithm/string/predicate.hpp>
 #include <boost/nowide/cstdio.hpp>
 #include <boost/nowide/fstream.hpp>
@@ -524,12 +527,24 @@ const Snapshot &SnapshotDB::take_snapshot(const AppConfig &app_config, Snapshot:
         snapshot.vendor_configs.emplace_back(std::move(cfg));
     }
 
-    boost::filesystem::path snapshot_dir = snapshot_db_dir / snapshot.id;
+    // A snapshot's folder is its own: while a folder of the id exists, wait for the next second and take a new id, so
+    // the cleanup below only ever removes a folder this call made. Four tries, three waits.
+    boost::filesystem::path snapshot_dir;
+    for (int attempt = 0;; ++attempt)
+    {
+        snapshot_dir = snapshot_db_dir / snapshot.id;
+        if (boost::filesystem::create_directory(snapshot_dir))
+            break;
+        if (attempt == 3)
+            throw Luminary::RuntimeError("The snapshot folder " + snapshot_dir.string() + " already exists");
+        DBG_COUNT_LOAD("CONFIG_SNAPSHOT_WAITED_FOR_ID");
+        std::this_thread::sleep_for(std::chrono::seconds(1));
+        snapshot.time_captured = Luminary::Utils::get_current_time_utc();
+        snapshot.id = Luminary::Utils::iso_utc_timestamp(snapshot.time_captured);
+    }
 
     try
     {
-        boost::filesystem::create_directory(snapshot_dir);
-
         // Backup the presets.
         for (const char *subdir : snapshot_subdirs)
             copy_config_dir_single_level(data_dir / subdir, snapshot_dir / subdir);
@@ -539,7 +554,7 @@ const Snapshot &SnapshotDB::take_snapshot(const AppConfig &app_config, Snapshot:
     }
     catch (...)
     {
-        if (boost::filesystem::is_directory(snapshot_dir))
+        if (boost::system::error_code ec; boost::filesystem::is_directory(snapshot_dir, ec)) // must not throw here
         {
             try
             {

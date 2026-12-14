@@ -22,11 +22,13 @@ namespace DSKY
 {
 using namespace Luminary;
 
+#if defined(_WIN32) || defined(__WXGTK__)
 // DPI scaling helper shared by Windows and GTK
 static int GetScaledBorderWidth()
 {
     return std::max(1, wxGetApp().em_unit() / 10); // 1px at 100%, min 1px
 }
+#endif
 
 #ifdef _WIN32
 // DPI scaling helpers used only by Windows MSWWindowProc

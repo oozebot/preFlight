@@ -65,7 +65,6 @@ class TopBarItemsCtrl : public wxControl
     ::TextInput *m_search{nullptr};
 
     int m_btns_width{0};
-    bool m_collapsed_btns{false};
 
     std::function<void()> m_cb_settings_btn{nullptr};
 
@@ -104,7 +103,6 @@ private:
     wxFlexGridSizer *m_buttons_sizer;
     wxFlexGridSizer *m_sizer;
     ButtonWithPopup *m_menu_btn{nullptr};
-    ButtonWithPopup *m_workspace_btn{nullptr};
     Button *m_settings_btn{nullptr};
     std::vector<Button *> m_pageButtons;
     int m_selection{-1};

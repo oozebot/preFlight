@@ -21,6 +21,10 @@ class ComboBox : public wxWindowWithItems<TextInput, wxItemContainer>
     bool drop_down = false;
     bool text_off = false;
     bool m_readonly = false;
+    // The left icon stays whatever the selection (SetFixedIcon), instead of following the selected item's icon
+    bool fixed_icon = false;
+    // Whether the arrow keys and type-ahead move the selection (the default) or only RETURN and ESCAPE act
+    bool keyboard_selection = true;
 
 public:
     ComboBox(wxWindow *parent, wxWindowID id, const wxString &value = wxEmptyString,
@@ -48,6 +52,12 @@ public:
     int GetSelection() const override;
 
     void SetSelection(int n) override;
+
+    // A left icon that stays whatever the selection; the per-item icons are then drawn in the list only
+    void SetFixedIcon(const wxBitmapBundle &icon);
+
+    // While off, UP, DOWN, LEFT, RIGHT and typed characters change nothing; RETURN and ESCAPE still close the list
+    void SetKeyboardSelection(bool enable);
 
     virtual void Rescale() override;
 
@@ -96,4 +106,3 @@ private:
 
     DECLARE_EVENT_TABLE()
 };
-

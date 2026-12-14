@@ -87,7 +87,6 @@ void Slider::OnPaint(wxPaintEvent &event)
     const wxSize size = GetClientSize();
     const int trackHeight = GetScaledTrackHeight();
     const int thumbWidth = GetScaledThumbWidth();
-    const int thumbHeight = GetScaledThumbHeight();
     const int trackY = (size.y - trackHeight) / 2;
 
     // Track color - darker than background for visibility in both themes

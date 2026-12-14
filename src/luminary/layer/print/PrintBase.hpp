@@ -17,6 +17,8 @@
 #include "luminary/model/scene/Model.hpp"
 #include "luminary/macro/placeholder/PlaceholderParser.hpp"
 #include "luminary/config/catalog/PrintConfig.hpp"
+// Step transitions are noted in the crash report's pipeline ring.
+#include "luminary/platform/crash/CrashReport.hpp"
 
 namespace Luminary
 {
@@ -579,6 +581,11 @@ public:
     // If filename_set is empty, than the path may be a file or directory. If it is a file, then the macro will not be processed.
     std::string output_filepath(const std::string &path, const std::string &filename_base = std::string()) const;
 
+    // The bed this print slices, carried by the crash report's pipeline notes and activity scopes. Set
+    // before the print is processed; 0 unless the plater sets it.
+    void set_bed_index(int bed) { m_bed_index = bed; }
+    int bed_index() const { return m_bed_index; }
+
 protected:
     friend class PrintObjectBase;
     friend class BackgroundSlicingProcess;
@@ -617,6 +624,7 @@ protected:
 
 private:
     std::atomic<CancelStatus> m_cancel_status;
+    int m_bed_index = 0;
 
     // Callback to be evoked to stop the background processing before a state is updated.
     cancel_callback_type                    m_cancel_callback = [](){};
@@ -649,14 +657,20 @@ public:
     }
 
 protected:
+    // Each real transition is noted in the crash report's pipeline ring. crash_step_name() is declared
+    // beside the step enum and found by argument-dependent lookup.
     bool set_started(PrintStepEnum step)
     {
-        return m_state.set_started(step, this->state_mutex(), [this]() { this->throw_if_canceled(); });
+        const bool started = m_state.set_started(step, this->state_mutex(), [this]() { this->throw_if_canceled(); });
+        if (started)
+            crash::note_pipeline(crash_step_name(step, false), this->bed_index(), 0);
+        return started;
     }
     PrintStateBase::TimeStamp set_done(PrintStepEnum step)
     {
         std::pair<PrintStateBase::TimeStamp, bool> status = m_state.set_done(step, this->state_mutex(),
                                                                              [this]() { this->throw_if_canceled(); });
+        crash::note_pipeline(crash_step_name(step, true), this->bed_index(), 0);
         if (status.second)
             this->status_update_warnings(static_cast<int>(step), PrintStateBase::WarningLevel::NON_CRITICAL,
                                          std::string());
@@ -858,16 +872,22 @@ protected:
     {
     }
 
+    // Each real transition is noted in the crash report's pipeline ring with the bed and the object's
+    // ObjectID. crash_step_name() is declared beside the step enum and found by argument-dependent lookup.
     bool set_started(PrintObjectStepEnum step)
     {
-        return m_state.set_started(step, PrintObjectBase::state_mutex(m_print),
-                                   [this]() { this->throw_if_canceled(); });
+        const bool started = m_state.set_started(step, PrintObjectBase::state_mutex(m_print),
+                                                 [this]() { this->throw_if_canceled(); });
+        if (started)
+            crash::note_pipeline(crash_step_name(step, false), m_print->bed_index(), this->model_object()->id().id);
+        return started;
     }
     PrintStateBase::TimeStamp set_done(PrintObjectStepEnum step)
     {
         std::pair<PrintStateBase::TimeStamp, bool> status = m_state.set_done(step,
                                                                              PrintObjectBase::state_mutex(m_print),
                                                                              [this]() { this->throw_if_canceled(); });
+        crash::note_pipeline(crash_step_name(step, true), m_print->bed_index(), this->model_object()->id().id);
         if (status.second)
             this->status_update_warnings(m_print, static_cast<int>(step), PrintStateBase::WarningLevel::NON_CRITICAL,
                                          std::string());

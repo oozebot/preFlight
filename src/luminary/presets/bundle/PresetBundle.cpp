@@ -8,6 +8,7 @@
 #include <cassert>
 
 #include "luminary/core/Prelude.hpp"
+#include "luminary/core/diagnostics/DebugCounters.hpp"
 #include "PresetBundle.hpp"
 #include "luminary/platform/paths/Paths.hpp"
 #include "luminary/platform/files/FileIO.hpp"
@@ -15,8 +16,12 @@
 #include "luminary/model/scene/Model.hpp"
 #include "luminary/core/format.hpp"
 #include "luminary/macro/custom_parameters/CustomParametersHandling.hpp"
+#include "luminary/config/bed_types/BedTypes.hpp"
+#include "luminary/config/nozzles/Nozzles.hpp"
+#include "luminary/presets/preset/ProfileIntake.hpp"
 
 #include <algorithm>
+#include <cstdlib>
 #include <set>
 #include <fstream>
 #include <unordered_set>
@@ -623,6 +628,74 @@ void PresetBundle::reset_extruder_filaments()
         this->extruders_filaments.emplace_back(ExtruderFilaments(&filaments, id, names[id]));
 }
 
+size_t PresetBundle::rename_cached_extruder_filament(const std::string &old_name, const std::string &new_name)
+{
+    size_t changed = 0;
+    // An empty name is what a slot naming nothing holds, and an unchanged name moves no slot
+    if (old_name.empty() || old_name == new_name)
+        return changed;
+    for (ExtruderFilaments &extr_filaments : extruders_filaments)
+        if (extr_filaments.m_cached_selected_name == old_name)
+        {
+            extr_filaments.m_cached_selected_name = new_name;
+            DBG_COUNT_LOAD("FILAMENT_RENAME_SLOTS_FOLLOWED");
+            ++changed;
+        }
+    for (std::string &parked : m_parked_extruder_filaments)
+        if (parked == old_name)
+        {
+            parked = new_name;
+            DBG_COUNT_LOAD("FILAMENT_RENAME_SLOTS_FOLLOWED");
+            ++changed;
+        }
+    return changed;
+}
+
+EditedFilamentAt PresetBundle::edited_filament_at(int extruder) const
+{
+    if (extruder < 0 || size_t(extruder) >= extruders_filaments.size())
+        return EditedFilamentAt::NoSuchExtruder;
+    // The same filament only for a slot that names one, and names both the selected and the edited preset
+    const std::string slot_name = extruders_filaments[size_t(extruder)].get_selected_preset_name();
+    if (!slot_name.empty() && slot_name == filaments.get_selected_preset_name() &&
+        slot_name == filaments.get_edited_preset().name)
+        return EditedFilamentAt::SameFilament;
+    return EditedFilamentAt::OtherFilament;
+}
+
+int PresetBundle::realign_edited_filament(int extruder)
+{
+    if (extruder < 0 || size_t(extruder) < extruders_filaments.size())
+        return extruder;
+    if (extruders_filaments.empty())
+        return -1;
+    DBG_COUNT_LOAD("FILAMENT_EDITED_EXTRUDER_REMOVED");
+    // A remaining extruder that holds the edited filament takes it with its unsaved edits
+    for (size_t slot = 0; slot < extruders_filaments.size(); ++slot)
+        if (edited_filament_at(int(slot)) == EditedFilamentAt::SameFilament)
+            return int(slot);
+    if (filaments.current_is_dirty())
+        DBG_COUNT_LOAD("FILAMENT_EDITS_DROPPED_WITH_EXTRUDER");
+    // The collection edits the first extruder's filament, visible or not, so the slice reads the settings of the
+    // filament the slot names
+    filaments.select_preset_by_name(extruders_filaments[0].get_selected_preset_name(), true, true);
+    return 0;
+}
+
+bool PresetBundle::cut_drops_filament_edits(int extruder, size_t slot_count) const
+{
+    // No cut, no extruder known, or an extruder the cut keeps: nothing is dropped
+    if (extruder < 0 || slot_count == 0 || slot_count >= extruders_filaments.size() || size_t(extruder) < slot_count)
+        return false;
+    if (!filaments.current_is_dirty())
+        return false;
+    // A remaining slot that names the edited filament takes it with its edits, as realign_edited_filament does
+    for (size_t slot = 0; slot < slot_count; ++slot)
+        if (edited_filament_at(int(slot)) == EditedFilamentAt::SameFilament)
+            return false;
+    return true;
+}
+
 const PresetCollection &PresetBundle::get_presets(Preset::Type type) const
 {
     assert(type >= Preset::TYPE_PRINT && type <= Preset::TYPE_PRINTER);
@@ -662,23 +735,85 @@ const std::string &PresetBundle::get_preset_name_by_alias_invisible(const Preset
     return presets.get_preset_name_by_alias_invisible(alias);
 }
 
+bool PresetBundle::revert_unselected_options(Preset::Type type, std::vector<std::string> unselected_options)
+{
+    PresetCollection &presets = get_presets(type);
+    bool restored = false;
+
+    // "extruders_count" names no option: for a printer the saved count comes back, and every returning extruder
+    // takes its saved values (a plain resize would repeat the first extruder's)
+    if (auto count_it = std::find(unselected_options.begin(), unselected_options.end(), "extruders_count");
+        count_it != unselected_options.end())
+    {
+        unselected_options.erase(count_it);
+        DynamicPrintConfig &edited = presets.get_edited_preset().config;
+        const DynamicPrintConfig &saved = presets.get_selected_preset().config;
+        const auto *edited_nozzles = edited.option<ConfigOptionFloats>("nozzle_diameter");
+        const auto *saved_nozzles = saved.option<ConfigOptionFloats>("nozzle_diameter");
+        if (type == Preset::TYPE_PRINTER && edited_nozzles != nullptr && saved_nozzles != nullptr &&
+            edited_nozzles->size() != saved_nozzles->size())
+        {
+            const size_t edited_count = edited_nozzles->size();
+            const size_t saved_count = saved_nozzles->size();
+            for (const std::string &key : print_config_def.extruder_option_keys())
+            {
+                if (key == "default_filament_profile")
+                    continue;
+                ConfigOption *edited_option = edited.option(key);
+                const ConfigOption *saved_option = saved.option(key);
+                if (edited_option == nullptr || saved_option == nullptr || !edited_option->is_vector() ||
+                    !saved_option->is_vector())
+                    continue;
+                auto *edited_vector = static_cast<ConfigOptionVectorBase *>(edited_option);
+                edited_vector->resize(saved_count, saved_option);
+                for (size_t i = edited_count; i < saved_count; ++i)
+                    edited_vector->set_at(saved_option, i, i);
+            }
+            DBG_COUNT_LOAD("PRESET_SAVE_EXTRUDER_COUNT_KEPT");
+            restored = true;
+        }
+    }
+
+    // A key naming no defined option is skipped, so the copy below cannot throw
+    for (auto it = unselected_options.begin(); it != unselected_options.end();)
+    {
+        if (presets.get_edited_preset().config.def()->get(PresetCollection::option_of_key(*it)) == nullptr)
+        {
+            DBG_COUNT_LOAD("PRESET_SAVE_UNDEFINED_OPTION_SKIPPED");
+            it = unselected_options.erase(it);
+        }
+        else
+            ++it;
+    }
+
+    // revert unselected options to the old values
+    if (!unselected_options.empty())
+        PresetCollection::apply_listed_options(presets.get_edited_preset().config, presets.get_selected_preset().config,
+                                               unselected_options);
+    return restored;
+}
+
 void PresetBundle::save_changes_for_preset(const std::string &new_name, Preset::Type type,
-                                           const std::vector<std::string> &unselected_options)
+                                           const std::vector<std::string> &unselected_options, size_t filament_extruder)
 {
     PresetCollection &presets = get_presets(type);
 
-    // if we want to save just some from selected options
-    if (!unselected_options.empty())
-    {
-        // revert unselected options to the old values
-        presets.get_edited_preset().config.apply_only(presets.get_selected_preset().config, unselected_options);
-    }
+    const bool restored = revert_unselected_options(type, unselected_options);
 
     if (type == Preset::TYPE_PRINTER)
         copy_bed_model_and_texture_if_needed(presets.get_edited_preset().config);
 
+    // The filament the collection edits and the filament of every slot, read before the save renames or
+    // rebuilds the slots
+    std::string edited_filament;
+    std::vector<std::string> slot_filaments;
     if (type == Preset::TYPE_FILAMENT)
+    {
+        edited_filament = filaments.get_selected_preset_name();
+        for (const ExtruderFilaments &extr_filaments : extruders_filaments)
+            slot_filaments.push_back(extr_filaments.get_selected_preset_name());
         cache_extruder_filaments_names();
+    }
     // Save the preset into Luminary::data_dir / presets / section_name / preset_name.ini
     if (presets.save_current_preset(new_name) && type == Preset::TYPE_FILAMENT)
         reset_extruder_filaments();
@@ -686,10 +821,19 @@ void PresetBundle::save_changes_for_preset(const std::string &new_name, Preset::
     // If saving the preset changes compatibility with other presets, keep the now incompatible dependent presets selected, however with a "red flag" icon showing that they are no more compatible.
     update_compatible(PresetSelectCompatibleType::Never);
 
+    // A restored extruder count gets one filament slot per nozzle again
+    if (restored)
+        update_multi_material_filament_presets();
+
+    // The saved filament goes on the slot of the extruder it was edited for, when that slot held it
     if (type == Preset::TYPE_FILAMENT)
     {
-        // synchronize the first filament presets.
-        set_filament_preset(0, filaments.get_selected_preset_name());
+        if (filament_extruder >= extruders_filaments.size())
+            DBG_COUNT_LOAD("PRESET_SAVE_FILAMENT_EXTRUDER_OUT_OF_RANGE");
+        else if (filament_extruder >= slot_filaments.size() || slot_filaments[filament_extruder] != edited_filament)
+            DBG_COUNT_LOAD("PRESET_SAVE_FILAMENT_NOT_ON_EXTRUDER");
+        else
+            set_filament_preset(filament_extruder, filaments.get_selected_preset_name());
     }
 }
 
@@ -717,7 +861,7 @@ bool PresetBundle::transfer_and_save(Preset::Type type, const std::string &prese
     const Preset *preset_from = presets.find_preset(preset_from_name, false, false);
     if (!preset_from)
         return false;
-    preset.config.apply_only(preset_from->config, options);
+    PresetCollection::apply_listed_options(preset.config, preset_from->config, options);
 
     if (type == Preset::TYPE_FILAMENT)
         cache_extruder_filaments_names();
@@ -893,6 +1037,11 @@ DynamicPrintConfig PresetBundle::full_fff_config() const
     out.apply(this->filaments.default_preset().config);
     out.apply(this->printers.get_edited_preset().config);
     out.apply(this->project_config);
+    // The installed bed type's name and Z offset. This config is rebuilt on every change, so it counts
+    // nothing; the console's loader counts.
+    resolve_bed_type_into(out, false);
+    // The nozzle list and each extruder's installed nozzle agree, counted by the loaders only, as above
+    normalize_nozzles_into(out);
 
     auto *nozzle_diameter = dynamic_cast<const ConfigOptionFloats *>(out.option("nozzle_diameter"));
     size_t num_extruders = nozzle_diameter->values.size();
@@ -938,7 +1087,9 @@ DynamicPrintConfig PresetBundle::full_fff_config() const
                 continue;
             // Get a destination option.
             ConfigOption *opt_dst = out.option(key, false);
-            if (opt_dst->is_scalar() || PresetCollection::is_independent_from_extruder_number_option(key))
+            // The filament script list is one list for the print, taken from the first extruder's filament. Every
+            // other list, the ramming parameters included, holds one entry per extruder from that extruder's filament.
+            if (opt_dst->is_scalar() || key == "preprocessing_scripts_filament")
             {
                 // Get an option, do not create if it does not exist.
                 const ConfigOption *opt_src = filament_configs.front()->option(key);
@@ -1015,6 +1166,9 @@ ConfigSubstitutions PresetBundle::load_config_file(const std::string &path,
                                                    ForwardCompatibilitySubstitutionRule compatibility_rule,
                                                    size_t *capped_extruders)
 {
+    // A config bundle never reaches load_config_file_config, so what an earlier load left is dropped here
+    m_bed_type_installed_by_file.reset();
+    tmp_installed_presets.clear();
     if (capped_extruders != nullptr)
         *capped_extruders = 0;
     if (is_gcode_file(path))
@@ -1027,11 +1181,17 @@ ConfigSubstitutions PresetBundle::load_config_file(const std::string &path,
                                bgcode::core::EResult::Success;
         fclose(file);
 
+        // Loaded on its own first, so the composite upgrades see only the keys the file carries, then
+        // laid over the full defaults.
+        DynamicPrintConfig loaded;
+        ConfigSubstitutions config_substitutions = is_binary
+                                                       ? loaded.load_from_binary_gcode_file(path, compatibility_rule)
+                                                       : loaded.load_from_gcode_file(path, compatibility_rule);
         DynamicPrintConfig config;
         config.apply(FullPrintConfig::defaults());
-        ConfigSubstitutions config_substitutions = is_binary
-                                                       ? config.load_from_binary_gcode_file(path, compatibility_rule)
-                                                       : config.load_from_gcode_file(path, compatibility_rule);
+        config.apply(loaded);
+        // A file with no build plate list leaves the plates of the printer it is laid over as they are
+        this->printers.keep_bed_types_of_named_preset(config);
         if (const size_t capped = Preset::normalize(config); capped_extruders != nullptr)
             *capped_extruders = capped;
         load_config_file_config(path, true, std::move(config));
@@ -1075,10 +1235,15 @@ ConfigSubstitutions PresetBundle::load_config_file(const std::string &path,
                                          ". This is an application config file.");
         case CONFIG_FILE_TYPE_CONFIG:
         {
-            // Initialize a config from full defaults.
+            // Loaded on its own first, so the composite upgrades see only the keys the file carries,
+            // then laid over the full defaults.
+            DynamicPrintConfig loaded;
+            config_substitutions = loaded.load(tree, compatibility_rule);
             DynamicPrintConfig config;
             config.apply(FullPrintConfig::defaults());
-            config_substitutions = config.load(tree, compatibility_rule);
+            config.apply(loaded);
+            // A file with no build plate list leaves the plates of the printer it is laid over as they are
+            this->printers.keep_bed_types_of_named_preset(config);
             if (const size_t capped = Preset::normalize(config); capped_extruders != nullptr)
                 *capped_extruders = capped;
             load_config_file_config(path, true, std::move(config));
@@ -1098,12 +1263,159 @@ ConfigSubstitutions PresetBundle::load_config_file(const std::string &path,
     return ConfigSubstitutions{};
 }
 
+// A project carries its printer's nozzle list and the identity of the nozzle installed on each
+// extruder. The project's entries whose identity the matched printer preset's list lacks are appended
+// to it, in the project's order. Both copies take the union. The edited copy keeps the project's
+// installed identities; the saved copy takes them only on an extruder whose diameter and high-flow
+// flag are the edited copy's, so it never holds an identity its own facts do not have. Neither the
+// list nor a nozzle the project installed on the same facts shows as a modification of the printer,
+// and both copies keep them until the profile is next saved.
+static void merge_project_nozzles(PresetCollection &printers, const DynamicPrintConfig &project)
+{
+    const ConfigOptionStrings *project_records = project.option<ConfigOptionStrings>("nozzles");
+    if (project_records == nullptr || printers.get_selected_idx() == size_t(-1))
+        return;
+    Preset &saved = printers.get_selected_preset();
+    Preset &edited = printers.get_edited_preset();
+    if (!saved.config.has("nozzle_diameter") || !edited.config.has("nozzle_diameter"))
+        return;
+
+    const ConfigOptionStrings *preset_records = saved.config.option<ConfigOptionStrings>("nozzles");
+    std::vector<Nozzle> merged =
+        parse_nozzles(preset_records != nullptr ? preset_records->values : std::vector<std::string>()).nozzles;
+    NozzleList from_project = parse_nozzles(project_records->values);
+    for (Nozzle &entry : from_project.nozzles)
+    {
+        if (find_nozzle(merged, entry.diameter, entry.high_flow, entry.hardened, entry.identifier) != nullptr)
+            continue;
+        if (merged.size() >= kMaxNozzles)
+            break;
+        merged.push_back(std::move(entry));
+    }
+
+    // An extruder whose identity the union lacks gets its entry here
+    edited.config.option<ConfigOptionStrings>("nozzles", true)->values = serialize_nozzles(merged);
+    std::vector<Nozzle> list;
+    normalize_nozzles_into(edited.config, &list);
+    std::vector<std::string> records = serialize_nozzles(list);
+    edited.config.option<ConfigOptionStrings>("nozzles", true)->values = records;
+    saved.config.option<ConfigOptionStrings>("nozzles", true)->values = std::move(records);
+
+    const std::vector<double> &saved_diameters = saved.config.option<ConfigOptionFloats>("nozzle_diameter")->values;
+    const std::vector<double> &edited_diameters = edited.config.option<ConfigOptionFloats>("nozzle_diameter")->values;
+    const ConfigOptionBools *saved_high_flow = saved.config.option<ConfigOptionBools>("nozzle_high_flow");
+    const ConfigOptionBools *edited_high_flow = edited.config.option<ConfigOptionBools>("nozzle_high_flow");
+    // Read as the engine reads a per-extruder flag: a short vector repeats its first value
+    auto high_flow_at = [](const ConfigOptionBools *flags, size_t i)
+    {
+        return flags != nullptr && !flags->values.empty() && flags->get_at(i);
+    };
+    const std::vector<std::string> &edited_identifiers =
+        edited.config.option<ConfigOptionStrings>("nozzle", true)->values;
+    const std::vector<unsigned char> &edited_hardened =
+        edited.config.option<ConfigOptionBools>("nozzle_hardened", true)->values;
+    std::vector<std::string> &saved_identifiers = saved.config.option<ConfigOptionStrings>("nozzle", true)->values;
+    std::vector<unsigned char> &saved_hardened = saved.config.option<ConfigOptionBools>("nozzle_hardened", true)->values;
+    const size_t extruders = std::min({saved_diameters.size(), edited_diameters.size(), edited_identifiers.size(),
+                                       edited_hardened.size(), saved_identifiers.size(), saved_hardened.size()});
+    for (size_t i = 0; i < extruders; ++i)
+        if (std::abs(saved_diameters[i] - edited_diameters[i]) <= kNozzleDiameterTolerance &&
+            high_flow_at(saved_high_flow, i) == high_flow_at(edited_high_flow, i))
+        {
+            saved_identifiers[i] = edited_identifiers[i];
+            saved_hardened[i] = edited_hardened[i];
+        }
+    printers.update_dirty();
+}
+
+// A project carries its printer's build plate list and the name of the installed plate. The matched
+// printer preset keeps every entry it has, in its order, with its own spelling and Z offset: a plate's
+// offset is a calibration of this printer, so opening a project never changes it. The project's
+// entries whose names the printer lacks follow in the project's order with the project's offsets, up
+// to the list limit. Both copies take the merged list and the project's installed plate: the modified
+// flag compares the two copies whole, so they must agree for neither to show as a modification of the
+// printer. A project with no list changes nothing.
+// Returns, without the file's name, the plate the project installed when it is not the plate the Build
+// plate row showed for that printer before the load: shown_plate when the load ends on shown_printer, the
+// printer that was selected, and the stored copy's plate for any other. A printer the load made visible
+// returns nothing: nobody chose or saw its plate.
+static std::optional<BedTypeInstalledByFile> merge_project_bed_types(PresetCollection &printers,
+                                                                     const DynamicPrintConfig &project,
+                                                                     const std::string &shown_printer,
+                                                                     const std::string &shown_plate, bool made_visible)
+{
+    if (!has_bed_type_list(project) || printers.get_selected_idx() == size_t(-1))
+        return std::nullopt;
+    const ConfigOptionStrings *project_records = project.option<ConfigOptionStrings>("bed_types");
+    Preset &saved = printers.get_selected_preset();
+    Preset &edited = printers.get_edited_preset();
+
+    const ConfigOptionStrings *preset_records = saved.config.option<ConfigOptionStrings>("bed_types");
+    const std::vector<BedType> from_preset =
+        parse_bed_types(preset_records != nullptr ? preset_records->values : std::vector<std::string>()).types;
+    // The plate the Build plate row showed for this printer before the load. The stored copy has not changed yet: the
+    // load writes a file's keys into the edited copy only.
+    std::string shown = shown_plate;
+    if (saved.name != shown_printer)
+    {
+        const ConfigOptionString *preset_installed = saved.config.option<ConfigOptionString>("bed_type");
+        const std::string_view preset_name = preset_installed != nullptr ? std::string_view(preset_installed->value)
+                                                                         : std::string_view();
+        shown = resolve_bed_type(from_preset, preset_name, nullptr).name;
+    }
+    const std::vector<BedType> from_project = parse_bed_types(project_records->values).types;
+
+    // find_bed_type matches a name as the list keys it: trimmed, ignoring ASCII case. A plate the printer
+    // already has keeps the printer's offset, and a different offset in the project is counted and dropped
+    std::vector<BedType> merged = from_preset;
+    for (const BedType &entry : from_preset)
+    {
+        const BedType *same = find_bed_type(from_project, entry.name);
+        if (same != nullptr && same->z_offset != entry.z_offset)
+            DBG_COUNT_LOAD("BED_TYPE_PRINTER_OFFSET_KEPT");
+    }
+    for (const BedType &entry : from_project)
+    {
+        if (find_bed_type(merged, entry.name) != nullptr)
+            continue;
+        if (merged.size() >= kMaxBedTypes)
+            break;
+        merged.push_back(entry);
+    }
+
+    const ConfigOptionString *project_installed = project.option<ConfigOptionString>("bed_type");
+    const std::string_view project_name = project_installed != nullptr ? std::string_view(project_installed->value)
+                                                                       : std::string_view();
+    const BedType installed = resolve_bed_type(merged, project_name, nullptr);
+    std::vector<std::string> records = serialize_bed_types(merged);
+    edited.config.option<ConfigOptionStrings>("bed_types", true)->values = records;
+    saved.config.option<ConfigOptionStrings>("bed_types", true)->values = std::move(records);
+    edited.config.option<ConfigOptionString>("bed_type", true)->value = installed.name;
+    saved.config.option<ConfigOptionString>("bed_type", true)->value = installed.name;
+    printers.update_dirty();
+
+    if (made_visible || bed_type_names_equal(installed.name, shown))
+        return std::nullopt;
+    DBG_COUNT_LOAD("BED_TYPE_INSTALLED_BY_FILE");
+    BedTypeInstalledByFile record;
+    record.printer = saved.name;
+    record.installed = installed;
+    record.replaced = shown;
+    return record;
+}
+
+std::optional<BedTypeInstalledByFile> PresetBundle::take_bed_type_installed_by_file()
+{
+    return std::exchange(m_bed_type_installed_by_file, std::nullopt);
+}
+
 // Load a config file from a boost property_tree. This is a private method called from load_config_file.
 // is_external == false on if called from ConfigWizard
 void PresetBundle::load_config_file_config(const std::string &name_or_path, bool is_external,
                                            DynamicPrintConfig &&config)
 {
     tmp_installed_presets.clear();
+    m_bed_type_installed_by_file.reset();
 
     // The "compatible_printers" field should not have been exported into a config.ini or a G-code anyway,
     // but some legacy versions did.
@@ -1146,6 +1458,7 @@ void PresetBundle::load_config_file_config(const std::string &name_or_path, bool
     // First load the print and printer presets.
 
     std::set<std::string> &tmp_installed_presets_ref = tmp_installed_presets;
+    // Returns whether the load made a preset visible that the user did not have on screen
     auto load_preset = [&config, &inherits, &inherits_values, &compatible_printers_condition,
                         &compatible_printers_condition_values, &compatible_prints_condition,
                         &compatible_prints_condition_values, is_external, &name, &name_or_path,
@@ -1162,14 +1475,38 @@ void PresetBundle::load_config_file_config(const std::string &name_or_path, bool
                                                                      config);
             if (ext_preset.is_installed)
                 tmp_installed_presets_ref.emplace(ext_preset.preset->name);
+            return ext_preset.is_installed;
         }
-        else
-            presets.load_preset(presets.path_from_name(name), name, config).save();
+        presets.load_preset(presets.path_from_name(name), name, config).save();
+        return false;
     };
 
     {
         load_preset(this->prints, 0, "print_settings_id");
-        load_preset(this->printers, num_extruders + 1, "printer_settings_id");
+        // The plate the Build plate row shows before the printer's load, which rebuilds the selected printer's
+        // edited copy from its stored one
+        const std::string shown_printer = this->printers.get_selected_preset_name();
+        std::string shown_plate;
+        if (!shown_printer.empty())
+        {
+            const DynamicPrintConfig &shown = this->printers.get_edited_preset().config;
+            const ConfigOptionStrings *shown_records = shown.option<ConfigOptionStrings>("bed_types");
+            const ConfigOptionString *shown_installed = shown.option<ConfigOptionString>("bed_type");
+            const BedTypeList shown_list = parse_bed_types(shown_records != nullptr ? shown_records->values
+                                                                                    : std::vector<std::string>());
+            const std::string_view shown_name = shown_installed != nullptr ? std::string_view(shown_installed->value)
+                                                                           : std::string_view();
+            shown_plate = resolve_bed_type(shown_list.types, shown_name, nullptr).name;
+        }
+        const bool printer_made_visible = load_preset(this->printers, num_extruders + 1, "printer_settings_id");
+        if (is_external)
+        {
+            merge_project_nozzles(this->printers, config);
+            m_bed_type_installed_by_file = merge_project_bed_types(this->printers, config, shown_printer, shown_plate,
+                                                                   printer_made_visible);
+            if (m_bed_type_installed_by_file)
+                m_bed_type_installed_by_file->file = name;
+        }
 
         // 3) Now load the filaments. If there are multiple filament presets, split them and load them.
         auto old_filament_profile_names = config.option<ConfigOptionStrings>("filament_settings_id", true);
@@ -1686,13 +2023,34 @@ std::pair<PresetsConfigSubstitutions, size_t> PresetBundle::load_configbundle(
                 }
                 else if (boost::starts_with(kvp.first, "filament"))
                 {
-                    int idx = 0;
-                    if (kvp.first == "filament" || sscanf(kvp.first.c_str(), "filament_%d", &idx) == 1)
+                    // "filament" names the first extruder's filament and "filament_<n>" the filament of extruder n,
+                    // counted from 0. An index below 0 or at or past the extruder limit is skipped, so the list is
+                    // never written before its start or grown without bound.
+                    long idx = -1;
+                    if (kvp.first == "filament")
+                        idx = 0;
+                    else if (boost::starts_with(kvp.first, "filament_"))
                     {
-                        if (int(active_filaments.size()) <= idx)
-                            active_filaments.resize(idx + 1, std::string());
-                        active_filaments[idx] = kvp.second.data();
+                        const char *digits = kvp.first.c_str() + 9;
+                        char *end = nullptr;
+                        const long parsed = std::strtol(digits, &end, 10);
+                        if (end == digits)
+                            continue;
+                        idx = parsed;
                     }
+                    else
+                        continue;
+                    if (idx < 0 || idx >= long(MAX_EXTRUDERS))
+                    {
+                        DBG_COUNT_LOAD("CONFIG_BUNDLE_FILAMENT_INDEX_REFUSED");
+                        BOOST_LOG_TRIVIAL(error) << "Config bundle import: CONFIG_BUNDLE_FILAMENT_INDEX_REFUSED reason="
+                                                 << (idx < 0 ? "below_zero" : "past_extruder_limit")
+                                                 << " key=" << kvp.first << " file=\"" << path << "\"";
+                        continue;
+                    }
+                    if (active_filaments.size() <= size_t(idx))
+                        active_filaments.resize(size_t(idx) + 1, std::string());
+                    active_filaments[size_t(idx)] = kvp.second.data();
                 }
                 else if (kvp.first == "printer")
                 {
@@ -1724,6 +2082,21 @@ std::pair<PresetsConfigSubstitutions, size_t> PresetBundle::load_configbundle(
         else
             // Ignore an unknown section.
             continue;
+        // A saved profile's file is named after its section, so a section whose name is not its own cleaned form is
+        // skipped: a path separator or a drive would put the file outside the profile folder, and a device name would
+        // open the device instead of a file
+        if (flags.has(LoadConfigBundleAttribute::SaveImported) && (presets != nullptr || ph_printers != nullptr))
+        {
+            const std::string &name = presets != nullptr ? preset_name : ph_printer_name;
+            if (name.empty() || clean_profile_name(name).name != name)
+            {
+                DBG_COUNT_LOAD("CONFIG_BUNDLE_NAME_REFUSED");
+                BOOST_LOG_TRIVIAL(error) << "Config bundle import: CONFIG_BUNDLE_NAME_REFUSED reason="
+                                         << (name.empty() ? "empty" : "not_clean") << " section=\"" << section.first
+                                         << "\" file=\"" << path << "\"";
+                continue;
+            }
+        }
         if (presets != nullptr)
         {
             // Load the print, filament or printer preset.
@@ -1737,6 +2110,7 @@ std::pair<PresetsConfigSubstitutions, size_t> PresetBundle::load_configbundle(
                     [&section, &alias_name, &renamed_from, &substitution_context, &path](DynamicPrintConfig &config)
                 {
                     substitution_context.substitutions.clear();
+                    substitution_context.quiet.clear();
                     for (auto &kvp : section.second)
                     {
                         if (kvp.first == "alias")
@@ -1755,21 +2129,20 @@ std::pair<PresetsConfigSubstitutions, size_t> PresetBundle::load_configbundle(
                         config.set_deserialize(kvp.first, kvp.second.data(), substitution_context);
                     }
                 };
+                // The section is parsed on its own and given the composite upgrades on the keys it
+                // carries, then laid over the defaults.
+                DynamicPrintConfig config_src;
+                parse_config_section(config_src);
+                PrintConfigDef::handle_legacy_composite(config_src);
                 if (presets == &this->printers)
-                {
                     // Select the default config based on the printer_technology field extracted from kvp.
-                    DynamicPrintConfig config_src;
-                    parse_config_section(config_src);
                     default_config = &presets->default_preset_for(config_src).config;
-                    config = *default_config;
-                    config.apply(config_src);
-                }
                 else
-                {
                     default_config = &presets->default_preset().config;
-                    config = *default_config;
-                    parse_config_section(config);
-                }
+                config = *default_config;
+                config.apply(config_src);
+                // The section is not read through a load, so the load's whole-config hold is called here
+                PrintConfigDef::hold_loaded_config(config, substitution_context);
             }
             catch (const ConfigurationError &e)
             {
@@ -1913,6 +2286,7 @@ std::pair<PresetsConfigSubstitutions, size_t> PresetBundle::load_configbundle(
             DynamicPrintConfig config = default_config;
 
             substitution_context.substitutions.clear();
+            substitution_context.quiet.clear();
             try
             {
                 for (auto &kvp : section.second)
@@ -2165,7 +2539,7 @@ void PresetBundle::export_configbundle(
                 continue;
             c << std::endl << "[" << presets->section_name() << ":" << preset.name << "]" << std::endl;
             for (const std::string &opt_key : preset.config.keys())
-                c << opt_key << " = " << preset.config.opt_serialize(opt_key) << std::endl;
+                c << opt_key << " = " << preset.config.opt_saved_text(opt_key) << std::endl;
         }
     }
 

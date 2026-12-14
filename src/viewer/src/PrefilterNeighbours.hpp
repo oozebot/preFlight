@@ -16,6 +16,12 @@ namespace libvgcode
 // Bits of PrefilterNeighbourData::flags
 static constexpr uint8_t PREFILTER_FLAG_WALL = 1;  // the vertex starts or ends a wall segment
 static constexpr uint8_t PREFILTER_FLAG_FOUND = 2; // an adjacent wall segment found a bead above or below it
+// A wall of the same layer lies beside the wall segment that ends at the vertex, on its right or on its left
+static constexpr uint8_t PREFILTER_FLAG_COVERED_RIGHT = 4;
+static constexpr uint8_t PREFILTER_FLAG_COVERED_LEFT = 8;
+// The wall segment that ends at the vertex took a bead that does not continue its surface (counted in
+// unmatched_segments), so its offset is not the step to its own next layer
+static constexpr uint8_t PREFILTER_FLAG_UNMATCHED = 16;
 
 // Bits of compute_prefilter_open_sides' result: the sides of a wall segment that no other wall segment of its layer
 // occupies
@@ -65,7 +71,7 @@ struct PrefilterNeighbourData
 {
     std::vector<float> offset_x; // mm, XY offset from the vertex to the bead above
     std::vector<float> offset_y;
-    std::vector<uint8_t> flags; // PREFILTER_FLAG_WALL, PREFILTER_FLAG_FOUND
+    std::vector<uint8_t> flags; // the PREFILTER_FLAG bits
     size_t wall_vertices{0};
     size_t found_vertices{0};
     // Lines marked as wall segments that were left out for a non-finite or out-of-range attribute
@@ -93,7 +99,8 @@ struct PrefilterNeighbourData
 // Each wall segment takes the offset of the nearest candidate above that continues its surface, else minus that of
 // the nearest such candidate below, else the offset of the nearest candidate of any kind above, else minus that of the
 // nearest below; the last two are counted in unmatched_segments, so a segment finds a bead exactly when it has any
-// candidate. A vertex joins the offsets of its wall segments: the miter of two (the average when they turn by less
+// candidate. The vertex a segment ends at also carries that segment's covered sides (the sides that are not open)
+// and whether it is unmatched. A vertex joins the offsets of its wall segments: the miter of two (the average when they turn by less
 // than 20 degrees; at most twice the larger offset), the offset of one, 0 below 0.005 mm. A segment with a non-finite
 // end attribute or an end farther than 1e6 mm from the origin is not a wall segment (counted in excluded_segments); a
 // zero-length one is nobody's candidate, occupies no side and finds none. The open sides and the search run on

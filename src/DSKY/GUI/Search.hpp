@@ -7,6 +7,7 @@
 
 #include <vector>
 #include <map>
+#include <optional>
 
 #include <boost/nowide/convert.hpp>
 
@@ -141,8 +142,11 @@ public:
 
     const FoundOption &operator[](const size_t pos) const noexcept { return found[pos]; }
     const Option &get_option(size_t pos_in_filter) const;
-    const Option &get_option(const std::string &opt_key, Preset::Type type) const;
-    Option get_option(const std::string &opt_key, const wxString &label, Preset::Type type) const;
+    // Lookups by key, called with the options sorted by key.
+    // nullptr when no entry has the key.
+    const Option *get_option(const std::string &opt_key, Preset::Type type) const;
+    // The entry, else an option built from the key's group and category; nullopt when the key has neither.
+    std::optional<Option> get_option(const std::string &opt_key, const wxString &label, Preset::Type type) const;
 
     const std::vector<FoundOption> &found_options() { return found; }
     const GroupAndCategory &get_group_and_category(const std::string &opt_key)

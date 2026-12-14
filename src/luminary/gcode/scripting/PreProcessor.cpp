@@ -3,9 +3,11 @@
 ///|/ Released under AGPLv3 or higher
 ///|/
 #include "PreProcessor.hpp"
+#include "luminary/config/bed_types/BedTypes.hpp"
 #include "luminary/gcode/interpret/GCodeProcessor.hpp"
 #include "luminary/gcode/interpret/GCodeObject.hpp"
 #include "luminary/layer/print/Print.hpp"
+#include "luminary/platform/concurrency/Thread.hpp"
 #include "luminary/platform/paths/Paths.hpp"
 #include "luminary/core/diagnostics/DebugCounters.hpp"
 #include "PreFlightVersion.h"
@@ -301,6 +303,17 @@ struct PyGCode
         max_print_height = result->max_print_height;
         extruder_count = result->extruders_count;
         extruder_colors = result->extruder_colors;
+        // A result loaded from a G-code file carries its colors; a sliced one does not, and takes the
+        // print's filament colors, one per extruder, an unset one as the default color.
+        if (extruder_colors.empty() && print != nullptr)
+        {
+            extruder_colors = print->config().filament_colour.values;
+            if (extruder_colors.size() < extruder_count)
+                extruder_colors.resize(extruder_count);
+            for (std::string &color : extruder_colors)
+                if (color.empty())
+                    color = "#FF8000";
+        }
         spiral_vase_mode = result->spiral_vase_mode;
     }
 
@@ -450,14 +463,52 @@ static PyGCode *s_active_gcode = nullptr;
 // written for in a header comment, "# preflight-api: N", and is refused when N is newer.
 static constexpr int s_api_version = 1;
 
-// Module names a script file must never be called: the script directory is on sys.path, so a
-// script named like a standard-library module would shadow it for every later import.
-static const std::unordered_set<std::string> s_reserved_module_names = {
-    "os",          "sys",        "io",       "re",       "ssl",      "json",   "csv",       "ftplib",
-    "socket",      "http",       "urllib",   "email",    "logging",  "math",   "time",      "datetime",
-    "threading",   "subprocess", "ctypes",   "struct",   "hashlib",  "base64", "shutil",    "pathlib",
-    "tempfile",    "signal",     "queue",    "copy",     "types",    "abc",    "functools", "itertools",
-    "collections", "preFlight",  "pybind11", "builtins", "importlib"};
+// The name a script file runs under in sys.modules: a private prefix and the file stem with every character
+// other than an ASCII letter, digit or underscore replaced by '_'. No importable module carries the prefix, so
+// a script named like one (platform.py, string.py) neither loads that module nor replaces it in sys.modules.
+static std::string script_module_name(const std::string &script_path)
+{
+    std::string stem = boost::filesystem::path(script_path).stem().string();
+    for (char &c : stem)
+    {
+        const bool keep = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_';
+        if (!keep)
+            c = '_';
+    }
+    return "_preflight_script_" + stem;
+}
+
+// Runs the file at script_path as a new module named module_name and returns it. The module is in sys.modules
+// under that name from before its body runs until the caller removes it, also when this throws. __file__ is the
+// script's path and __name__ is module_name, so an "if __name__ == '__main__':" block does not run. The source
+// is compiled and executed here as the loader's exec_module() does, so an error's traceback lists the script's
+// own frames and no import machinery.
+static py::object load_script_module(const std::string &script_path, const std::string &module_name)
+{
+    py::object loader = py::module_::import("importlib.machinery").attr("SourceFileLoader")(module_name, script_path);
+    py::module_ util = py::module_::import("importlib.util");
+    py::object spec = util.attr("spec_from_file_location")(module_name, script_path, py::arg("loader") = loader);
+    py::object module = util.attr("module_from_spec")(spec);
+    py::object origin = spec.attr("origin");
+    py::module_ builtins = py::module_::import("builtins");
+    // compile() decodes the bytes as an import does: a BOM or a coding line decides the encoding, UTF-8
+    // otherwise, and CR LF line ends are read as line ends
+    py::object code = builtins.attr("compile")(loader.attr("get_data")(origin), origin, "exec", 0, true);
+    py::dict modules = py::module_::import("sys").attr("modules");
+    modules[module_name.c_str()] = module;
+    builtins.attr("exec")(code, module.attr("__dict__"));
+    return module;
+}
+
+// One spelling of a path for comparison: the configured script path and the __file__ Python reports can differ
+// in separators ("C:/a/b" against "C:\a/b") and in "." or ".." segments.
+static std::string comparable_path(boost::filesystem::path path)
+{
+    if (path.empty())
+        return std::string();
+    path.make_preferred();
+    return path.lexically_normal().string();
+}
 
 // The API version a script declares in its first lines ("# preflight-api: N"), 0 when absent.
 static int declared_api_version(const std::string &script_path)
@@ -514,7 +565,7 @@ public:
         : m_canceled(std::move(canceled)), m_timeout_s(timeout_seconds)
     {
         if (m_canceled || m_timeout_s > 0.0)
-            m_thread = std::thread([this]() { this->run(); });
+            m_thread = start_thread("pf_script_watch", [this]() { this->run(); });
     }
     ~ScriptWatchdog() { stop(); }
 
@@ -961,7 +1012,8 @@ class _SettingsWrapper:
 
     // Top-level GCode bindings
     py::class_<PyGCode>(
-        m, "GCode", "The sliced G-code handed to process(): layers, moves, statistics, settings and raw line editing")
+        m, "GCode",
+        "The G-code being generated, handed to process(): layers, moves, statistics, settings and raw line editing")
         .def_readonly("layers", &PyGCode::layers, "List[Layer]: all layers, indexed by layer_id")
         .def_readonly("max_print_height", &PyGCode::max_print_height, "float: maximum print height (mm)")
         .def_readonly("extruder_count", &PyGCode::extruder_count, "int: number of extruders")
@@ -1057,6 +1109,10 @@ class _SettingsWrapper:
                 py::dict data;
                 if (g.print)
                 {
+                    // z_offset is the offset the engine adds to every Z height, as gcode.z_offset gives it: beside a
+                    // build plate list, the installed plate's offset. The merges below skip it. A sum that is not
+                    // finite raises here, so the key never holds another number in its place.
+                    data[py::cast(std::string("z_offset"))] = py::cast(total_z_offset_text(g.print->config()));
                     auto merge = [&data](const auto &cfg)
                     {
                         for (const auto &key : cfg.keys())
@@ -2027,7 +2083,7 @@ PreProcessorResult run_pre_processor_scripts(GCodeProcessorResult &result, GCode
         // Collect script directories for the whitelist module cleanup
         std::unordered_set<std::string> script_dirs;
         for (const auto &sp : script_paths)
-            script_dirs.insert(fs::path(sp).parent_path().string());
+            script_dirs.insert(comparable_path(fs::path(sp).parent_path()));
 
         // --- Script execution loop ---
         for (const auto &script_path : script_paths)
@@ -2039,6 +2095,7 @@ PreProcessorResult run_pre_processor_scripts(GCodeProcessorResult &result, GCode
             }
 
             std::string script_name = fs::path(script_path).filename().string();
+            const std::string module_name = script_module_name(script_path);
 
             try
             {
@@ -2050,17 +2107,6 @@ PreProcessorResult run_pre_processor_scripts(GCodeProcessorResult &result, GCode
                 for (const auto &mv : result.moves)
                     snapshots.push_back({mv.feedrate, mv.fan_speed, mv.temperature, mv.delta_extruder});
 
-                const std::string module_stem = fs::path(script_path).stem().string();
-                if (s_reserved_module_names.count(module_stem))
-                {
-                    std::string err = "Preprocessing script '" + script_name +
-                                      "' cannot be used: its name shadows Python's built-in '" + module_stem +
-                                      "' module. Rename the script file.";
-                    BOOST_LOG_TRIVIAL(error) << err;
-                    pp_result.errors.push_back(err);
-                    DBG_COUNT("PP_SCRIPT_REJECTED");
-                    continue;
-                }
                 if (const int wanted = declared_api_version(script_path); wanted > s_api_version)
                 {
                     std::string err = "Preprocessing script '" + script_name + "' declares preflight-api " +
@@ -2072,13 +2118,14 @@ PreProcessorResult run_pre_processor_scripts(GCodeProcessorResult &result, GCode
                     continue;
                 }
 
-                // The script directory goes to the END of sys.path: the script and its sibling helper
-                // modules resolve, but a sibling named like a standard-library module cannot shadow it.
+                // The script directory goes to the END of sys.path: its sibling helper modules resolve, but a
+                // sibling named like a standard-library or installed module cannot shadow it. The script itself
+                // is loaded from its path, whatever its name.
                 py::list path = sys_mod.attr("path");
                 std::string script_dir = fs::path(script_path).parent_path().string();
                 path.attr("append")(script_dir);
 
-                py::module_ script_mod = py::module_::import(module_stem.c_str());
+                py::object script_mod = load_script_module(script_path, module_name);
 
                 if (py::hasattr(script_mod, "process"))
                 {
@@ -2157,7 +2204,6 @@ PreProcessorResult run_pre_processor_scripts(GCodeProcessorResult &result, GCode
 
                 // Per-script: remove the script module so edits are picked up on re-slice.
                 // (sys.path restore happens at the end of the entire loop, not per-script.)
-                std::string module_name = fs::path(script_path).stem().string();
                 if (modules.contains(module_name))
                     modules.attr("pop")(module_name);
             }
@@ -2183,7 +2229,6 @@ PreProcessorResult run_pre_processor_scripts(GCodeProcessorResult &result, GCode
                 pp_result.errors.push_back(err);
 
                 // Per-script module cleanup even on failure
-                std::string module_name = fs::path(script_path).stem().string();
                 if (modules.contains(module_name))
                     modules.attr("pop")(module_name);
             }
@@ -2212,7 +2257,7 @@ PreProcessorResult run_pre_processor_scripts(GCodeProcessorResult &result, GCode
             if (py::hasattr(mod, "__file__") && !mod.attr("__file__").is_none())
             {
                 std::string mod_file = py::str(mod.attr("__file__")).cast<std::string>();
-                std::string mod_dir = fs::path(mod_file).parent_path().string();
+                std::string mod_dir = comparable_path(fs::path(mod_file).parent_path());
                 if (script_dirs.count(mod_dir))
                     should_remove = true;
             }
@@ -2313,17 +2358,7 @@ ExportScriptResult run_export_script(const std::string &script_path, const std::
 
         std::string script_name = fs::path(script_path).filename().string();
         std::string script_dir = fs::path(script_path).parent_path().string();
-        std::string module_name = fs::path(script_path).stem().string();
-
-        // Reject scripts whose filename shadows a standard library module
-        if (s_reserved_module_names.count(module_name))
-        {
-            result.error_message = "Export script '" + script_name +
-                                   "' cannot be used because its name conflicts with Python's built-in '" +
-                                   module_name + "' module. Please rename the script file.";
-            BOOST_LOG_TRIVIAL(error) << result.error_message;
-            return result;
-        }
+        const std::string module_name = script_module_name(script_path);
 
         // Split the G-code buffer into lines (preserving trailing newlines)
         PyExportGCode gcode;
@@ -2353,12 +2388,14 @@ ExportScriptResult run_export_script(const std::string &script_path, const std::
         py::dict sys_modules = sys_mod.attr("modules");
         py::list modules_snapshot(sys_modules.attr("keys")());
 
-        // Add script directory to sys.path
-        sys_path.attr("insert")(0, script_dir);
+        // The script directory goes to the END of sys.path, as for a preprocessing script: its sibling
+        // helper modules resolve, but a sibling named like a standard-library or installed module cannot
+        // shadow it. The script itself is loaded from its path, whatever its name.
+        sys_path.attr("append")(script_dir);
 
         try
         {
-            py::module_ script_mod = py::module_::import(module_name.c_str());
+            py::object script_mod = load_script_module(script_path, module_name);
 
             if (py::hasattr(script_mod, "export"))
             {
@@ -2425,9 +2462,17 @@ ExportScriptResult run_export_script(const std::string &script_path, const std::
         // Two-phase module cleanup: collect keys to remove, then pop them.
         // Cannot pop during iteration - CPython raises RuntimeError on dict mutation.
         std::vector<std::string> modules_to_remove;
+        const std::string comparable_script_dir = comparable_path(fs::path(script_dir));
         for (auto item : sys_modules)
         {
             std::string mod_name = py::str(item.first);
+
+            // The script's own module always leaves, also when its name was in sys.modules before the run
+            if (mod_name == module_name)
+            {
+                modules_to_remove.push_back(mod_name);
+                continue;
+            }
 
             bool existed_before = false;
             for (auto existing : modules_snapshot)
@@ -2444,14 +2489,10 @@ ExportScriptResult run_export_script(const std::string &script_path, const std::
             try
             {
                 py::object mod_obj = py::reinterpret_borrow<py::object>(item.second);
-                if (mod_name == module_name)
-                {
-                    modules_to_remove.push_back(mod_name);
-                }
-                else if (py::hasattr(mod_obj, "__file__"))
+                if (py::hasattr(mod_obj, "__file__"))
                 {
                     std::string mod_file = py::str(mod_obj.attr("__file__"));
-                    if (mod_file.find(script_dir) == 0)
+                    if (comparable_path(fs::path(mod_file)).find(comparable_script_dir) == 0)
                         modules_to_remove.push_back(mod_name);
                 }
             }

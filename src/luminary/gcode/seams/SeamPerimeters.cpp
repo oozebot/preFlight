@@ -68,7 +68,8 @@ PerimeterPoints remove_redundant_points(const PerimeterPoints &points, const dou
     {
         const std::int64_t index{std::distance(points.begin(), iterator)};
         if (next(iterator) == points.end() || points[index].type != points[index + 1].type ||
-            points[index].classification != points[index + 1].classification)
+            points[index].classification != points[index + 1].classification ||
+            points[index].freehand != points[index + 1].freehand)
         {
             douglas_peucker<double>(range_start, next(iterator), std::back_inserter(result), tolerance,
                                     [](const PerimeterPoint &point) { return point.position; });
@@ -97,6 +98,7 @@ PerimeterPoints get_point_types(const PerimeterPoints &perimeter_points, const M
                   else if (painting.is_enforced(point3d, painting_radius))
                   {
                       point.type = PointType::enforcer;
+                      point.freehand = painting.is_freehand(point3d, painting_radius);
                   }
                   else
                   {
@@ -502,12 +504,16 @@ Perimeter Perimeter::create(const Polygon &polygon, const Geometry::Overhangs &o
     std::vector<Vec2d> positions{};
     std::vector<PointType> point_types{};
     std::vector<PointClassification> point_classifications{};
+    std::vector<bool> freehand{};
+    bool has_freehand{false};
 
     for (const PerimeterPoint &point : perimeter_points)
     {
         positions.push_back(point.position);
         point_types.push_back(point.type);
         point_classifications.push_back(point.classification);
+        freehand.push_back(point.freehand);
+        has_freehand = has_freehand || point.freehand;
     }
 
     std::vector<double> smooth_angles{Geometry::get_vertex_angles(positions, params.smooth_angle_arm_length)};
@@ -520,14 +526,17 @@ Perimeter Perimeter::create(const Polygon &polygon, const Geometry::Overhangs &o
 
     const bool is_hole{polygon.is_clockwise()};
 
-    return Perimeter{layer_info.slice_z,
-                     layer_info.index,
-                     is_hole,
-                     std::move(positions),
-                     std::move(angles),
-                     std::move(point_types),
-                     std::move(point_classifications),
-                     std::move(angle_types)};
+    Perimeter perimeter{layer_info.slice_z,
+                        layer_info.index,
+                        is_hole,
+                        std::move(positions),
+                        std::move(angles),
+                        std::move(point_types),
+                        std::move(point_classifications),
+                        std::move(angle_types)};
+    if (has_freehand)
+        perimeter.freehand = std::move(freehand);
+    return perimeter;
 }
 
 LayerPerimeters create_perimeters(const std::vector<Geometry::BoundedPolygons> &polygons,

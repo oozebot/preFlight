@@ -18,6 +18,7 @@
 #include "format.hpp"
 #include "GUI.hpp"
 #include "I18N.hpp"
+#include "luminary/platform/concurrency/Thread.hpp"
 
 namespace DSKY
 {
@@ -337,7 +338,7 @@ void FileGet::priv::get_perform()
                         final_filename = DSKY::format("%1%(%2%)", just_filename, std::to_string(version));
                     }
                 }
-                catch (const boost::filesystem::filesystem_error &e)
+                catch (const boost::filesystem::filesystem_error &)
                 {
                     BOOST_LOG_TRIVIAL(error) << "Failed to resolved filename from headers.";
                     return;
@@ -378,7 +379,7 @@ void FileGet::priv::get_perform()
                     fclose(file);
                     boost::filesystem::rename(m_tmp_path, dest_path);
                 }
-                catch (const std::exception &e)
+                catch (const std::exception &)
                 {
                     wxCommandEvent *evt = new wxCommandEvent(EVT_DWNLDR_FILE_ERROR);
                     evt->SetString(DSKY::format("Failed to write and move %1% to %2%", m_tmp_path, dest_path));
@@ -427,7 +428,7 @@ void FileGet::get()
     }
     p->m_cancel = false;
     p->m_pause = false;
-    p->m_io_thread = std::thread([this]() { p->get_perform(); });
+    p->m_io_thread = start_thread("pf_download", [this]() { p->get_perform(); });
 }
 
 void FileGet::cancel()
@@ -467,6 +468,6 @@ void FileGet::resume()
     }
     p->m_cancel = false;
     p->m_pause = false;
-    p->m_io_thread = std::thread([this]() { p->get_perform(); });
+    p->m_io_thread = start_thread("pf_download", [this]() { p->get_perform(); });
 }
 } // namespace DSKY

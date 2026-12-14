@@ -124,8 +124,41 @@ std::string string_printf(const char *format, ...)
     return buffer;
 }
 
-// Replaces in place one character at a time, so the cost is quadratic in the number of escapes.
-// Inputs are short attribute strings.
+namespace
+{
+
+// A digit of a character reference: decimal, or hexadecimal in either case
+bool is_reference_digit(char c, bool hex)
+{
+    return (c >= '0' && c <= '9') || (hex && ((c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')));
+}
+
+// The length of the entity that starts at the ampersand at pos, 0 when none does: one of XML's five named entities,
+// or a well-formed character reference, decimal (&#60;) or hexadecimal with a lowercase x (&#x3C;)
+size_t entity_length(const std::string &text, size_t pos)
+{
+    static const std::string named[] = {"&lt;", "&gt;", "&amp;", "&quot;", "&apos;"};
+    for (const std::string &entity : named)
+        if (text.compare(pos, entity.size(), entity) == 0)
+            return entity.size();
+    if (text.compare(pos, 2, "&#") != 0)
+        return 0;
+    const bool hex = pos + 2 < text.size() && text[pos + 2] == 'x';
+    const size_t digits = pos + (hex ? 3 : 2);
+    size_t end = digits;
+    while (end < text.size() && is_reference_digit(text[end], hex))
+        ++end;
+    if (end == digits || end == text.size() || text[end] != ';')
+        return 0;
+    return end + 1 - pos;
+}
+
+} // namespace
+
+// Escapes the five XML characters. A marked text is markup the caller wants kept: its "<" and ">" stay, and so does
+// an "&" that starts one of XML's five named entities or a well-formed character reference, so a text the caller
+// escaped before putting it into the markup shows as it was written. Replaces in place one character at a time, so
+// the cost is quadratic in the number of escapes; the inputs are short attribute values and message texts.
 std::string xml_escape(std::string text, bool is_marked /* = false*/)
 {
     std::string::size_type pos = 0;
@@ -145,6 +178,15 @@ std::string xml_escape(std::string text, bool is_marked /* = false*/)
             replacement = "&apos;";
             break;
         case '&':
+            if (is_marked)
+            {
+                // The entity stays as it is and the scan goes on after it
+                if (const size_t kept = entity_length(text, pos); kept > 0)
+                {
+                    pos += kept;
+                    continue;
+                }
+            }
             replacement = "&amp;";
             break;
         case '<':

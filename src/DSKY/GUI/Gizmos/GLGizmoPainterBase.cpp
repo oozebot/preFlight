@@ -15,10 +15,15 @@
 #include "DSKY/GUI/EventBridge.hpp"
 #include "DSKY/GUI/OpenGLManager.hpp"
 #include "DSKY/Utils/UndoRedo.hpp"
+#include "luminary/core/diagnostics/DebugCounters.hpp"
 #include "luminary/model/scene/Model.hpp"
 #include "luminary/presets/bundle/PresetBundle.hpp"
 #include "luminary/mesh/core/TriangleMesh.hpp"
 
+#include <boost/format.hpp>
+
+#include <algorithm>
+#include <cmath>
 #include <memory>
 #include <numeric>
 #include <optional>
@@ -29,6 +34,17 @@ namespace DSKY
 using namespace Luminary;
 
 std::shared_ptr<GLModel> GLGizmoPainterBase::s_sphere = nullptr;
+
+// The painter's mesh index counts model parts only; modifiers and negative volumes may sit between them
+// in mo->volumes.
+static const ModelVolume *model_part_by_mesh_idx(const ModelObject *mo, int mesh_idx)
+{
+    int idx = -1;
+    for (const ModelVolume *mv : mo->volumes)
+        if (mv->is_model_part() && ++idx == mesh_idx)
+            return mv;
+    return nullptr;
+}
 
 GLGizmoPainterBase::GLGizmoPainterBase(GLCanvas3D &parent, const std::string &icon_filename, unsigned int sprite_id)
     : GLGizmoBase(parent, icon_filename, sprite_id)
@@ -180,16 +196,16 @@ void GLGizmoPainterBase::render_cursor()
 
 void GLGizmoPainterBase::render_cursor_circle()
 {
-    const Size cnv_size = m_parent.get_canvas_size();
-    const float cnv_width = float(cnv_size.get_width());
-    const float cnv_height = float(cnv_size.get_height());
-    if (cnv_width == 0.0f || cnv_height == 0.0f)
+    // The circle draws into the scene viewport, which the strip insets from the canvas.
+    const std::array<int, 4> &scene_viewport = m_parent.get_camera().get_viewport();
+    if (scene_viewport[2] <= 0 || scene_viewport[3] <= 0)
         return;
 
-    const float cnv_inv_width = 1.0f / cnv_width;
-    const float cnv_inv_height = 1.0f / cnv_height;
+    const float vp_inv_width = 1.0f / float(scene_viewport[2]);
+    const float vp_inv_height = 1.0f / float(scene_viewport[3]);
 
     const Vec2d center = m_parent.get_local_mouse_position();
+    const Vec2d center_ndc = m_parent.canvas_to_scene_ndc(center);
     const float zoom = float(m_parent.get_camera().get_zoom());
     const float radius = m_cursor_radius * zoom;
 
@@ -243,8 +259,9 @@ void GLGizmoPainterBase::render_cursor_circle()
             else
             {
                 const float angle = float(i) * step_size;
-                init_data.add_vertex(Vec2f(2.0f * ((center.x() + ::cos(angle) * radius) * cnv_inv_width - 0.5f),
-                                           -2.0f * ((center.y() + ::sin(angle) * radius) * cnv_inv_height - 0.5f)));
+                const Vec2d vertex_ndc = m_parent.canvas_to_scene_ndc(
+                    center + Vec2d(::cos(angle) * radius, ::sin(angle) * radius));
+                init_data.add_vertex(Vec2f(float(vertex_ndc.x()), float(vertex_ndc.y())));
                 init_data.add_index(i);
             }
         }
@@ -260,9 +277,8 @@ void GLGizmoPainterBase::render_cursor_circle()
         if (OpenGLManager::get_gl_info().is_core_profile())
         {
             const Transform3d view_model_matrix =
-                Geometry::translation_transform(Vec3d(2.0f * (center.x() * cnv_inv_width - 0.5f),
-                                                      -2.0f * (center.y() * cnv_inv_height - 0.5f), 0.0)) *
-                Geometry::scale_transform(Vec3d(2.0f * radius * cnv_inv_width, 2.0f * radius * cnv_inv_height, 1.0f));
+                Geometry::translation_transform(Vec3d(center_ndc.x(), center_ndc.y(), 0.0)) *
+                Geometry::scale_transform(Vec3d(2.0f * radius * vp_inv_width, 2.0f * radius * vp_inv_height, 1.0f));
             shader->set_uniform("view_model_matrix", view_model_matrix);
         }
         else
@@ -718,18 +734,15 @@ bool GLGizmoPainterBase::gizmo_event(GizmoEventType action, const Vec2d &mouse_p
                 // Second click - draw line
                 if (m_rr.mesh_id == m_line_start_mesh_idx)
                 { // Only draw on same mesh
-                    // Use snapped position if Z-snap is active
-                    Vec3f end_pos = m_rr.hit;
-                    if (m_z_snap_active)
+                    if (const std::optional<LinePath> path = build_line_path(m_rr.hit, m_rr.facet, control_down))
                     {
-                        end_pos = m_snapped_end_pos;
-                    }
-                    draw_line_between_points(m_line_start_pos, end_pos, m_rr.mesh_id);
+                        paint_line_path(*path);
 
-                    // Take snapshot for undo
-                    wxString action_name = _L("Paint line");
-                    m_parent.take_gizmo_snapshot(std::string(action_name.ToUTF8().data()));
-                    update_model_object();
+                        // Take snapshot for undo
+                        wxString action_name = _L("Paint line");
+                        m_parent.take_gizmo_snapshot(std::string(action_name.ToUTF8().data()));
+                        update_model_object();
+                    }
                 }
 
                 // Reset for next line
@@ -737,7 +750,7 @@ bool GLGizmoPainterBase::gizmo_event(GizmoEventType action, const Vec2d &mouse_p
                 m_line_preview.reset();
                 m_button_down = Button::None;
                 m_line_button_type = Button::None;
-                m_z_snap_active = false;
+                m_line_snapped = false;
                 m_parent.set_as_dirty();
                 return true;
             }
@@ -746,6 +759,7 @@ bool GLGizmoPainterBase::gizmo_event(GizmoEventType action, const Vec2d &mouse_p
         if (action == GizmoEventType::Moving && m_line_start_set)
         {
             // Update preview while moving
+            m_line_snap_held = control_down;
             update_line_preview(mouse_position);
             return false;
         }
@@ -1010,7 +1024,7 @@ bool GLGizmoPainterBase::on_mouse(const MouseInput &mouse)
 
     if (mouse.type == MouseEventType::Motion && !mouse.dragging)
     {
-        gizmo_event(GizmoEventType::Moving, mouse_pos, mouse.shift, mouse.alt, false);
+        gizmo_event(GizmoEventType::Moving, mouse_pos, mouse.shift, mouse.alt, mouse.cmd);
         return false;
     }
 
@@ -1190,7 +1204,7 @@ ColorRGBA TriangleSelectorGUI::get_seed_fill_color(const ColorRGBA &base_color)
 void TriangleSelectorGUI::render(ImGuiWrapper *imgui, const Transform3d &matrix, const Camera &camera)
 {
     // Colors indexed by state value (0-9). 0=unused, 1=ENFORCER, 2=BLOCKER, 3=ORGANIC, 4=GRID, 5=BAOBAB, 6-9=extended.
-    static const std::array<ColorRGBA, 10> state_colors = {{
+    static const std::array<ColorRGBA, 10> default_state_colors = {{
         GLVolume::NEUTRAL_COLOR,    // 0: NONE
         {0.47f, 0.47f, 1.0f, 1.0f}, // 1: Enforcer - blue
         {1.0f, 0.44f, 0.44f, 1.0f}, // 2: Blocker - red
@@ -1202,6 +1216,10 @@ void TriangleSelectorGUI::render(ImGuiWrapper *imgui, const Transform3d &matrix,
         {0.9f, 0.35f, 0.65f, 1.0f}, // 8: pink
         {0.35f, 0.55f, 0.8f, 1.0f}, // 9: steel blue
     }};
+    std::array<ColorRGBA, 10> state_colors = default_state_colors;
+    for (size_t i = 0; i < state_colors.size(); ++i)
+        if (m_state_color_overrides[i])
+            state_colors[i] = *m_state_color_overrides[i];
 
     if (m_update_render_data)
     {
@@ -1522,32 +1540,223 @@ void TriangleSelectorGUI::render_paint_contour(const Transform3d &matrix, const 
         curr_shader->start_using();
 }
 
-void GLGizmoPainterBase::draw_line_between_points(const Vec3f &start, const Vec3f &end, int mesh_idx)
+// The line runs straight between its two ends, but paint goes on the surface. Each step of the
+// straight line is laid onto the model by a ray: through the camera for a free line, so it covers what
+// is under it on screen, and from a fixed side for a snapped line, so the view angle does not move it.
+std::optional<GLGizmoPainterBase::LinePath> GLGizmoPainterBase::build_line_path(const Vec3f &end, size_t end_facet,
+                                                                                bool snap_held) const
 {
-    // Get paint state (enforcer/blocker)
-    TriangleStateType new_state = m_line_button_type == Button::Left ? get_left_button_state_type()
-                                                                     : get_right_button_state_type();
-
     const ModelObject *mo = m_c->selection_info()->model_object();
     const Selection &selection = m_parent.get_selection();
     const ModelInstance *mi = mo->instances[selection.get_instance_idx()];
+    const ModelVolume *mv = model_part_by_mesh_idx(mo, m_line_start_mesh_idx);
+    const std::vector<const MeshRaycaster *> raycasters = m_c->raycaster()->raycasters();
+    if (mv == nullptr || m_line_start_mesh_idx >= int(raycasters.size()))
+        return std::nullopt;
 
-    const Transform3d trafo_matrix = mi->get_transformation().get_matrix() * mo->volumes[mesh_idx]->get_matrix();
-    const Transform3d trafo_matrix_not_translate = mi->get_transformation().get_matrix_no_offset() *
-                                                   mo->volumes[mesh_idx]->get_matrix_no_offset();
-
-    const TriangleSelector::ClippingPlane clp = get_clipping_plane_in_volume_coordinates(trafo_matrix);
+    const AABBMesh &aabb_mesh = raycasters[m_line_start_mesh_idx]->get_aabb_mesh();
+    const Transform3d trafo = mi->get_transformation().get_matrix() * mv->get_matrix();
+    const Transform3d inverse = trafo.inverse();
+    const Matrix3d normal_matrix = trafo.linear().inverse().transpose();
     const Camera &camera = m_parent.get_camera();
+    const bool perspective = camera.get_type() == Camera::EType::Perspective;
 
-    // Use DoublePointCursor to paint between points. The cursor takes the camera in mesh
-    // coordinates, as the drag path does.
-    const Vec3f camera_pos = (trafo_matrix.inverse() * camera.get_position()).cast<float>();
-    std::unique_ptr<TriangleSelector::Cursor> cursor = TriangleSelector::DoublePointCursor::cursor_factory(
-        start, end, camera_pos, m_cursor_radius, m_cursor_type, trafo_matrix, clp);
+    std::optional<LineSnap> snap;
+    if (snap_held)
+        snap = find_line_snap(end, end_facet, trafo);
+    const Vec3d start_world = trafo * m_line_start_pos.cast<double>();
+    const Vec3d end_world = snap ? snap->end : Vec3d(trafo * end.cast<double>());
+    const double length = (end_world - start_world).norm();
+    const double spacing = std::clamp(0.5 * double(m_cursor_radius), 0.05, 0.5);
+    const int steps = std::clamp(int(std::ceil(length / spacing)), 1, 4000);
+    // Surface points farther apart than this are not joined without a closer look between them.
+    const double reach = 2. * std::max(spacing, length / steps);
 
-    m_triangle_selectors[mesh_idx]->select_patch(int(m_line_start_facet_idx), std::move(cursor), new_state,
-                                                 trafo_matrix_not_translate, m_triangle_splitting_enabled,
-                                                 m_paint_on_overhangs_only ? m_highlight_by_angle_threshold_deg : 0.f);
+    struct Sample
+    {
+        double t;
+        Vec3d world;
+        Vec3d normal; // world
+        LinePoint point;
+        bool behind; // more than a brush radius beyond the straight line
+    };
+
+    const auto cast = [&](const double t) -> std::optional<Sample>
+    {
+        const Vec3d on_line = start_world + (end_world - start_world) * t;
+        const Vec3d dir = snap          ? snap->ray_dir
+                          : perspective ? Vec3d((on_line - camera.get_position()).normalized())
+                                        : Vec3d(camera.get_dir_forward());
+        // Start far outside the model, on the side it is looked at from.
+        const Vec3d origin = on_line - 10000. * dir;
+
+        std::optional<Sample> best;
+        double best_offset = std::numeric_limits<double>::max();
+        for (const AABBMesh::hit_result &hit : aabb_mesh.query_ray_hits(inverse * origin, inverse.linear() * dir))
+        {
+            const Vec3d world = trafo * hit.position();
+            if (world.z() < SINKING_Z_THRESHOLD || is_mesh_point_clipped(hit.position(), trafo))
+                continue;
+
+            const Vec3d normal = (normal_matrix * hit.normal()).normalized();
+            const double offset = (world - on_line).dot(dir);
+            if (snap)
+            {
+                // The surface facing the ray and nearest the line, so a ledge in front of it is passed by.
+                if (normal.dot(dir) >= 0. || std::abs(offset) >= best_offset)
+                    continue;
+                best_offset = std::abs(offset);
+            }
+            best =
+                Sample{t, world, normal, {hit.position().cast<float>(), hit.face()}, offset > double(m_cursor_radius)};
+            if (!snap)
+                break;
+        }
+        return best;
+    };
+
+    // Joins two samples, halving the step while they are far apart (a surface seen almost edge on).
+    // False when they stay apart: the surface has a jump there.
+    const auto connect = [&](const auto &self, const Sample &a, const Sample &b, int depth,
+                             std::vector<LinePoint> &points) -> bool
+    {
+        if ((b.world - a.world).norm() <= reach)
+        {
+            points.push_back(b.point);
+            return true;
+        }
+        if (depth == 6)
+            return false;
+        const std::optional<Sample> middle = cast(0.5 * (a.t + b.t));
+        return middle && self(self, a, *middle, depth + 1, points) && self(self, *middle, b, depth + 1, points);
+    };
+
+    LinePath path;
+    if (snap)
+        path.snap_dir = snap->ray_dir;
+
+    const Vec3d start_normal =
+        (normal_matrix * raycasters[m_line_start_mesh_idx]->get_triangle_normal(m_line_start_facet_idx).cast<double>())
+            .normalized();
+    Sample last{0., start_world, start_normal, {m_line_start_pos, int(m_line_start_facet_idx)}, false};
+    Vec3d surface_normal = start_normal; // of the last sample that was not behind the line
+    path.runs.push_back({last.point});
+    bool open = true;
+    for (int i = 1; i <= steps; ++i)
+    {
+        const std::optional<Sample> sample = cast(double(i) / steps);
+        if (!sample)
+        {
+            path.missed = true;
+            open = false;
+            continue;
+        }
+
+        // Far behind the line and turned more than 60 degrees away from the surface the line was on:
+        // the inside of a hole or a slot, which the line crosses without painting.
+        const bool inside_gap = sample->behind && sample->normal.dot(surface_normal) < 0.5;
+        std::vector<LinePoint> joined;
+        if (open && !inside_gap && connect(connect, last, *sample, 0, joined))
+            path.runs.back().insert(path.runs.back().end(), joined.begin(), joined.end());
+        else if (!sample->behind)
+        {
+            path.runs.push_back({sample->point});
+            open = true;
+        }
+        else
+        {
+            path.skipped = true;
+            open = false;
+            continue;
+        }
+
+        last = *sample;
+        if (!sample->behind)
+            surface_normal = sample->normal;
+    }
+
+    return path;
+}
+
+void GLGizmoPainterBase::paint_line_path(const LinePath &path)
+{
+    // Get paint state (enforcer/blocker)
+    const TriangleStateType new_state = m_line_button_type == Button::Left ? get_line_left_button_state_type()
+                                                                           : get_right_button_state_type();
+
+    const int mesh_idx = m_line_start_mesh_idx;
+    const ModelObject *mo = m_c->selection_info()->model_object();
+    const Selection &selection = m_parent.get_selection();
+    const ModelInstance *mi = mo->instances[selection.get_instance_idx()];
+    const ModelVolume *mv = model_part_by_mesh_idx(mo, mesh_idx);
+    if (mv == nullptr || mesh_idx >= int(m_triangle_selectors.size()))
+        return;
+
+    if (path.missed)
+        DBG_COUNT_LOAD("PAINT_LINE_NO_SURFACE");
+    if (path.skipped)
+        DBG_COUNT_LOAD("PAINT_LINE_SKIPPED_GAP");
+
+    const Transform3d trafo_matrix = mi->get_transformation().get_matrix() * mv->get_matrix();
+    const Transform3d trafo_matrix_not_translate = mi->get_transformation().get_matrix_no_offset() *
+                                                   mv->get_matrix_no_offset();
+    const TriangleSelector::ClippingPlane clp = get_clipping_plane_in_volume_coordinates(trafo_matrix);
+
+    // The cursor takes its viewpoint in mesh coordinates. A snapped line is painted from the side it
+    // was laid from, so the view angle does not change what the circle brush covers.
+    const Vec3f camera_pos = (trafo_matrix.inverse() * m_parent.get_camera().get_position()).cast<float>();
+    const Vec3f snap_back =
+        path.snap_dir
+            ? Vec3f((trafo_matrix.inverse().linear() * *path.snap_dir * -Camera::DefaultDistance).cast<float>())
+            : Vec3f(Vec3f::Zero());
+    const auto viewpoint = [&](const Vec3f &point) -> Vec3f
+    {
+        return path.snap_dir ? Vec3f(point + snap_back) : camera_pos;
+    };
+
+    // Points within a tenth of the brush radius of a straight piece are painted as that one piece.
+    const double tolerance = std::max(0.005, 0.1 * double(m_cursor_radius));
+    const auto is_straight = [&](const std::vector<LinePoint> &run, size_t from, size_t to) -> bool
+    {
+        const Vec3d a = trafo_matrix_not_translate * run[from].pos.cast<double>();
+        const Vec3d ab = trafo_matrix_not_translate * run[to].pos.cast<double>() - a;
+        const double length_sqr = ab.squaredNorm();
+        for (size_t i = from + 1; i < to; ++i)
+        {
+            const Vec3d ap = trafo_matrix_not_translate * run[i].pos.cast<double>() - a;
+            const double t = length_sqr > 0. ? std::clamp(ap.dot(ab) / length_sqr, 0., 1.) : 0.;
+            if ((ap - t * ab).norm() > tolerance)
+                return false;
+        }
+        return true;
+    };
+
+    for (const std::vector<LinePoint> &run : path.runs)
+    {
+        size_t from = 0;
+        do
+        {
+            size_t to = std::min(from + 1, run.size() - 1);
+            while (to + 1 < run.size() && is_straight(run, from, to + 1))
+                ++to;
+
+            const Vec3f &a = run[from].pos;
+            const Vec3f &b = run[to].pos;
+            std::unique_ptr<TriangleSelector::Cursor> cursor;
+            if ((b - a).squaredNorm() < 1e-8f)
+                cursor = TriangleSelector::SinglePointCursor::cursor_factory(a, viewpoint(a), m_cursor_radius,
+                                                                             m_cursor_type, trafo_matrix, clp);
+            else
+                cursor = TriangleSelector::DoublePointCursor::cursor_factory(a, b, viewpoint(a), m_cursor_radius,
+                                                                             m_cursor_type, trafo_matrix, clp);
+            // A patch is flood filled from a seed facet, so each piece is seeded where it starts.
+            m_triangle_selectors[mesh_idx]->select_patch(run[from].facet, std::move(cursor), new_state,
+                                                         trafo_matrix_not_translate, m_triangle_splitting_enabled,
+                                                         m_paint_on_overhangs_only ? m_highlight_by_angle_threshold_deg
+                                                                                   : 0.f);
+            from = to;
+        } while (from + 1 < run.size());
+    }
 
     m_triangle_selectors[mesh_idx]->request_update_render_data();
 }
@@ -1573,31 +1782,32 @@ void GLGizmoPainterBase::update_line_preview(const Vec2d &mouse_position)
     if (m_rr.mesh_id != m_line_start_mesh_idx || m_rr.mesh_id == -1)
     {
         m_line_preview.reset();
-        m_z_snap_active = false;
+        m_line_snapped = false;
         return;
     }
 
-    // Check for Z-snap
-    Vec3f end_pos = m_rr.hit;
-    m_z_snap_active = detect_z_snap(m_line_start_pos, end_pos);
-    if (m_z_snap_active)
-    {
-        m_snapped_end_pos = apply_z_snap(m_line_start_pos, end_pos);
-    }
+    // The preview follows the same surface points the second click paints.
+    const std::optional<LinePath> path = build_line_path(m_rr.hit, m_rr.facet, m_line_snap_held);
+    m_line_snapped = path && path->snap_dir;
 
     // Create line geometry
     GLModel::Geometry init_data;
     init_data.format = {GLModel::Geometry::EPrimitiveType::Lines, GLModel::Geometry::EVertexLayout::P3};
-    init_data.reserve_vertices(2);
-    init_data.reserve_indices(2);
 
-    init_data.add_vertex(m_line_start_pos);
-    // Use snapped position for preview if snap is active
-    init_data.add_vertex(m_z_snap_active ? m_snapped_end_pos : end_pos);
-    init_data.add_line(0, 1);
+    unsigned int vertices_count = 0;
+    if (path)
+        for (const std::vector<LinePoint> &run : path->runs)
+            for (size_t i = 0; i + 1 < run.size(); ++i)
+            {
+                init_data.add_vertex(run[i].pos);
+                init_data.add_vertex(run[i + 1].pos);
+                vertices_count += 2;
+                init_data.add_line(vertices_count - 2, vertices_count - 1);
+            }
 
     m_line_preview.reset();
-    m_line_preview.init_from(std::move(init_data));
+    if (!init_data.is_empty())
+        m_line_preview.init_from(std::move(init_data));
     m_parent.set_as_dirty();
 }
 
@@ -1606,30 +1816,81 @@ void GLGizmoPainterBase::reset_line_drawing_state()
     m_line_start_set = false;
     m_line_preview.reset();
     m_line_button_type = Button::None;
-    m_z_snap_active = false;
+    m_line_snapped = false;
 }
 
-bool GLGizmoPainterBase::detect_z_snap(const Vec3f &start, const Vec3f &end)
+std::pair<std::string, std::string> GLGizmoPainterBase::line_snap_hint()
 {
-    Vec3f delta = end - start;
-    float length = delta.norm();
+#ifdef __APPLE__
+    const std::string caption = _u8L("Hold Cmd while drawing") + ": ";
+#else
+    const std::string caption = _u8L("Hold Ctrl while drawing") + ": ";
+#endif
+    // TRN: %1% is the step of the angle snapping in degrees, such as 5.
+    return {caption, (boost::format(_u8L("Snap to %1%° increments")) % LineSnapStepDegrees).str()};
+}
+
+void GLGizmoPainterBase::set_line_snap_held(bool held)
+{
+    if (m_line_snap_held == held)
+        return;
+    m_line_snap_held = held;
+    if (m_line_start_set)
+        update_line_preview(m_parent.get_local_mouse_position());
+}
+
+// Snaps the line's direction to a step of LineSnapStepDegrees. This works in world coordinates: a rotated
+// instance or volume has a mesh Z that is not the bed's vertical. On a wall the angle is counted from
+// vertical in the plane that faces the wall, so moving towards or away from the wall (over a fillet) does
+// not count. On a flat top or bottom it is counted from the bed's X axis.
+std::optional<GLGizmoPainterBase::LineSnap> GLGizmoPainterBase::find_line_snap(const Vec3f &end, size_t end_facet,
+                                                                               const Transform3d &trafo) const
+{
+    const MeshRaycaster *raycaster = m_c->raycaster()->raycasters()[m_line_start_mesh_idx];
+    const Matrix3d normal_matrix = trafo.linear().inverse().transpose();
+    const Vec3d start_normal =
+        (normal_matrix * raycaster->get_triangle_normal(m_line_start_facet_idx).cast<double>()).normalized();
+    const Vec3d end_normal = (normal_matrix * raycaster->get_triangle_normal(end_facet).cast<double>()).normalized();
+
+    // The horizontal direction out of the wall, from whichever end is on the steeper surface. The start
+    // wins a near tie, so the plane does not turn as the cursor moves around a round wall.
+    Vec3d out(start_normal.x(), start_normal.y(), 0.);
+    const Vec3d end_out(end_normal.x(), end_normal.y(), 0.);
+    if (end_out.norm() > out.norm() + 0.1)
+        out = end_out;
+    const bool wall = out.norm() >= 0.1; // Otherwise both ends are within 6 degrees of flat.
+
+    // The axes of the plane the angle is counted in, zero degrees first, and the axis the plane faces.
+    const Vec3d facing_axis = wall ? Vec3d(out.normalized()) : Vec3d(Vec3d::UnitZ());
+    const Vec3d zero_axis = wall ? Vec3d(Vec3d::UnitZ()) : Vec3d(Vec3d::UnitX());
+    const Vec3d quarter_axis = wall ? Vec3d(Vec3d::UnitZ().cross(facing_axis)) : Vec3d(Vec3d::UnitY());
+
+    const Vec3d start_world = trafo * m_line_start_pos.cast<double>();
+    const Vec3d delta = trafo * end.cast<double>() - start_world;
+    const double along_zero = delta.dot(zero_axis);
+    const double along_quarter = delta.dot(quarter_axis);
 
     // Don't snap if line is too short
-    if (length < 0.001f)
-        return false;
+    if (std::hypot(along_zero, along_quarter) < 0.001)
+        return std::nullopt;
 
-    Vec3f direction = delta / length;
-    // Calculate angle from vertical (Z-axis)
-    float z_component = std::abs(direction.z());
-    float angle_from_vertical = std::acos(std::clamp(z_component, 0.0f, 1.0f)) * 180.0f / float(PI);
+    const double step = LineSnapStepDegrees * PI / 180.;
+    const double angle = std::round(std::atan2(along_quarter, along_zero) / step) * step;
+    const Vec3d direction = std::cos(angle) * zero_axis + std::sin(angle) * quarter_axis;
+    // The cursor projected onto the snapped direction, as far towards the viewer as the cursor's surface.
+    const Vec3d end_world = start_world + delta.dot(direction) * direction + delta.dot(facing_axis) * facing_axis;
 
-    return angle_from_vertical < m_snap_threshold_degrees;
-}
+    // Lay the line onto the surface from midway between the directions the two ends face. On a wall, the
+    // part of each that points sideways along the wall is left out.
+    const auto towards = [&](const Vec3d &n) -> Vec3d
+    {
+        return wall ? Vec3d(n - n.dot(quarter_axis) * quarter_axis) : n;
+    };
+    Vec3d facing = towards(start_normal) + towards(end_normal);
+    if (facing.norm() < 0.1)
+        facing = facing_axis;
 
-Vec3f GLGizmoPainterBase::apply_z_snap(const Vec3f &start, const Vec3f &end)
-{
-    // Keep X and Y from start point, only change Z
-    return Vec3f(start.x(), start.y(), end.z());
+    return LineSnap{end_world, -facing.normalized()};
 }
 
 void GLGizmoPainterBase::render_line_preview() const
@@ -1644,9 +1905,11 @@ void GLGizmoPainterBase::render_line_preview() const
     const ModelObject *mo = m_c->selection_info()->model_object();
     const Selection &selection = m_parent.get_selection();
     const ModelInstance *mi = mo->instances[selection.get_instance_idx()];
+    const ModelVolume *mv = model_part_by_mesh_idx(mo, m_line_start_mesh_idx);
+    if (mv == nullptr)
+        return;
 
-    const Transform3d trafo_matrix = mi->get_transformation().get_matrix() *
-                                     mo->volumes[m_line_start_mesh_idx]->get_matrix();
+    const Transform3d trafo_matrix = mi->get_transformation().get_matrix() * mv->get_matrix();
 
     GLboolean depth_test_enabled = GL_FALSE;
     glsafe(::glGetBooleanv(GL_DEPTH_TEST, &depth_test_enabled));
@@ -1660,7 +1923,7 @@ void GLGizmoPainterBase::render_line_preview() const
     ColorRGBA color;
     if (m_line_button_type == Button::Left)
     {
-        color = ColorRGBA(0.2f, 0.2f, 1.0f, 1.0f); // Bright blue for enforcer
+        color = get_line_preview_left_color();
     }
     else if (m_line_button_type == Button::Right)
     {
@@ -1674,7 +1937,7 @@ void GLGizmoPainterBase::render_line_preview() const
 
     // Make line more opaque and thicker when snap is active
     const float scale = m_imgui->get_style_scaling();
-    if (m_z_snap_active)
+    if (m_line_snapped)
     {
         color.a(1.0f);                       // Fully opaque when snapped
         glsafe(::glLineWidth(6.0f * scale)); // DPI-scaled extra thick line when snapped

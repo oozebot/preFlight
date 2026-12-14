@@ -45,12 +45,12 @@ private:
     std::vector<wxStaticText *> m_subtitle_labels; // explanatory subtitles -> secondary text
 };
 
-// Top-level function to run the full Orca import workflow:
-// 1. Show file picker
-// 2. Preview manifest + let user choose what to import
-// 3. Run import
-// 4. Show results dialog
-// Called from MainFrame menu handler.
+// Runs the OrcaSlicer import from the MainFrame menu: offers to save preset changes, warns that imported profiles
+// need review and lets the user pick a bundle, then imports it with import_orca_bundle_file.
 void import_orca_bundle(wxWindow *parent);
+
+// Imports the bundle at file_path: shows its manifest and lets the user choose what to import, runs the import,
+// reloads the presets and shows the results.
+void import_orca_bundle_file(wxWindow *parent, const wxString &file_path);
 
 } // namespace DSKY

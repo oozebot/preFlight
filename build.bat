@@ -4,6 +4,8 @@
 @REM /|/
 @REM Windows entry point for build.sh
 @REM Sets up MSVC compiler environment, then delegates to build.sh
+@REM Options are build.sh's (build.bat -help lists them), -asan among them: the AddressSanitizer
+@REM build in build_asan, which needs VCToolsInstallDir from the environment set up here
 @echo off
 setlocal EnableDelayedExpansion
 

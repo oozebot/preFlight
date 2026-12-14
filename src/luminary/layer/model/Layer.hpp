@@ -829,6 +829,23 @@ public:
     BoundingBoxes support_islands_bboxes;
     // Extrusion paths for the support base and for the support interface and contacts.
     ExtrusionEntityCollection support_fills;
+    // Regions this layer prints as hollow tree wall loops. A later tree pass on the same object
+    // merges the ones its own base joins into that base and removes them from here.
+    ExPolygons tree_base_islands;
+    // Regions this layer prints as sparse base lines. A later support pass on the same object is
+    // not cut by them at island level: they give way to that pass's contacts and interfaces, and
+    // its base paths are cut at them and end on their lines.
+    ExPolygons sparse_base_islands;
+    // The region the sparse base lines were drawn in: the fill closes and smooths the base, so it
+    // reaches past sparse_base_islands at concave corners.
+    ExPolygons sparse_base_filled;
+    // What this layer prints other than its base: its contacts, interfaces and base interface.
+    // Recorded only by a pass that runs after another pass on the same object.
+    ExPolygons interface_islands;
+    // The region this layer's raft was drawn in, on a raft layer below the top one. Recorded only on an
+    // object with more than one support pass: a pass that runs later leaves it out of its own raft, so the
+    // raft is printed once.
+    ExPolygons raft_filled;
 
     // Is there any valid extrusion assigned to this LayerRegion?
     virtual bool has_extrusions() const { return !support_fills.empty(); }

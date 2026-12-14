@@ -13,6 +13,7 @@
 class wxPanel;
 class wxButton;
 class wxBoxSizer;
+class wxStaticText;
 class SpinInput;
 class ComboBox;
 class ScrollablePanel;
@@ -45,6 +46,7 @@ private:
     {
         wxPanel *panel{nullptr};
         SpinInput *width{nullptr};
+        wxStaticText *cross{nullptr};
         SpinInput *height{nullptr};
         ComboBox *format{nullptr};
         wxButton *up{nullptr};
@@ -65,4 +67,3 @@ private:
 };
 
 } // namespace DSKY
-

@@ -913,7 +913,7 @@ void DesktopIntegrationDialog::undo_downloader_registration_rigid()
         {
             continue;
         }
-        for (const std::string &suffix : {"", "-beta", "-alpha", "_beta", "_alpha"})
+        for (const std::string suffix : {"", "-beta", "-alpha", "_beta", "_alpha"})
         {
             boost::filesystem::path file_path = apps_path / DSKY::format("preFlightURLProtocol%1%.desktop", suffix);
             boost::system::error_code ec;
@@ -958,8 +958,8 @@ void DesktopIntegrationDialog::find_all_desktop_files(std::vector<boost::filesys
         {
             continue;
         }
-        for (const std::string &filename : {"preFlight", "preFlightGcodeViewer", "preFlightURLProtocol"})
-            for (const std::string &suffix : {"", "-beta", "-alpha", "_beta", "_alpha"})
+        for (const std::string filename : {"preFlight", "preFlightGcodeViewer", "preFlightURLProtocol"})
+            for (const std::string suffix : {"", "-beta", "-alpha", "_beta", "_alpha"})
             {
                 boost::filesystem::path file_path = apps_path / DSKY::format("%1%%2%.desktop", filename, suffix);
                 boost::system::error_code ec;

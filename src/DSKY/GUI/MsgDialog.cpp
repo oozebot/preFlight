@@ -5,6 +5,9 @@
 ///|/
 #include "MsgDialog.hpp"
 
+#include <algorithm>
+
+#include <wx/display.h>
 #include <wx/settings.h>
 #include <wx/sizer.h>
 #include <wx/stattext.h>
@@ -20,6 +23,7 @@
 #include "luminary/core/Prelude.hpp"
 #include "luminary/core/text/Encoding.hpp"
 #include "luminary/colour/rgb/Color.hpp"
+#include "luminary/core/diagnostics/DebugCounters.hpp"
 #include "GUI.hpp"
 #include "Widgets/ScrollBar.hpp"
 #include "format.hpp"
@@ -127,6 +131,29 @@ bool auto_dismiss_dialogs()
     }();
     return auto_dismiss;
 }
+
+// PREFLIGHT_AUTO_DISMISS_YES (read once per process): the title text of the questions the switch answers Yes
+static const std::string &auto_dismiss_yes_title()
+{
+    static const std::string title = []()
+    {
+        const char *value = std::getenv("PREFLIGHT_AUTO_DISMISS_YES");
+        return value != nullptr ? std::string(value) : std::string();
+    }();
+    return title;
+}
+
+// PREFLIGHT_AUTO_DISMISS_YES_TEXT (read once per process): the message text a question selected by its title must
+// hold to be answered Yes; empty where the variable is not set
+static const std::string &auto_dismiss_yes_text()
+{
+    static const std::string text = []()
+    {
+        const char *value = std::getenv("PREFLIGHT_AUTO_DISMISS_YES_TEXT");
+        return value != nullptr ? std::string(value) : std::string();
+    }();
+    return text;
+}
 #endif
 
 int MsgDialog::ShowModal()
@@ -136,7 +163,7 @@ int MsgDialog::ShowModal()
     if (!auto_dismiss_dialogs())
         return wxDialog::ShowModal();
 
-    // A question is declined (Cancel, else No), so the switch never agrees to anything, and it is
+    // A question is declined (Cancel, else No), so the switch agrees to nothing it was not told to, and it is
     // reported: an automated run answers questions ahead through the application config, so reaching
     // one is its setup's mistake. A notice closes with its own default.
     const bool question = get_button(wxID_YES) != nullptr || get_button(wxID_NO) != nullptr ||
@@ -148,7 +175,14 @@ int MsgDialog::ShowModal()
         answer = wxID_NO;
     else if (wxWindow *default_item = GetDefaultItem(); default_item != nullptr)
         answer = default_item->GetId();
-    // The title and the message text, so the log says what was answered
+    // The switch never presses a button that acts: a notice whose default would act closes as its other button does
+    if (answer == wxID_APPLY)
+    {
+        DBG_COUNT_LOAD("GUI_NOTICE_ACTION_WITHHELD");
+        answer = GetAffirmativeId();
+    }
+    // The title and the message text, so the log says what was answered. A read-only text control is message text;
+    // an editable one holds what was typed and is left out.
     wxString text;
     std::function<void(wxWindow *)> collect = [&text, &collect](wxWindow *window)
     {
@@ -158,11 +192,32 @@ int MsgDialog::ShowModal()
                 text += " " + html->ToText();
             else if (auto *label = dynamic_cast<wxStaticText *>(child))
                 text += " " + label->GetLabel();
+            else if (auto *shown = dynamic_cast<wxTextCtrl *>(child); shown != nullptr && !shown->IsEditable())
+                text += " " + shown->GetValue();
             collect(child);
         }
     };
     collect(this);
-    GuiBudget::dialog_dismissed(into_u8(GetTitle() + " |" + text.Left(600)), question);
+    // The message text as the trace line writes it: the first 600 characters, each tab and line break one space
+    std::string shown_text = into_u8(text.Left(600));
+    for (char &c : shown_text)
+        if (c == '\t' || c == '\n' || c == '\r')
+            c = ' ';
+    const std::string title = into_u8(GetTitle());
+    // A question with a Yes button whose title holds the PREFLIGHT_AUTO_DISMISS_YES text is answered Yes when its
+    // message text holds the PREFLIGHT_AUTO_DISMISS_YES_TEXT text, so a run takes the one branch it names. A title
+    // given without a text agrees to nothing: a question the title selects and the text does not confirm keeps the
+    // answer above (Cancel, else No) and is counted.
+    if (const std::string &yes_title = auto_dismiss_yes_title();
+        !yes_title.empty() && get_button(wxID_YES) != nullptr && title.find(yes_title) != std::string::npos)
+    {
+        if (const std::string &yes_text = auto_dismiss_yes_text();
+            !yes_text.empty() && shown_text.find(yes_text) != std::string::npos)
+            answer = wxID_YES;
+        else
+            DBG_COUNT_LOAD("GUI_AUTO_YES_TEXT_MISMATCH");
+    }
+    GuiBudget::dialog_dismissed(title + " |" + shown_text, question, answer == wxID_YES);
     return answer;
 #else
     return wxDialog::ShowModal();
@@ -256,27 +311,6 @@ static void add_msg_content(MsgDialog *parent, wxBoxSizer *content_sizer, const 
     SetWindowPos((HWND) html->GetHandle(), NULL, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_FRAMECHANGED);
 #endif
 
-    // count lines in the message
-    int msg_lines = 0;
-    if (!content.is_monospaced_font)
-    {
-        int line_len = 55; // count of symbols in one line
-        int start_line = 0;
-        for (auto i = content.msg.begin(); i != content.msg.end(); ++i)
-        {
-            if (*i == '\n')
-            {
-                int cur_line_len = i - content.msg.begin() - start_line;
-                start_line = i - content.msg.begin();
-                if (cur_line_len == 0 || line_len > cur_line_len)
-                    msg_lines++;
-                else
-                    msg_lines += std::lround((double) (cur_line_len) / line_len);
-            }
-        }
-        msg_lines++;
-    }
-
     wxFont font = wxGetApp().normal_font(); //wxSystemSettings::GetFont(wxSYS_DEFAULT_GUI_FONT);
     wxFont monospace = wxGetApp().code_font();
     wxColour text_clr = wxGetApp().get_label_clr_default();
@@ -342,13 +376,14 @@ static void add_msg_content(MsgDialog *parent, wxBoxSizer *content_sizer, const 
                                "</html>",
                                bgr_clr_str, text_clr_str, from_u8(msg_escaped)));
 
+    // The callback is copied: the content may be a temporary that is gone before a link is clicked
     html->Bind(wxEVT_HTML_LINK_CLICKED,
-               [parent, &content](wxHtmlLinkEvent &event)
+               [parent, on_link_clicked = content.on_link_clicked](wxHtmlLinkEvent &event)
                {
-                   if (content.on_link_clicked)
+                   if (on_link_clicked)
                    {
                        parent->EndModal(wxID_CLOSE);
-                       content.on_link_clicked(into_u8(event.GetLinkInfo().GetHref()));
+                       on_link_clicked(into_u8(event.GetLinkInfo().GetHref()));
                    }
                    else
                        wxGetApp().open_browser_with_warning_dialog(event.GetLinkInfo().GetHref(), parent, false);
@@ -633,6 +668,57 @@ InfoDialog::InfoDialog(wxWindow *parent, const wxString &title, const wxString &
 {
     add_msg_content(this, content_sizer, HtmlContent{msg, false, is_marked_msg});
     finalize();
+}
+
+InfoDialog::InfoDialog(wxWindow *parent, const wxString &title, const wxString &msg, bool is_marked_msg,
+                       const wxString &note, const wxString &action_label, const wxString &close_label)
+    : MsgDialog(parent, wxString::Format(_L("%s information"), PREFLIGHT_APP_NAME), title, wxICON_INFORMATION), msg(msg)
+{
+    add_msg_content(this, content_sizer, HtmlContent{msg, false, is_marked_msg});
+
+    // Under the list with no stretch: it does not scroll with the list and keeps its height when the dialog is short
+    auto *note_text = new wxStaticText(this, wxID_ANY, note);
+    note_text->SetFont(GetFont());
+    note_text->Wrap(CONTENT_WIDTH * wxGetApp().em_unit());
+    content_sizer->Add(note_text, 0, wxTOP, GetScaledVertSpacing());
+
+    // The button that acts stays left on screen; the one that closes is the default, has the focus and comes first in
+    // the tab order, so the first control that can take the focus writes nothing
+    wxButton *action_button = add_button(wxID_APPLY, false, action_label);
+    wxButton *close_button = add_button(wxID_OK, true, close_label);
+    close_button->MoveBeforeInTabOrder(action_button);
+
+    finalize();
+
+    // finalize() sizes the dialog to its content and centres it on the main frame without looking at the display.
+    // Keep it inside the client area of the display it is on, or the primary display when it is on none: the list is
+    // the only item that stretches, so the sizers shorten the list alone and it scrolls.
+#ifdef __WXGTK__
+    // On GTK a dialog not shown yet has no window of its own, and the display of such a dialog is the primary one, so
+    // the display is the one under the dialog's centre. wxDisplay cannot be copied: the selected operand initializes
+    // the display directly.
+    const wxRect placed = GetRect();
+    const int centre_display = wxDisplay::GetFromPoint(
+        wxPoint(placed.x + placed.width / 2, placed.y + placed.height / 2));
+    if (const wxDisplay display = centre_display != wxNOT_FOUND ? wxDisplay(unsigned(centre_display)) : wxDisplay();
+        display.IsOk())
+#else
+    if (const wxDisplay display(this); display.IsOk())
+#endif
+    {
+        const wxRect area = display.GetClientArea();
+        if (!area.IsEmpty())
+        {
+            const wxRect current = GetRect();
+            wxRect kept = current;
+            kept.width = std::min(kept.width, area.width);
+            kept.height = std::min(kept.height, area.height);
+            kept.x = std::clamp(kept.x, area.x, area.x + area.width - kept.width);
+            kept.y = std::clamp(kept.y, area.y, area.y + area.height - kept.height);
+            if (kept != current)
+                SetSize(kept, wxSIZE_ALLOW_MINUS_ONE);
+        }
+    }
 }
 
 wxString get_wraped_wxString(const wxString &in, size_t line_len /*=80*/)

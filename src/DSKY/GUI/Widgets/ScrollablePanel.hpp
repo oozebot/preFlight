@@ -33,7 +33,7 @@ public:
     // Compatibility methods for wxScrolledWindow replacement
     wxSizer *GetSizer() const { return m_content ? m_content->GetSizer() : nullptr; }
     void SetSizer(wxSizer *sizer) { SetContentSizer(sizer); }
-    void FitInside() { UpdateScrollbar(); }
+    void FitInside() override { UpdateScrollbar(); }
     void SetScrollRate(int, int) {} // No-op for compatibility
 
     // Scroll to a specific position

@@ -10,16 +10,36 @@
 #include "luminary/presets/bundle/PresetBundle.hpp"
 #include "luminary/platform/paths/Paths.hpp"
 #include "luminary/model/build_volume/BuildVolume.hpp"
+#include "luminary/core/diagnostics/DebugCounters.hpp"
 
 #include <regex>
 #include <sstream>
 #include <boost/algorithm/string/replace.hpp>
 #include <boost/log/trivial.hpp>
+#include <boost/nowide/iostream.hpp>
 #include <boost/property_tree/json_parser.hpp>
 #include <boost/property_tree/ptree_fwd.hpp>
 
 namespace Luminary
 {
+
+// Lists each preset whose loaded values were substituted, in the lines the console prints for a substituted --load
+// file or project. They go to the error stream, so a query's JSON on the output stream stays readable.
+static void print_preset_substitutions(const PresetsConfigSubstitutions &presets_substitutions)
+{
+    for (const PresetConfigSubstitutions &preset : presets_substitutions)
+    {
+        DBG_COUNT_LOAD("CONSOLE_PRESET_SUBSTITUTED");
+        const std::string &source = preset.preset_file.empty() ? preset.preset_name : preset.preset_file;
+        boost::nowide::cerr << "The following configuration values were substituted when loading \"" << source
+                            << "\":\n";
+        for (const ConfigSubstitution &subst : preset.substitutions)
+            boost::nowide::cerr << "\tkey = \"" << (subst.opt_def ? subst.opt_def->opt_key : std::string())
+                                << "\"\t loaded = \"" << subst.old_value << "\"\tsubstituted = \""
+                                << (subst.new_value ? subst.new_value->serialize() : std::string()) << "\"\n";
+    }
+    boost::nowide::cerr.flush();
+}
 
 static bool load_preset_bundle_from_datadir(PresetBundle &preset_bundle)
 {
@@ -49,12 +69,14 @@ static bool load_preset_bundle_from_datadir(PresetBundle &preset_bundle)
     preset_bundle.set_default_suppressed(app_config.get_bool("no_defaults"));
     try
     {
-        auto preset_substitutions =
+        // The rule the application loads with at its start. A preset with a substituted value is listed and used with
+        // that value, as the application uses it, so one stale number does not refuse the whole data directory.
+        const PresetsConfigSubstitutions preset_substitutions =
             preset_bundle.load_presets(app_config, ForwardCompatibilitySubstitutionRule::EnableSystemSilent);
         if (!preset_substitutions.empty())
         {
             BOOST_LOG_TRIVIAL(error) << "Some substitutions are found during loading presets.";
-            return false;
+            print_preset_substitutions(preset_substitutions);
         }
 
         // Post-process vendor map to delete non-installed models/varians

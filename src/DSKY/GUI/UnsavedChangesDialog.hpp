@@ -153,8 +153,6 @@ public:
     void UpdateItemEnabling(wxDataViewItem item);
     bool IsEnabledItem(const wxDataViewItem &item);
 
-    unsigned int GetColumnCount() const override { return colMax; }
-    wxString GetColumnType(unsigned int col) const override;
     void Rescale();
 
     wxDataViewItem Delete(const wxDataViewItem &item);
@@ -232,6 +230,27 @@ public:
 
     std::vector<std::string> options(Preset::Type type, bool selected);
     std::vector<std::string> selected_options();
+
+#ifdef PREFLIGHT_TEST_HOOKS
+    struct RowForTest
+    {
+        std::string key; // the row's full key
+        Preset::Type type;
+        bool ticked;
+    };
+    // Unticks the row of a full key and a preset type as a click on its box does; false when there is no such row
+    bool untick_row_for_test(const std::string &key, Preset::Type type);
+    // Every row of an option, with whether it is ticked
+    std::vector<RowForTest> rows_for_test();
+    // Ticks or unticks the box of a row's node "<type>/<full key>" through the model's ChangeValue, the call a
+    // click on the box makes, so the control's value-changed event follows; false when there is no such row
+    bool tick_node_for_test(const std::string &node, bool value);
+    // A node's name: "<type>/<full key>" for a row, "<type>", "<type>/<category>" or "<type>/<category>/<group>"
+    // for the nodes above the rows, with <type> print, filament or printer
+    std::string node_for_test(const wxDataViewItem &item) const;
+    // Every node above the rows, in the tree's order, with whether its box is ticked
+    std::vector<std::pair<std::string, bool>> upper_nodes_for_test();
+#endif
 };
 
 // Discard and Cancel buttons are always but next buttons are optional
@@ -276,15 +295,23 @@ class UnsavedChangesDialog : public DPIDialog
 
     // selected action after Dialog closing
     Action m_exit_action{Action::Undef};
+    // The stored answer was given up because the user cancelled the form that names the new preset
+    bool m_stored_answer_cancelled{false};
     // preset names which are modified in SavePresetDialog and related types
     std::vector<std::pair<std::string, Preset::Type>> names_and_types;
     // additional action buttons used in dialog
     int m_buttons{ActionButtons::TRANSFER | ActionButtons::SAVE};
 
+#ifdef PREFLIGHT_TEST_HOOKS
+    // The collection the dialog was built for, the one its buttons save
+    PresetCollection *m_dependent_presets{nullptr};
+#endif
+
 public:
-    // show unsaved changes when preset is switching
+    // show unsaved changes when preset is switching. With use_stored_answer false the dialog neither reads
+    // nor writes the answer "Remember my choice" stores and has no such box
     UnsavedChangesDialog(Preset::Type type, PresetCollection *dependent_presets,
-                         const std::string &new_selected_preset = std::string());
+                         const std::string &new_selected_preset = std::string(), bool use_stored_answer = true);
     // show unsaved changes for all another cases
     UnsavedChangesDialog(const wxString &caption, const wxString &header, const std::string &app_config_key,
                          int act_buttons);
@@ -304,6 +331,9 @@ public:
     bool save_preset() const { return m_exit_action == Action::Save; }
     bool transfer_changes() const { return m_exit_action == Action::Transfer; }
     bool discard() const { return m_exit_action == Action::Discard; }
+    // The stored answer asked for a save and the user cancelled the form that names the new preset, so no action is
+    // chosen: the caller shows the dialog and asks, as it does when no answer is stored
+    bool stored_answer_cancelled() const { return m_stored_answer_cancelled; }
 
     // get full bundle of preset names and types for saving
     const std::vector<std::pair<std::string, Preset::Type>> &get_names_and_types() { return names_and_types; }
@@ -317,9 +347,33 @@ public:
 
     static wxString msg_success_saved_modifications(size_t saved_presets_cnt);
 
+#ifdef PREFLIGHT_TEST_HOOKS
+    struct ScriptedAnswer
+    {
+        Action action = Action::Undef;          // Save, Transfer or Discard; Undef answers Cancel
+        std::vector<std::string> unticked_keys; // rows to untick, by their full key
+    };
+    struct ScriptedRow
+    {
+        std::string key; // the row's full key, "retract_length#0" or "extruders_count"
+        Preset::Type type;
+        bool ticked;
+    };
+    // The answer the next dialog takes in place of being shown; it serves one dialog
+    static void set_scripted_answer(const ScriptedAnswer &answer);
+    // Whether a dialog took the answer since it was set, and that dialog's rows after the unticking
+    static bool scripted_answer_taken();
+    static std::vector<ScriptedRow> last_scripted_rows();
+    int ShowModal() override;
+#endif
+
 protected:
     void on_dpi_changed(const wxRect &suggested_rect) override;
     void on_sys_color_changed() override;
+
+private:
+    // Gives up the stored answer after its name form was cancelled, so the dialog asks as if no answer were stored
+    void ask_instead_of_stored_answer();
 };
 
 //------------------------------------------

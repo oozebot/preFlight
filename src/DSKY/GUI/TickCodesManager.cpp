@@ -712,7 +712,7 @@ ConflictType TickCodeManager::is_conflict_tick(const TickCode &tick, Mode main_m
         // We should mark a tick as a "MeaninglessToolChange",
         // if it has a ToolChange to the same extruder
         auto it = ticks.find(tick);
-        if (it->extruder > colors.size())
+        if (size_t(it->extruder) > colors.size())
             return ctNotPossibleToolChange;
 
         if (it == ticks.begin())
@@ -733,7 +733,7 @@ std::string TickCodeManager::get_color_for_tool_change_tick(std::set<TickCode>::
 {
     const int current_extruder = it->extruder == 0 ? std::max<int>(only_extruder_id, 1) : it->extruder;
 
-    if (current_extruder > colors.size())
+    if (size_t(current_extruder) > colors.size())
         return it->color;
 
     auto it_n = it;

@@ -4,6 +4,7 @@
 ///|/
 #include "Sidebar.hpp"
 #include <algorithm>
+#include <cmath>
 #include <iterator>
 #include <wx/wupdlock.h>
 #include <boost/log/trivial.hpp>
@@ -15,11 +16,14 @@
 #include "luminary/core/Raii.hpp"
 #include "luminary/core/diagnostics/DebugCounters.hpp"
 #include "GuiBudget.hpp"
+#include "GuiTestHooks.hpp"
 #include "Widgets/CategoryBar.hpp"
 #include "Widgets/CollapsibleSection.hpp"
 #include "Widgets/RowIcons.hpp"
 #include "Widgets/SwitchButton.hpp"
+#include "CalibrationFields.hpp"
 #include "ConfigManipulation.hpp"
+#include "Field.hpp"
 #include "GUI.hpp"
 #include "GUI_App.hpp"
 #include "GUI_ObjectList.hpp"
@@ -28,6 +32,7 @@
 #include "GUI_ObjectLayers.hpp"
 #include "Plater.hpp"
 #include "PresetComboBoxes.hpp"
+#include "BitmapComboBox.hpp"
 #include "wxExtensions.hpp"
 #include "I18N.hpp"
 #include "format.hpp"
@@ -37,6 +42,10 @@
 #include "WipeTowerDialog.hpp"
 #include "PhysicalPrinterDialog.hpp"
 #include "ThumbnailsDialog.hpp"
+#include "BedTypesDialog.hpp"
+#include "NozzlesDialog.hpp"
+#include "OverhangSpeedOrder.hpp"
+#include "OverhangCurvePanel.hpp"
 #include "MsgDialog.hpp"
 
 #include <wx/dcbuffer.h>
@@ -66,15 +75,20 @@
 #endif
 #include <functional>
 #include <set>
+#include <sstream>
 #include <wx/statbmp.h>
 #include <wx/weakref.h>
 #include <wx/colordlg.h>
 #include <wx/clrpicker.h>
 
 #include "luminary/config/thumbnails/Thumbnails.hpp"
+#include "luminary/config/bed_types/BedTypes.hpp"
+#include "luminary/config/nozzles/Nozzles.hpp"
+#include "luminary/config/nozzles/TunedNozzles.hpp"
 #include "luminary/presets/preset/Preset.hpp"
 #include "luminary/presets/bundle/PresetBundle.hpp"
 #include "luminary/config/catalog/PrintConfig.hpp"
+#include "luminary/config/catalog/MachineLimits.hpp"
 #include "luminary/layer/settings_spec/SettingsSpec.hpp"
 #include <string_view>
 #include "luminary/model/scene/Model.hpp"
@@ -493,12 +507,497 @@ static ConfigOptionFloats *float_values(DynamicPrintConfig &config, const std::s
     return dynamic_cast<ConfigOptionFloats *>(config.optptr(key, create));
 }
 
+wxString numeric_field_text(double value)
+{
+    return double_to_string(value);
+}
+
+wxString numeric_field_text(const std::string &serialized)
+{
+    std::string number = serialized;
+    const bool percent = !number.empty() && number.back() == '%';
+    if (percent)
+        number.pop_back();
+    double value = 0.;
+    if (number.empty() || !from_u8(number).ToCDouble(&value) || !std::isfinite(value))
+        return from_u8(serialized);
+    return numeric_field_text(value) + (percent ? "%" : "");
+}
+
+std::string numeric_field_value(const wxString &text, const std::string &current)
+{
+    if (text == numeric_field_text(current))
+        return current;
+    if (current.find(',') != std::string::npos)
+        return into_u8(text);
+    // The first comma is the decimal separator
+    wxString value = text;
+    value.Replace(",", ".", false);
+    return into_u8(value);
+}
+
+// Whether item is one plain decimal number and nothing else but surrounding spaces and, where
+// allow_percent, a trailing percent sign: an optional sign, digits with an optional decimal point and
+// an optional exponent, or for an integer digits only
+static bool is_plain_number(const std::string &item, bool allow_percent, bool integer)
+{
+    const size_t n = item.size();
+    size_t i = 0;
+    const auto skip_spaces = [&]()
+    {
+        while (i < n && (item[i] == ' ' || item[i] == '\t'))
+            ++i;
+    };
+    const auto skip_digits = [&]()
+    {
+        const size_t start = i;
+        while (i < n && item[i] >= '0' && item[i] <= '9')
+            ++i;
+        return i - start;
+    };
+    skip_spaces();
+    if (i < n && (item[i] == '+' || item[i] == '-'))
+        ++i;
+    size_t digits = skip_digits();
+    if (!integer && i < n && item[i] == '.')
+    {
+        ++i;
+        digits += skip_digits();
+    }
+    if (digits == 0)
+        return false;
+    if (!integer && i < n && (item[i] == 'e' || item[i] == 'E'))
+    {
+        ++i;
+        if (i < n && (item[i] == '+' || item[i] == '-'))
+            ++i;
+        if (skip_digits() == 0)
+            return false;
+    }
+    skip_spaces();
+    if (allow_percent && i < n && item[i] == '%')
+    {
+        ++i;
+        skip_spaces();
+    }
+    return i == n;
+}
+
+// Reads one number of a serialized value: a plain number that the config options' stream parse
+// reads within its type's range, and finite
+static bool number_item_value(const std::string &item, bool allow_percent, bool integer, double &value)
+{
+    if (!is_plain_number(item, allow_percent, integer))
+        return false;
+    std::istringstream iss(item);
+    if (integer)
+    {
+        int number = 0;
+        iss >> number;
+        value = number;
+    }
+    else
+        iss >> value;
+    return !iss.fail() && std::isfinite(value);
+}
+
+// Whether serialized text is a whole value of a numeric option, so that storing it neither fails nor
+// keeps only a leading number: one number, or for a vector comma-separated numbers and, where the
+// option is nullable, "nil" items
+static bool is_numeric_option_value(const ConfigOptionDef *def, const std::string &serialized)
+{
+    bool vector = false, percent = false, integer = false;
+    switch (def != nullptr ? def->type : coNone)
+    {
+    case coFloat:
+        break;
+    case coPercent:
+    case coFloatOrPercent:
+        percent = true;
+        break;
+    case coInt:
+        integer = true;
+        break;
+    case coFloats:
+        vector = true;
+        break;
+    case coPercents:
+    case coFloatsOrPercents:
+        vector = percent = true;
+        break;
+    case coInts:
+        vector = integer = true;
+        break;
+    default:
+        return false;
+    }
+    std::vector<std::string> items;
+    if (vector)
+        boost::split(items, serialized, boost::is_any_of(","));
+    else
+        items.push_back(serialized);
+    for (const std::string &item : items)
+    {
+        double value = 0.;
+        const bool nil = vector && def->nullable && boost::trim_copy(item) == "nil";
+        if (!nil && !number_item_value(item, percent, integer, value))
+            return false;
+    }
+    return true;
+}
+
+// The value a numeric field showing one number of a vector stands for, current being the stored
+// number: a field still showing it gives it back, other text only when it is one whole number, stored
+// as the field shows it (rounded to the decimals it displays)
+static bool numeric_field_value(const wxString &text, double current, double &value)
+{
+    if (text == numeric_field_text(current))
+    {
+        value = current;
+        return true;
+    }
+    if (!number_item_value(numeric_field_value(text, std::string()), false, false, value))
+        return false;
+    value = shown_number(value);
+    return true;
+}
+
+// The number of "Invalid numeric input." boxes shown, so a caller can tell that a store it caused showed one
+static unsigned s_invalid_number_boxes = 0;
+
+// Reports text a numeric field did not store, as the settings pages do; an emptied field only shows
+// the stored value again. Called once the field shows the stored value, so a focus change while the
+// message is open never reads the rejected text.
+static void report_invalid_number(const wxString &text)
+{
+    if (!text.empty())
+    {
+        ++s_invalid_number_boxes;
+        show_error(wxGetApp().mainframe, _L("Invalid numeric input."));
+    }
+}
+
+// The text an extruder offset's X or Y field shows for a number
+static wxString offset_axis_text(double value)
+{
+    return wxString::Format("%g", value);
+}
+
+// The number an extruder offset field stands for, current being the stored axis: a field still showing
+// it gives it back with all its digits, other text only when it is one whole number, read as typed
+static bool offset_axis_value(const wxString &text, double current, double &value)
+{
+    if (text == offset_axis_text(current))
+    {
+        value = current;
+        return true;
+    }
+    return number_item_value(numeric_field_value(text, std::string()), false, false, value);
+}
+
+// The point an extruder's X and Y fields stand for. When either field is not one whole number,
+// nothing is read, both fields show the stored point again and the rejected text is reported.
+static bool point_fields_value(const ConfigOptionPoints *stored, size_t idx, wxTextCtrl *x_field, wxTextCtrl *y_field,
+                               Vec2d &point)
+{
+    const Vec2d current = stored != nullptr && idx < stored->values.size() ? stored->values[idx] : Vec2d(0, 0);
+    const wxString x_text = x_field->GetValue(), y_text = y_field->GetValue();
+    double x = 0., y = 0.;
+    const bool x_ok = offset_axis_value(x_text, current.x(), x);
+    const bool y_ok = offset_axis_value(y_text, current.y(), y);
+    if (x_ok && y_ok)
+    {
+        point = Vec2d(x, y);
+        return true;
+    }
+    x_field->ChangeValue(offset_axis_text(current.x()));
+    y_field->ChangeValue(offset_axis_text(current.y()));
+    // The first field holding text that is not a number, one message for both
+    report_invalid_number(!x_ok && !x_text.empty() ? x_text : y_ok ? wxString() : y_text);
+    return false;
+}
+
+// Whether a text field of this option holds numbers, shown by numeric_field_text
+static bool is_numeric_text_option(const ConfigOptionDef *def)
+{
+    switch (def != nullptr ? def->type : coNone)
+    {
+    case coFloat:
+    case coFloats:
+    case coPercent:
+    case coPercents:
+    case coFloatOrPercent:
+    case coFloatsOrPercents:
+        return true;
+    default:
+        return false;
+    }
+}
+
+// The text a text field shows for a serialized value: numbers through numeric_field_text, any
+// other text as stored
+static wxString field_text(const ConfigOptionDef *def, const std::string &serialized)
+{
+    return is_numeric_text_option(def) ? numeric_field_text(serialized) : from_u8(serialized);
+}
+
+std::string typed_numeric_field_value(const ConfigOptionDef *def, const wxString &text, const std::string &current)
+{
+    const std::string value = numeric_field_value(text, current);
+    if (text == numeric_field_text(current) || !is_numeric_text_option(def))
+        return value;
+    std::vector<std::string> items, stored_items;
+    boost::split(items, value, boost::is_any_of(","));
+    boost::split(stored_items, current, boost::is_any_of(","));
+    std::string typed;
+    for (size_t i = 0; i < items.size(); ++i)
+    {
+        std::string item = items[i];
+        // An item of a list that still holds the stored item keeps all its digits
+        const bool kept = items.size() > 1 && i < stored_items.size() &&
+                          boost::trim_copy(item) == boost::trim_copy(stored_items[i]);
+        double number = 0.;
+        if (!kept && number_item_value(item, true, false, number) && shown_number(number) != number)
+            item = shown_number_text(number) + (boost::trim_copy(item).back() == '%' ? "%" : "");
+        if (i > 0)
+            typed += ',';
+        typed += item;
+    }
+    return typed;
+}
+
+// The value a nullable row's field text stands for, stored being the serialized value: numbers in
+// their serialized form, a typed one as the field shows it, empty when the text is not a whole value
+// of a numeric option, any other text as it is
+static std::string remembered_field_value(const ConfigOptionDef *def, const wxString &text, const std::string &stored)
+{
+    if (!is_numeric_text_option(def) && (def == nullptr || def->type != coInts))
+        return into_u8(text);
+    const std::string value = typed_numeric_field_value(def, text, stored);
+    return is_numeric_option_value(def, value) ? value : std::string();
+}
+
+// Puts a numeric option's original serialized value back into the config with all its digits: the
+// saved preset's option when it serializes to original, else original itself. Returns the serialized
+// value the field is to show. Any other option, or original that is not a whole value of the option,
+// stores nothing and returns original.
+static std::string restore_numeric_value(DynamicPrintConfig &config, const DynamicPrintConfig &saved,
+                                         const std::string &opt_key, const std::string &original)
+{
+    const ConfigOptionDef *def = print_config_def.get(opt_key);
+    if (!is_numeric_text_option(def) || !is_numeric_option_value(def, original))
+        return original;
+    if (saved.has(opt_key) && saved.opt_serialize(opt_key) == original)
+        config.set_key_value(opt_key, saved.option(opt_key)->clone());
+    else
+        config.set_deserialize_strict(opt_key, original);
+    return config.opt_serialize(opt_key);
+}
+
+// The same for entry idx of a float list (an extruder's entry, a machine limit's first value), original
+// being that entry's serialized number. restored receives the stored number; false when original is not
+// one number or the list has no such entry.
+static bool restore_float_entry(DynamicPrintConfig &config, const DynamicPrintConfig &saved, const std::string &opt_key,
+                                size_t idx, const std::string &original, double &restored)
+{
+    ConfigOptionFloats *values = float_values(config, opt_key, false);
+    if (values == nullptr || idx >= values->values.size() || !number_item_value(original, false, false, restored))
+        return false;
+    // The saved entry carries the digits its serialized form drops
+    const ConfigOptionFloats *saved_values = float_values(saved, opt_key);
+    if (saved_values != nullptr && idx < saved_values->values.size() &&
+        float_to_string_decimal_point(saved_values->values[idx]) == float_to_string_decimal_point(restored))
+        restored = saved_values->values[idx];
+    values->values[idx] = restored;
+    return true;
+}
+
+// Shows text in a field that does not already show it
+template<class TextField>
+static void show_field_text(TextField *field, const wxString &text)
+{
+    if (field->GetValue() != text)
+        field->SetValue(text);
+}
+
+// The text a text field shows for an option of the config: a string option's own text
+// (config_text_value), a number as numeric_field_text shows it, any other value serialized
+static wxString option_field_text(const DynamicPrintConfig &config, const std::string &opt_key)
+{
+    if (!config.has(opt_key))
+        return wxString();
+    const ConfigOptionDef *def = print_config_def.get(opt_key);
+    if (def != nullptr && (def->type == coString || def->type == coStrings))
+        return from_u8(config_text_value(config, opt_key));
+    return field_text(def, config.opt_serialize(opt_key));
+}
+
+// Stores a text row's field text. A string option takes the text as typed, and only when it differs from
+// the stored text; an option of another type is stored through the deserializer. Returns whether the
+// config changed.
+static bool store_text_field(DynamicPrintConfig &config, const std::string &opt_key, const wxString &text)
+{
+    const ConfigOptionDef *def = print_config_def.get(opt_key);
+    if (def == nullptr)
+        return false;
+    const std::string typed = into_u8(text);
+    const bool is_string = def->type == coString || def->type == coStrings;
+    if (is_string)
+    {
+        if (typed == config_text_value(config, opt_key))
+            return false;
+        // The field still showed the serialized form, or that exact text was typed: stored as typed
+        if (config.has(opt_key) && typed == config.opt_serialize(opt_key))
+            DBG_COUNT_LOAD("SIDEBAR_TEXT_ROW_SHOWS_SERIALIZED");
+        if (set_config_text_value(config, opt_key, typed))
+            return true;
+    }
+    // An option that is not a string is stored through the deserializer; a string the text store
+    // refused stores nothing
+    DBG_COUNT_LOAD("SIDEBAR_TEXT_ROW_NOT_STRING");
+    if (is_string)
+        return false;
+    const std::string before = config.has(opt_key) ? config.opt_serialize(opt_key) : std::string();
+    config.set_deserialize_strict(opt_key, typed);
+    return config.opt_serialize(opt_key) != before;
+}
+
+// Shows a string option's text in its list of suggested entries: the entry equal to it selected, else
+// the text itself
+static void show_list_text(::ComboBox *combo, const ConfigOptionDef *def, const wxString &text)
+{
+    if (def != nullptr && def->enum_def && def->enum_def->has_values())
+    {
+        const auto &values = def->enum_def->values();
+        for (size_t idx = 0; idx < values.size(); ++idx)
+            if (from_u8(values[idx]) == text)
+            {
+                combo->SetSelection(static_cast<int>(idx));
+                return;
+            }
+    }
+    combo->SetValue(text);
+}
+
+// Counts a number a sidebar field held to its range. With report set, for a float, a percent or a
+// number-or-percent option, it also posts the message the Settings pages show, to open once the handler
+// that stored the value has ended.
+static void note_held_number(const ConfigOptionDef *def, bool report)
+{
+    DBG_COUNT_LOAD("FIELD_NUMBER_HELD_TO_RANGE");
+    if (!report || def == nullptr || def->type == coInt || def->type == coInts)
+        return;
+    wxGetApp().CallAfter([]() { show_error(wxGetApp().mainframe, _L("Input value is out of range")); });
+}
+
+// A number typed into the field of one entry of a list, current being the stored entry: a number other
+// than current that lies beyond the option's declared limits takes the limit, as the field shows it.
+// Returns where the typed number lay.
+static NumberRange hold_typed_entry(const ConfigOptionDef *def, double current, double &value)
+{
+    if (def == nullptr || value == current)
+        return NumberRange::Inside;
+    const RangedNumber held = hold_to_range(*def, value);
+    if (held.range != NumberRange::Inside)
+        value = shown_number(held.value);
+    return held.range;
+}
+
+// Stores a numeric field's text in the config in the serialized form, a typed number as the field
+// shows it, held to the option's declared limits, and shows the stored value back in the field. A field
+// still showing the stored value leaves it as it is. Text that is not a whole value of the option stores
+// nothing: the field shows the value stored before and the text is reported.
+template<class TextField>
+static void store_numeric_field(DynamicPrintConfig &config, const std::string &opt_key, TextField *field)
+{
+    const wxString text = field->GetValue();
+    std::string stored = config.has(opt_key) ? config.opt_serialize(opt_key) : std::string();
+    const ConfigOptionDef *def = print_config_def.get(opt_key);
+    const std::string value = typed_numeric_field_value(def, text, stored);
+    const bool valid = is_numeric_option_value(def, value);
+    HeldNumbers held;
+    // Storing the unchanged serialized form again would drop the digits it does not carry
+    if (valid && value != stored)
+    {
+        config.set_deserialize_strict(opt_key, value);
+        if (def != nullptr)
+            if (ConfigOption *option = config.option(opt_key); option != nullptr)
+                held = hold_option_to_range(*def, *option);
+        stored = config.opt_serialize(opt_key);
+    }
+    show_field_text(field, numeric_field_text(stored));
+    if (!valid && value != stored)
+        report_invalid_number(text);
+    if (held.any())
+        note_held_number(def, held.outside > 0);
+}
+
+// The text of an enum's combo item idx: the label, localized when the enum has labels
+static wxString enum_item_text(const ConfigOptionEnumDef &enum_def, size_t idx)
+{
+    const std::string &label = enum_def.label(int(idx));
+    return enum_def.has_labels() ? _(from_u8(label)) : from_u8(label);
+}
+
+// Selects the combo item showing the enum value. A combo may hold a subset of the enum's items, so the item
+// is found by its label; when no item has it, the value's index stands in if the combo has that many items,
+// else the first item. A value the enum does not define leaves the combo as it is.
+static void select_enum_value(::ComboBox *combo, const ConfigOptionDef *def, const std::string &value)
+{
+    if (combo == nullptr || def == nullptr || !def->enum_def || !def->enum_def->has_values())
+        return;
+    const std::optional<int> idx = def->enum_def->value_to_index(value);
+    if (!idx.has_value())
+        return;
+    const wxString text = enum_item_text(*def->enum_def, size_t(*idx));
+    const int count = int(combo->GetCount());
+    int item = (*idx < count && combo->GetString(unsigned(*idx)) == text) ? *idx : combo->FindString(text, true);
+    if (item == wxNOT_FOUND)
+    {
+        DBG_COUNT_LOAD("GUI_ENUM_COMBO_LABEL_UNMATCHED");
+        if (count == 0)
+            return;
+        item = *idx < count ? *idx : 0;
+    }
+    combo->SetSelection(item);
+}
+
+// The enum value the combo's selected item shows, found by the item's label; std::nullopt when nothing is
+// selected. When the text matches no label, the selection's index stands in if the enum has that many values.
+static std::optional<std::string> selected_enum_value(const ::ComboBox *combo, const ConfigOptionDef *def)
+{
+    if (combo == nullptr || def == nullptr || !def->enum_def || !def->enum_def->has_values())
+        return std::nullopt;
+    const int sel = combo->GetSelection();
+    if (sel == wxNOT_FOUND)
+        return std::nullopt;
+    const std::vector<std::string> &values = def->enum_def->values();
+    const wxString text = combo->GetString(unsigned(sel));
+    if (size_t(sel) < values.size() && enum_item_text(*def->enum_def, size_t(sel)) == text)
+        return values[size_t(sel)];
+    for (size_t i = 0; i < values.size(); ++i)
+        if (enum_item_text(*def->enum_def, i) == text)
+            return values[i];
+    DBG_COUNT_LOAD("GUI_ENUM_COMBO_LABEL_UNMATCHED");
+    if (size_t(sel) < values.size())
+        return values[size_t(sel)];
+    return std::nullopt;
+}
+
 // Whether a single sidebar row should be shown. In edit mode every row is shown; otherwise it
 // follows the shared pinned state (is_key_pinned), which the row checkbox reads and writes.
 static bool is_sidebar_key_visible(const std::string &key)
 {
     return s_sidebar_edit_mode ? true : is_key_pinned(key);
 }
+
+#ifdef PREFLIGHT_TEST_HOOKS
+// The field of a multi-line row: a bare text control with several lines, whose undo mark has a handler of its own
+static bool is_multiline_field(const wxWindow *control)
+{
+    return dynamic_cast<const wxTextCtrl *>(control) != nullptr && control->HasFlag(wxTE_MULTILINE);
+}
+#endif
 
 // ============================================================================
 // RAII guard for m_disable_update flag - prevents flag from getting stuck
@@ -939,15 +1438,21 @@ void TabbedSettingsPanel::DumpRegistry(const std::string &path)
 void TabbedSettingsPanel::ApplyToggleRules()
 {
     BeforeToggleRules();
-    const std::vector<ToggleState> states = apply_toggle_rules(setting_preset_bit(GetPresetType()), GetEditedConfig(),
-                                                               ToggleExtrudersCount());
-    for (const ToggleState &state : states)
+    const unsigned preset = setting_preset_bit(GetPresetType());
+    const std::vector<ToggleState> states = apply_toggle_rules(preset, GetEditedConfig(), ToggleExtrudersCount());
+    // A per-extruder row is registered as "key#<extruder>"
+    const auto registry_key = [](const std::string &key, int extruder)
     {
-        // A per-extruder row is registered as "key#<extruder>"
-        const std::string registry_key = state.extruder >= 0 ? state.key + "#" + std::to_string(state.extruder)
-                                                             : state.key;
-        ApplyToggleState(registry_key, state.enabled, state.enabled ? wxString() : _(state.reason));
-    }
+        return extruder >= 0 ? key + "#" + std::to_string(extruder) : key;
+    };
+    for (const ToggleState &state : states)
+        ApplyToggleState(registry_key(state.key, state.extruder), state.enabled,
+                         state.enabled ? wxString() : _(state.reason));
+    // The fields an open calibration test controls, merged after the rules
+    merge_calibration_fields(CalibrationFieldsPass::Sidebar, preset, states,
+                             [this, &registry_key](const std::string &key, int extruder, bool enabled,
+                                                   const wxString &reason)
+                             { ApplyToggleState(registry_key(key, extruder), enabled, reason); });
 }
 
 void TabbedSettingsPanel::EnsureContentBuilt(int index)
@@ -1533,10 +2038,11 @@ void TabbedSettingsPanel::ToggleOptionControl(wxWindow *control, bool enable)
     }
 }
 
-RowIcons *TabbedSettingsPanel::AddRowIcons(wxWindow *parent, wxSizer *left_sizer, const std::string &pin_key)
+RowIcons *TabbedSettingsPanel::AddRowIcons(wxWindow *parent, wxSizer *left_sizer, const std::string &pin_key,
+                                           bool with_marks)
 {
     // One window for the row's icons, each where its own window used to stand
-    auto *icons = new RowIcons(parent, !pin_key.empty(), true, true);
+    auto *icons = new RowIcons(parent, !pin_key.empty(), with_marks, with_marks);
     icons->SetBackgroundColour(SidebarColors::Background());
     set_lock(icons, false);
     set_undo(icons, false);
@@ -1661,6 +2167,21 @@ void TabbedSettingsPanel::UpdateUndoUICommon(const std::string &opt_key, RowIcon
     set_lock(lock_icon, differs_from_system);
 }
 
+std::string TabbedSettingsPanel::RestoreNumericValue(const std::string &opt_key, const std::string &original)
+{
+    const DynamicPrintConfig &saved =
+        wxGetApp().preset_bundle->get_presets(GetPresetType()).get_selected_preset().config;
+    return restore_numeric_value(GetEditedConfig(), saved, opt_key, original);
+}
+
+bool TabbedSettingsPanel::RestoreFloatEntry(const std::string &opt_key, size_t idx, const std::string &original,
+                                            double &restored)
+{
+    const DynamicPrintConfig &saved =
+        wxGetApp().preset_bundle->get_presets(GetPresetType()).get_selected_preset().config;
+    return restore_float_entry(GetEditedConfig(), saved, opt_key, idx, original, restored);
+}
+
 void TabbedSettingsPanel::msw_rescale()
 {
     // Rescale the single scroll area
@@ -1719,6 +2240,82 @@ void TabbedSettingsPanel::ReapplyTitleAccents()
 // PrintSettingsPanel Implementation - Print settings with tabbed categories
 // ============================================================================
 
+// The label of a row with no option behind it, after the row's icons on its label line: the colon every row's label
+// has, no tooltip
+static wxStaticText *add_drawn_row_label(wxWindow *parent, wxSizer *label_sizer, const wxString &label)
+{
+    const int em = wxGetApp().em_unit();
+    auto *text = new wxStaticText(parent, wxID_ANY, label + ":", wxDefaultPosition, wxDefaultSize, wxST_ELLIPSIZE_END);
+    text->SetMinSize(wxSize(1, -1));
+    text->SetBackgroundColour(SidebarColors::Background());
+    label_sizer->Add(text, 1, wxALIGN_CENTER_VERTICAL | wxLEFT, em / 4);
+    return text;
+}
+
+// The warning, the curve graph and its footnote under the Dynamic overhang speeds group of the Print panel's Speed page:
+// their lines and the graph, the group's sizer, the warning's auxiliary row and the graph's own row (alive while the
+// label is, all belonging to the page's content) and whether a layout for a wrapped height is queued
+struct SidebarOverhangCurve
+{
+    OverhangGroupTextLine warning{true};
+    OverhangGroupTextLine footnote{false};
+    wxWeakRef<OverhangCurvePanel> panel;
+    wxSizer *group{nullptr};
+    wxSizer *warning_row{nullptr};
+    wxSizer *curve_row{nullptr};
+    bool relayout_pending{false};
+};
+
+static SidebarOverhangCurve &sidebar_overhang_curve()
+{
+    static SidebarOverhangCurve curve;
+    return curve;
+}
+
+// Gives the warning and the footnote their text and shown state and the graph its curves, all from the edited print,
+// filament and printer. The warning is shown while a band row of its group is shown, the check the visibility walk
+// makes for an auxiliary row (Edit Visibility hides rows one by one), and the footnote while the graph's own row is;
+// the two lines only while they have a text. The graph's row is pinned and hidden as a setting row is, so its shown
+// state is left to the visibility walk; it stays shown while the toggle is off and draws the curves greyed. True when
+// the shown content changed, so the panel lays out again
+static bool update_sidebar_overhang_curve()
+{
+    SidebarOverhangCurve &curve = sidebar_overhang_curve();
+    OverhangCurvePanel *panel = curve.panel.get();
+    if (curve.warning.label() == nullptr || panel == nullptr || curve.group == nullptr ||
+        wxGetApp().preset_bundle == nullptr)
+        return false;
+    // The rows of the group other than the warning and the graph
+    bool bands_shown = false;
+    for (size_t i = 0; i < curve.group->GetItemCount() && !bands_shown; ++i)
+    {
+        const wxSizerItem *item = curve.group->GetItem(i);
+        if (item == nullptr || item->IsSpacer() ||
+            (item->IsSizer() && (item->GetSizer() == curve.warning_row || item->GetSizer() == curve.curve_row)))
+            continue;
+        bands_shown = item->IsShown();
+    }
+    const OverhangCurveModel model = overhang_curve_model(*wxGetApp().preset_bundle);
+    bool changed = curve.warning.update(overhang_speed_order_warning_text(model), bands_shown);
+    // Hiding the row hid the graph with it
+    if (curve.footnote.update(overhang_curve_footnote_text(model), panel->IsShown()))
+        changed = true;
+    panel->set_model(model, model.enabled);
+    return changed;
+}
+
+// The fan curve graphs (the Filament panel's and the Filament tab's) read the printer's lowest running fan speed
+static void update_fan_curves_for_printer_change();
+
+// The filament and printer keys the overhang speed curves read, besides the print's own
+static bool overhang_curve_reads_key(const std::string &opt_key)
+{
+    static const std::string_view keys[] = {
+        "filament_max_volumetric_flow",       "filament_max_print_speed", "filament_max_volumetric_flow_high_flow",
+        "filament_max_print_speed_high_flow", "nozzle_diameter",          "nozzle_high_flow"};
+    return std::find(std::begin(keys), std::end(keys), std::string_view(opt_key)) != std::end(keys);
+}
+
 PrintSettingsPanel::PrintSettingsPanel(wxWindow *parent, Plater *plater) : TabbedSettingsPanel(parent, plater)
 {
     BuildUI();
@@ -1746,7 +2343,8 @@ Tab *PrintSettingsPanel::GetSyncTab() const
 
 std::vector<TabbedSettingsPanel::TabDefinition> PrintSettingsPanel::GetTabDefinitions()
 {
-    return {{"layers", _L("Layers and perimeters"), "layers"},
+    return {{"nozzle", _L("Nozzle"), "funnel"},
+            {"layers", _L("Layers and perimeters"), "layers"},
             {"infill", _L("Infill"), "infill"},
             {"skirt", _L("Skirt and brim"), "skirt+brim"},
             {"support", _L("Support material"), "support"},
@@ -1760,22 +2358,281 @@ wxPanel *PrintSettingsPanel::BuildTabContent(int tab_index)
 {
     if (tab_index < 0 || tab_index >= GetTabCount())
         return nullptr;
-    return BuildPageFromSpec(into_u8(GetTabName(tab_index)));
+    wxPanel *content = BuildPageFromSpec(into_u8(GetTabName(tab_index)));
+    // The page's closing dark pass gave the warnings the panel colour
+    ApplyTunedNozzleWarningState();
+    update_sidebar_overhang_curve();
+    return content;
 }
 
 void PrintSettingsPanel::CreateSpecRow(wxWindow *parent, wxSizer *group, const SettingRow &row, const wxString &label,
                                        size_t /*extruder_idx*/)
 {
+    // A custom row is a line of its own, added when its group opens
+    if (row.widget == SettingWidget::Custom)
+        return;
     CreateSettingRow(parent, group, row.key, label, row.full_width);
 }
 
-// The "Set all widths" button follows the default extrusion width row.
+void PrintSettingsPanel::OnSpecGroupOpened(wxWindow *parent, wxSizer *group, const SettingRow &first_row)
+{
+    if (std::string_view(first_row.group) == "Nozzle")
+        AddTunedNozzleRow(parent, group);
+}
+
+void PrintSettingsPanel::AddTunedNozzleRow(wxWindow *parent, wxSizer *group)
+{
+    const std::string key = "print_nozzles";
+    // The pin, the lock, the undo mark and the label with the definition's tooltip, as every row has them
+    RowUIContext ctx = CreateRowUIBase(parent, key, _L("Tuned for nozzle"));
+    if (!ctx.row_sizer)
+        return;
+    const int em = wxGetApp().em_unit();
+
+    // The value cell: the gear and the text on its first row, the warning on its second. Inside the row's own sizer,
+    // so the row's show and hide carry the warning with it
+    auto *value_cell = new wxBoxSizer(wxVERTICAL);
+    auto *value_sizer = new wxBoxSizer(wxHORIZONTAL);
+    m_tuned_nozzle_text = new wxStaticText(parent, wxID_ANY, wxEmptyString, wxDefaultPosition, wxDefaultSize,
+                                           wxST_ELLIPSIZE_END);
+    m_tuned_nozzle_text->SetMinSize(wxSize(1, -1));
+    m_tuned_nozzle_text->SetBackgroundColour(SidebarColors::Background());
+    // Its tooltip is the pin's, set with its text by UpdateTunedNozzleRow
+
+    // The gear opens the dialog where the nozzles are ticked; its OK writes through the Print tab, whose refresh
+    // reaches this panel, and the line is shown again after it. It stands before the value, as the selector's does
+    auto *gear = new ScalableButton(parent, wxID_ANY, "cog");
+    gear->SetToolTip(_L("Pick the nozzle(s) this profile was tuned on"));
+    gear->Bind(wxEVT_BUTTON,
+               [this, parent](wxCommandEvent &)
+               {
+                   choose_tuned_nozzle(parent);
+                   UpdateTunedNozzleRow();
+               });
+    value_sizer->Add(gear, 0, wxALIGN_CENTER_VERTICAL | wxRIGHT, em / 4);
+    value_sizer->Add(m_tuned_nozzle_text, 1, wxALIGN_CENTER_VERTICAL);
+    value_cell->Add(value_sizer, 0, wxEXPAND);
+
+    // The warning keeps its text and wraps it again at its width on every size, so it never sets the cell's width;
+    // hidden until UpdateTunedNozzleRow gives it a text
+    m_tuned_nozzle_warning = new ogStaticText(parent, wxEmptyString);
+    m_tuned_nozzle_warning->SetMinSize(wxSize(1, -1));
+    m_tuned_nozzle_warning->SetBackgroundColour(SidebarColors::Background());
+    m_tuned_nozzle_warning->SetForegroundColour(active_palette().warning);
+    m_tuned_nozzle_warning->Hide();
+    m_tuned_nozzle_warning_text.clear();
+    // Its wrap at a new width may change its height after the layout that gave it the width, so the content is laid
+    // out again once the size event is done, while the height still differs
+    m_tuned_nozzle_warning->Bind(wxEVT_SIZE,
+                                 [this](wxSizeEvent &event)
+                                 {
+                                     event.Skip();
+                                     if (m_tuned_nozzle_relayout_pending)
+                                         return;
+                                     m_tuned_nozzle_relayout_pending = true;
+                                     CallAfter(
+                                         [this]()
+                                         {
+                                             m_tuned_nozzle_relayout_pending = false;
+                                             if (m_tuned_nozzle_warning != nullptr &&
+                                                 m_tuned_nozzle_warning->IsShown() &&
+                                                 m_tuned_nozzle_warning->GetBestSize().GetHeight() !=
+                                                     m_tuned_nozzle_warning->GetSize().GetHeight())
+                                                 UpdateContentLayout();
+                                         });
+                                 });
+    value_cell->Add(m_tuned_nozzle_warning, 0, wxEXPAND | wxTOP, em / 4);
+    ctx.row_sizer->Add(value_cell, 1, wxEXPAND);
+
+    // The label and its marks stay level with the gear when the warning makes the row taller: the left side keeps
+    // the first row's height at the top of the row
+    if (wxSizerItem *left = ctx.row_sizer->GetItem(ctx.left_sizer))
+    {
+        left->SetFlag(wxALIGN_TOP);
+        ctx.left_sizer->SetMinSize(wxSize(-1, value_sizer->GetMinSize().GetHeight()));
+    }
+
+    // The static text stands as the row's control: the marks compare the serialized pin
+    const DynamicPrintConfig &config = GetEditedConfig();
+    SettingUIElements ui_elem;
+    ui_elem.control = m_tuned_nozzle_text;
+    ui_elem.lock_icon = ctx.lock_icon;
+    ui_elem.undo_icon = ctx.undo_icon;
+    ui_elem.label_text = ctx.label_text;
+    ui_elem.original_value = config.has(key) ? config.opt_serialize(key) : std::string();
+    ui_elem.row_sizer = ctx.row_sizer;
+    ui_elem.parent_sizer = group;
+    m_setting_controls[key] = ui_elem;
+    NoteRowPlacement(key);
+
+    // The undo mark writes the saved preset's pin
+    ctx.undo_icon->SetOnClick(RowIcons::Undo,
+                              [this]()
+                              {
+                                  auto *tab = dynamic_cast<TabPrint *>(wxGetApp().get_tab(Preset::TYPE_PRINT));
+                                  if (tab == nullptr)
+                                      return;
+                                  const DynamicPrintConfig &saved =
+                                      wxGetApp().preset_bundle->prints.get_selected_preset().config;
+                                  tab->set_tuned_nozzle(read_tuned_nozzles(saved).nozzles);
+                                  UpdateTunedNozzleRow();
+                              });
+
+    group->Add(ctx.row_sizer, 0, wxEXPAND | wxTOP | wxBOTTOM, em / 4);
+    // Hidden while the sidebar visibility is off (built anyway, for show and hide)
+    if (get_app_config()->get("sidebar_visibility", key) == "0")
+        group->Hide(ctx.row_sizer);
+    UpdateTunedNozzleRow();
+}
+
+void PrintSettingsPanel::UpdateTunedNozzleRow()
+{
+    if (m_tuned_nozzle_text == nullptr || wxGetApp().preset_bundle == nullptr)
+        return;
+    const DynamicPrintConfig &config = GetEditedConfig();
+    // The whole pin, one record per line, or the definition's tooltip for any nozzle
+    const wxString tooltip = tuned_nozzle_tooltip(config);
+    if (m_tuned_nozzle_text->GetToolTipText() != tooltip)
+        m_tuned_nozzle_text->SetToolTip(tooltip);
+    const wxString text = tuned_nozzle_text(config);
+    if (m_tuned_nozzle_text->GetLabel() != text)
+    {
+        m_tuned_nozzle_text->SetLabel(text);
+        if (wxWindow *parent = m_tuned_nozzle_text->GetParent())
+            parent->Layout();
+    }
+
+    // The warning: the notice's text from the edited pin and the edited printer's nozzles, against the extruders
+    // the plater's print uses
+    if (m_tuned_nozzle_warning != nullptr)
+    {
+        const wxString warning_text = tuned_nozzle_line_warning_text(config);
+        bool changed = false;
+        if (warning_text != m_tuned_nozzle_warning_text)
+        {
+            m_tuned_nozzle_warning_text = warning_text;
+            m_tuned_nozzle_warning->SetText(warning_text);
+            changed = true;
+        }
+        if (ApplyTunedNozzleWarningState())
+            changed = true;
+        // The row grows or shrinks with the warning, so the whole content is laid out again
+        if (changed)
+            UpdateContentLayout();
+    }
+    UpdateUndoUI("print_nozzles");
+}
+
+bool PrintSettingsPanel::ApplyTunedNozzleWarningState()
+{
+    if (m_tuned_nozzle_warning == nullptr || m_tuned_nozzle_text == nullptr)
+        return false;
+    // The page build's and a theme change's dark passes give every label the panel colour
+    if (m_tuned_nozzle_warning->GetForegroundColour() != active_palette().warning)
+        m_tuned_nozzle_warning->SetForegroundColour(active_palette().warning);
+    // A shown row shows every window in it, an empty warning too; a hidden row keeps its warning hidden
+    const bool show = !m_tuned_nozzle_warning_text.empty() && m_tuned_nozzle_text->IsShown();
+    if (m_tuned_nozzle_warning->IsShown() == show)
+        return false;
+    m_tuned_nozzle_warning->Show(show);
+    return true;
+}
+
+// The overhang speed order warning and the curve graph's row follow the Overhang speed group's last row; the "Set all
+// widths" button follows the default extrusion width row.
 void PrintSettingsPanel::AfterSpecRow(wxWindow *parent, wxSizer *group, const SettingRow &row, size_t /*extruder_idx*/)
 {
+    const int em = wxGetApp().em_unit();
+
+    if (is_last_overhang_speed_row(row, true))
+    {
+        SidebarOverhangCurve &curve = sidebar_overhang_curve();
+        curve.group = group;
+        curve.relayout_pending = false;
+        // A label keeps its text and wraps it again at its width on every size, so it never sets the group's width.
+        // Its wrap at a new width may change its height after the layout that gave it the width, so the content is
+        // laid out again once the size event is done, while the height still differs
+        auto new_text = [this, parent]()
+        {
+            auto *label = new ogStaticText(parent, wxEmptyString);
+            label->SetMinSize(wxSize(1, -1));
+            label->SetBackgroundColour(SidebarColors::Background());
+            label->Bind(wxEVT_SIZE,
+                        [this](wxSizeEvent &event)
+                        {
+                            event.Skip();
+                            if (sidebar_overhang_curve().relayout_pending)
+                                return;
+                            sidebar_overhang_curve().relayout_pending = true;
+                            CallAfter(
+                                [this]()
+                                {
+                                    SidebarOverhangCurve &queued = sidebar_overhang_curve();
+                                    queued.relayout_pending = false;
+                                    auto rewrapped = [](const ogStaticText *text)
+                                    {
+                                        return text != nullptr && text->IsShown() &&
+                                               text->GetBestSize().GetHeight() != text->GetSize().GetHeight();
+                                    };
+                                    if (rewrapped(queued.warning.label()) || rewrapped(queued.footnote.label()))
+                                        UpdateContentLayout();
+                                });
+                        });
+            return label;
+        };
+
+        // The warning: an auxiliary row, so the visibility walk shows it only with its group; hidden until it has a
+        // text
+        ogStaticText *warning = new_text();
+        curve.warning.attach(warning);
+        auto *warning_sizer = new wxBoxSizer(wxHORIZONTAL);
+        warning_sizer->Add(warning, 1, wxEXPAND | wxLEFT | wxRIGHT, em / 4);
+        group->Add(warning_sizer, 0, wxEXPAND | wxBOTTOM, em / 4);
+        m_auxiliary_rows.emplace_back(warning_sizer, group);
+        curve.warning_row = warning_sizer;
+
+        // The curve graph and its footnote under the warning: a row of their own, registered under a key that is no
+        // option, so the row pins and hides as a setting row does. Its label line carries the pin and no lock or undo
+        // mark, there being no value; the label line, the graph and the footnote are one sizer, so the row's show and
+        // hide carry all three
+        const std::string key = "overhang_speed_curve";
+        auto *curve_sizer = new wxBoxSizer(wxVERTICAL);
+        auto *label_sizer = new wxBoxSizer(wxHORIZONTAL);
+        RowIcons *icons = AddRowIcons(parent, label_sizer, key, false);
+        wxStaticText *curve_label = add_drawn_row_label(parent, label_sizer, _L("Overhang speed curve"));
+        curve_sizer->Add(label_sizer, 0, wxEXPAND);
+        auto *panel = new OverhangCurvePanel(
+            parent, []() { return SidebarColors::Background(); }, []() { return SidebarColors::Foreground(); });
+        curve.panel = panel;
+        curve_sizer->Add(panel, 0, wxEXPAND | wxLEFT | wxRIGHT | wxTOP, em / 4);
+        ogStaticText *footnote = new_text();
+        curve.footnote.attach(footnote);
+        auto *footnote_sizer = new wxBoxSizer(wxHORIZONTAL);
+        footnote_sizer->Add(footnote, 1, wxEXPAND | wxLEFT | wxRIGHT, em / 4);
+        curve_sizer->Add(footnote_sizer, 0, wxEXPAND | wxTOP, em / 4);
+        group->Add(curve_sizer, 0, wxEXPAND | wxTOP | wxBOTTOM, em / 4);
+        curve.curve_row = curve_sizer;
+
+        // The graph stands as the row's control
+        SettingUIElements ui_elem;
+        ui_elem.control = panel;
+        ui_elem.lock_icon = icons;
+        ui_elem.undo_icon = icons;
+        ui_elem.label_text = curve_label;
+        ui_elem.row_sizer = curve_sizer;
+        ui_elem.parent_sizer = group;
+        m_setting_controls[key] = ui_elem;
+        NoteRowPlacement(key);
+        // Hidden while the sidebar visibility is off (built anyway, for show and hide)
+        if (get_app_config()->get("sidebar_visibility", key) == "0")
+            group->Hide(curve_sizer);
+
+        update_sidebar_overhang_curve();
+        return;
+    }
+
     if (std::string_view(row.key) != "extrusion_width")
         return;
-
-    const int em = wxGetApp().em_unit();
 
     // Copies the default extrusion width into every width row below it; centered on its own line.
     auto *btn_row_sizer = new wxBoxSizer(wxHORIZONTAL);
@@ -1832,6 +2689,11 @@ void PrintSettingsPanel::UpdateRowVisibility()
             ui.parent_sizer->Show(ui.row_sizer, vis);
         }
     }
+    // Showing the Tuned for nozzle row showed its warning, empty or not; the visibility walk lays out after this
+    ApplyTunedNozzleWarningState();
+    // The walk's auxiliary rows step showed the overhang speed order warning with its group, and showing the curve
+    // graph's row showed its footnote, empty or not
+    update_sidebar_overhang_curve();
 }
 
 void PrintSettingsPanel::OnSysColorChanged()
@@ -1852,6 +2714,9 @@ void PrintSettingsPanel::OnSysColorChanged()
         else if (auto *checkbox = dynamic_cast<::CheckBox *>(ui_elem.control))
             checkbox->sys_color_changed();
     }
+    // The dark pass over the content gave the warnings the panel colour; the graph repaints from the new palette
+    ApplyTunedNozzleWarningState();
+    update_sidebar_overhang_curve();
 }
 
 void PrintSettingsPanel::CreateMultilineSettingRow(wxWindow *parent, wxSizer *sizer, const std::string &opt_key,
@@ -1898,7 +2763,7 @@ void PrintSettingsPanel::CreateMultilineSettingRow(wxWindow *parent, wxSizer *si
     std::string original_value;
     if (config.has(opt_key))
     {
-        text->SetValue(from_u8(config.opt_serialize(opt_key)));
+        text->SetValue(option_field_text(config, opt_key));
         original_value = config.opt_serialize(opt_key);
     }
 
@@ -1932,9 +2797,11 @@ void PrintSettingsPanel::CreateMultilineSettingRow(wxWindow *parent, wxSizer *si
                           if (it == m_setting_controls.end())
                               return;
 
+                          // The saved serialized value goes back, and the field shows its text
                           if (auto *txt = dynamic_cast<wxTextCtrl *>(it->second.control))
                           {
-                              txt->SetValue(from_u8(it->second.original_value));
+                              GetEditedConfig().set_deserialize_strict(opt_key, it->second.original_value);
+                              txt->SetValue(option_field_text(GetEditedConfig(), opt_key));
                           }
 
                           OnSettingChanged(opt_key);
@@ -1999,7 +2866,7 @@ void PrintSettingsPanel::CreateSettingRow(wxWindow *parent, wxSizer *sizer, cons
         {
             for (const std::string &enum_label : opt_def->enum_def->labels())
             {
-                combo->Append(from_u8(enum_label));
+                combo->Append(_(from_u8(enum_label)));
             }
         }
 
@@ -2032,8 +2899,9 @@ void PrintSettingsPanel::CreateSettingRow(wxWindow *parent, wxSizer *sizer, cons
         auto *value_sizer = new wxBoxSizer(wxHORIZONTAL);
         int min_val = opt_def->min > INT_MIN ? static_cast<int>(opt_def->min) : 0;
         // An option naming an extruder stops at the printer's extruder count
-        int max_val = wxGetApp().extruder_role_max(opt_key,
-                                                   opt_def->max < INT_MAX ? static_cast<int>(opt_def->max) : 10000);
+        int max_val = wxGetApp().extruder_role_max(opt_key, opt_def->max < float(INT_MAX)
+                                                                ? static_cast<int>(opt_def->max)
+                                                                : 10000);
         int value = 0;
         if (config.has(opt_key))
         {
@@ -2072,9 +2940,8 @@ void PrintSettingsPanel::CreateSettingRow(wxWindow *parent, wxSizer *sizer, cons
 
         if (config.has(opt_key))
         {
-            wxString value_str = from_u8(config.opt_serialize(opt_key));
-            text->SetValue(value_str);
             original_value = config.opt_serialize(opt_key);
+            text->SetValue(numeric_field_text(original_value));
         }
         if (!tooltip.empty())
             text->SetToolTip(tooltip);
@@ -2119,8 +2986,7 @@ void PrintSettingsPanel::CreateSettingRow(wxWindow *parent, wxSizer *sizer, cons
 
         if (config.has(opt_key))
         {
-            wxString value_str = from_u8(config.opt_serialize(opt_key));
-            text->SetValue(value_str);
+            text->SetValue(option_field_text(config, opt_key));
             original_value = config.opt_serialize(opt_key);
         }
         if (!tooltip.empty())
@@ -2157,64 +3023,7 @@ void PrintSettingsPanel::CreateSettingRow(wxWindow *parent, wxSizer *sizer, cons
         UpdateUndoUI(opt_key);
 
         // Undo mark click reverts the value
-        undo_icon->SetOnClick(RowIcons::Undo,
-                              [this, opt_key]()
-                              {
-                                  auto it = m_setting_controls.find(opt_key);
-                                  if (it == m_setting_controls.end())
-                                      return;
-
-                                  const ConfigOptionDef *def = print_config_def.get(opt_key);
-                                  if (!def)
-                                      return;
-
-                                  // Revert to original value
-                                  switch (def->type)
-                                  {
-                                  case coBool:
-                                      if (auto *cb = dynamic_cast<::CheckBox *>(it->second.control))
-                                      {
-                                          cb->SetValue(it->second.original_value == "1");
-                                      }
-                                      break;
-                                  case coInt:
-                                      if (auto *spin = dynamic_cast<SpinInput *>(it->second.control))
-                                      {
-                                          spin->SetValue(std::stoi(it->second.original_value));
-                                      }
-                                      break;
-                                  case coEnum:
-                                      if (auto *combo = dynamic_cast<::ComboBox *>(it->second.control))
-                                      {
-                                          if (def->enum_def && def->enum_def->has_values())
-                                          {
-                                              const auto &values = def->enum_def->values();
-                                              for (size_t idx = 0; idx < values.size(); ++idx)
-                                              {
-                                                  if (values[idx] == it->second.original_value)
-                                                  {
-                                                      combo->SetSelection(static_cast<int>(idx));
-                                                      break;
-                                                  }
-                                              }
-                                          }
-                                      }
-                                      break;
-                                  default:
-                                      if (auto *text_input = dynamic_cast<::TextInput *>(it->second.control))
-                                      {
-                                          text_input->SetValue(from_u8(it->second.original_value));
-                                      }
-                                      else if (auto *text = dynamic_cast<wxTextCtrl *>(it->second.control))
-                                      {
-                                          text->SetValue(from_u8(it->second.original_value));
-                                      }
-                                      break;
-                                  }
-
-                                  OnSettingChanged(opt_key);
-                                  UpdateUndoUI(opt_key);
-                              });
+        undo_icon->SetOnClick(RowIcons::Undo, [this, opt_key]() { UndoSetting(opt_key); });
     }
 
     sizer->Add(row_sizer, 0, wxEXPAND | wxTOP | wxBOTTOM, em / 4);
@@ -2223,6 +3032,81 @@ void PrintSettingsPanel::CreateSettingRow(wxWindow *parent, wxSizer *sizer, cons
     if (get_app_config()->get("sidebar_visibility", opt_key) == "0")
         sizer->Hide(row_sizer);
 }
+
+void PrintSettingsPanel::UndoSetting(const std::string &opt_key)
+{
+    auto it = m_setting_controls.find(opt_key);
+    if (it == m_setting_controls.end())
+        return;
+
+    const ConfigOptionDef *def = print_config_def.get(opt_key);
+    if (!def)
+        return;
+
+    // Revert to original value
+    switch (def->type)
+    {
+    case coBool:
+        if (auto *cb = dynamic_cast<::CheckBox *>(it->second.control))
+        {
+            cb->SetValue(it->second.original_value == "1");
+        }
+        break;
+    case coInt:
+        if (auto *spin = dynamic_cast<SpinInput *>(it->second.control))
+        {
+            spin->SetValue(std::stoi(it->second.original_value));
+        }
+        break;
+    case coEnum:
+        select_enum_value(dynamic_cast<::ComboBox *>(it->second.control), def, it->second.original_value);
+        break;
+    case coString:
+    case coStrings:
+        // The saved serialized value goes back and the field shows its text, so the commit below stores nothing
+        GetEditedConfig().set_deserialize_strict(opt_key, it->second.original_value);
+        if (auto *text_input = dynamic_cast<::TextInput *>(it->second.control))
+            text_input->SetValue(option_field_text(GetEditedConfig(), opt_key));
+        else if (auto *text = dynamic_cast<wxTextCtrl *>(it->second.control))
+            text->SetValue(option_field_text(GetEditedConfig(), opt_key));
+        break;
+    default:
+    {
+        // A number goes back into the config with all its digits and the
+        // field shows it, so the commit below keeps it
+        const auto shown = RestoreNumericValue(opt_key, it->second.original_value);
+        if (auto *text_input = dynamic_cast<::TextInput *>(it->second.control))
+        {
+            text_input->SetValue(field_text(def, shown));
+        }
+        else if (auto *text = dynamic_cast<wxTextCtrl *>(it->second.control))
+        {
+            text->SetValue(field_text(def, shown));
+        }
+        break;
+    }
+    }
+
+    OnSettingChanged(opt_key);
+    UpdateUndoUI(opt_key);
+}
+
+#ifdef PREFLIGHT_TEST_HOOKS
+wxWindow *PrintSettingsPanel::SettingControl(const std::string &opt_key) const
+{
+    auto it = m_setting_controls.find(opt_key);
+    return it != m_setting_controls.end() ? it->second.control : nullptr;
+}
+
+void PrintSettingsPanel::ClickSettingUndo(const std::string &opt_key)
+{
+    // The Tuned for nozzle line and a multi-line row have undo marks of their own
+    auto it = m_setting_controls.find(opt_key);
+    if (it == m_setting_controls.end() || opt_key == "print_nozzles" || is_multiline_field(it->second.control))
+        return;
+    UndoSetting(opt_key);
+}
+#endif
 
 void PrintSettingsPanel::OnSettingChanged(const std::string &opt_key)
 {
@@ -2243,6 +3127,8 @@ void PrintSettingsPanel::OnSettingChanged(const std::string &opt_key)
 
     // Get the new value from the control
     DynamicPrintConfig &config = wxGetApp().preset_bundle->prints.get_edited_preset().config;
+    // The value the edit replaces, which a rejected edit is put back to
+    const std::unique_ptr<ConfigOption> previous_value(config.has(opt_key) ? config.option(opt_key)->clone() : nullptr);
 
     switch (opt_def->type)
     {
@@ -2258,56 +3144,29 @@ void PrintSettingsPanel::OnSettingChanged(const std::string &opt_key)
             config.set_key_value(opt_key, new ConfigOptionInt(spin->GetValue()));
         }
         else if (auto *text_input = dynamic_cast<::TextInput *>(it->second.control))
-        {
-            config.set_deserialize_strict(opt_key, into_u8(text_input->GetValue()));
-        }
+            store_numeric_field(config, opt_key, text_input);
         else if (auto *text = dynamic_cast<wxTextCtrl *>(it->second.control))
-        {
-            config.set_deserialize_strict(opt_key, into_u8(text->GetValue()));
-        }
+            store_numeric_field(config, opt_key, text);
         break;
     case coEnum:
-        if (auto *combo = dynamic_cast<::ComboBox *>(it->second.control))
-        {
-            int sel = combo->GetSelection();
-            if (sel != wxNOT_FOUND && opt_def->enum_def && opt_def->enum_def->has_values())
-            {
-                const auto &values = opt_def->enum_def->values();
-                if (sel < static_cast<int>(values.size()))
-                {
-                    // Need to set the enum by its string value
-                    config.set_deserialize_strict(opt_key, values[sel]);
-                }
-            }
-        }
+        if (auto value = selected_enum_value(dynamic_cast<::ComboBox *>(it->second.control), opt_def))
+            config.set_deserialize_strict(opt_key, *value);
         break;
     case coFloat:
     case coFloatOrPercent:
     case coPercent:
         if (auto *text_input = dynamic_cast<::TextInput *>(it->second.control))
-        {
-            std::string value_str = into_u8(text_input->GetValue());
-            config.set_deserialize_strict(opt_key, value_str);
-        }
+            store_numeric_field(config, opt_key, text_input);
         else if (auto *text = dynamic_cast<wxTextCtrl *>(it->second.control))
-        {
-            std::string value_str = into_u8(text->GetValue());
-            config.set_deserialize_strict(opt_key, value_str);
-        }
+            store_numeric_field(config, opt_key, text);
         break;
     case coString:
     case coStrings:
     default:
         if (auto *text_input = dynamic_cast<::TextInput *>(it->second.control))
-        {
-            std::string value_str = into_u8(text_input->GetValue());
-            config.set_deserialize_strict(opt_key, value_str);
-        }
+            store_text_field(config, opt_key, text_input->GetValue());
         else if (auto *text = dynamic_cast<wxTextCtrl *>(it->second.control))
-        {
-            std::string value_str = into_u8(text->GetValue());
-            config.set_deserialize_strict(opt_key, value_str);
-        }
+            store_text_field(config, opt_key, text->GetValue());
         break;
     }
 
@@ -2350,11 +3209,12 @@ void PrintSettingsPanel::OnSettingChanged(const std::string &opt_key)
 
     // Run validation through ConfigManipulation (same as Tab.cpp)
     // Use mainframe as dialog parent for proper centering
+    bool values_reset = false;
     ConfigManipulation config_manipulation(
-        [this]()
+        [&values_reset]()
         {
-            // load_config callback - refresh all controls from config
-            RefreshFromConfig();
+            // The validation reset a value; the controls are rewritten once it returns.
+            values_reset = true;
         },
         nullptr,             // cb_toggle_field - not needed for sidebar
         nullptr,             // cb_value_change - not needed
@@ -2362,7 +3222,11 @@ void PrintSettingsPanel::OnSettingChanged(const std::string &opt_key)
         wxGetApp().mainframe // msg_dlg_parent - center dialogs on main window
     );
     // Pass the changed key so validation only runs for relevant changes
-    config_manipulation.update_print_fff_config(&config, true, opt_key);
+    config_manipulation.update_print_fff_config(&config, true, opt_key, previous_value.get());
+    // The edited field shows the value the validation stored before this handler returns: the commit its
+    // dialog's focus change queued then reads that value, not the rejected one, and asks nothing again.
+    if (values_reset)
+        ReloadControls();
 
     // Keep the legacy max_volumetric_speed alias in sync with max_volumetric_flow for
     // pre/post-processing scripts (mirrors the filament MVF/MVS sync and Tab.cpp).
@@ -2398,6 +3262,10 @@ void PrintSettingsPanel::OnSettingChanged(const std::string &opt_key)
     // Apply toggle logic to enable/disable dependent options
     ApplyToggleRules();
 
+    // A band, the toggle, a wall speed, auto speed, a width or a flow limit may change an overhang speed curve
+    if (update_sidebar_overhang_curve())
+        UpdateContentLayout();
+
     // Call SysColorsChanged on parent controls (TextInput, SpinInput, ComboBox)
     // These controls contain ThemedTextCtrl and handle their own color management via WM_CTLCOLOREDIT
     for (auto &[key, ui_elem] : m_setting_controls)
@@ -2421,6 +3289,8 @@ void PrintSettingsPanel::OnSettingChanged(const std::string &opt_key)
             text->SetForegroundColour(is_editable ? SidebarColors::InputForeground()
                                                   : SidebarColors::DisabledForeground());
             RedrawWindow(text->GetHWND(), NULL, NULL, RDW_ERASE | RDW_INVALIDATE | RDW_FRAME | RDW_ALLCHILDREN);
+#else
+            (void) text; // The colours are set only on Windows.
 #endif
         }
     }
@@ -2444,7 +3314,11 @@ void PrintSettingsPanel::RefreshFromConfig()
 
     // RAII guard: sets m_disable_update=true now, restores on scope exit (even if exception thrown)
     DisableUpdateGuard guard(m_disable_update);
+    ReloadControls();
+}
 
+void PrintSettingsPanel::ReloadControls()
+{
     try
     {
         const DynamicPrintConfig &config = wxGetApp().preset_bundle->prints.get_edited_preset().config;
@@ -2480,22 +3354,7 @@ void PrintSettingsPanel::RefreshFromConfig()
             }
             case coEnum:
             {
-                if (auto *combo = dynamic_cast<::ComboBox *>(ui_elem.control))
-                {
-                    if (opt_def->enum_def && opt_def->enum_def->has_values())
-                    {
-                        std::string current_val = config.opt_serialize(opt_key);
-                        const auto &values = opt_def->enum_def->values();
-                        for (size_t idx = 0; idx < values.size(); ++idx)
-                        {
-                            if (values[idx] == current_val)
-                            {
-                                combo->SetSelection(static_cast<int>(idx));
-                                break;
-                            }
-                        }
-                    }
-                }
+                select_enum_value(dynamic_cast<::ComboBox *>(ui_elem.control), opt_def, config.opt_serialize(opt_key));
                 break;
             }
             case coFloat:
@@ -2508,11 +3367,11 @@ void PrintSettingsPanel::RefreshFromConfig()
             {
                 if (auto *text_input = dynamic_cast<::TextInput *>(ui_elem.control))
                 {
-                    text_input->SetValue(from_u8(config.opt_serialize(opt_key)));
+                    text_input->SetValue(option_field_text(config, opt_key));
                 }
                 else if (auto *text = dynamic_cast<wxTextCtrl *>(ui_elem.control))
                 {
-                    text->SetValue(from_u8(config.opt_serialize(opt_key)));
+                    text->SetValue(option_field_text(config, opt_key));
                 }
                 break;
             }
@@ -2523,6 +3382,11 @@ void PrintSettingsPanel::RefreshFromConfig()
             // Reset undo UI to unmodified state
             UpdateUndoUI(opt_key);
         }
+        // The Tuned for nozzle line's value is a static text, which the loop above does not set
+        UpdateTunedNozzleRow();
+        // A preset load or a change on the Print tab may change an overhang speed curve
+        if (update_sidebar_overhang_curve())
+            UpdateContentLayout();
     }
     catch (const std::exception &e)
     {
@@ -2532,8 +3396,6 @@ void PrintSettingsPanel::RefreshFromConfig()
     {
         BOOST_LOG_TRIVIAL(error) << "PrintSettingsPanel::RefreshFromConfig unknown exception";
     }
-
-    // Note: m_disable_update is reset by DisableUpdateGuard destructor
 
     // Apply toggle logic after refreshing values
     ApplyToggleRules();
@@ -2549,7 +3411,8 @@ void PrintSettingsPanel::UpdateExtruderRoleRanges()
             continue;
         if (auto *spin = dynamic_cast<SpinInput *>(it->second.control))
             spin->SetRange(def->min > INT_MIN ? static_cast<int>(def->min) : 0,
-                           wxGetApp().extruder_role_max(key, def->max < INT_MAX ? static_cast<int>(def->max) : 10000));
+                           wxGetApp().extruder_role_max(key, def->max < float(INT_MAX) ? static_cast<int>(def->max)
+                                                                                       : 10000));
     }
 }
 
@@ -2579,9 +3442,18 @@ void PrintSettingsPanel::msw_rescale()
         if (auto *spin = dynamic_cast<SpinInputBase *>(ui_elem.control))
             spin->Rescale();
     }
+    // The overhang curve graph's height is in em
+    if (OverhangCurvePanel *panel = sidebar_overhang_curve().panel.get())
+        panel->msw_rescale();
 
     // Base class handles tab headers and layout
     TabbedSettingsPanel::msw_rescale();
+}
+
+void PrintSettingsPanel::UpdateOverhangCurve()
+{
+    if (update_sidebar_overhang_curve())
+        UpdateContentLayout();
 }
 
 // Helper to recursively update all ScalableButtons in a window hierarchy
@@ -2835,6 +3707,8 @@ void PrinterSettingsPanel::OnSpecGroupOpened(wxWindow *parent, wxSizer *group, c
         AddBedShapeRow(parent, group);
     else if (title == "Capabilities")
         AddExtruderCountRow(parent, group);
+    else if (title == "Nozzle")
+        AddNozzleRow(parent, group);
     else if (title == "Klipper machine limits")
     {
         // The values mirror printer.cfg [printer]; only the time estimate reads them.
@@ -2857,41 +3731,8 @@ void PrinterSettingsPanel::AfterSpecRow(wxWindow * /*parent*/, wxSizer * /*group
     if (std::string_view(row.key) != "machine_limits_usage")
         return;
 
-    // Klipper, RRF and Rapid cannot emit the limits to G-code: that choice leaves the combo
-    // (UpdateMachineLimitsUsageChoices keeps it out at run time; the initial build needs it too)
-    const DynamicPrintConfig &config = wxGetApp().preset_bundle->printers.get_edited_preset().config;
-    const GCodeFlavor flavor = config.option<ConfigOptionEnum<GCodeFlavor>>("gcode_flavor")->value;
-    bool emit_to_gcode_available = (flavor != gcfKlipper && flavor != gcfRepRapFirmware && flavor != gcfRapid);
-
-    auto usage_it = m_setting_controls.find("machine_limits_usage");
-    if (usage_it != m_setting_controls.end())
-    {
-        if (auto *combo = dynamic_cast<::ComboBox *>(usage_it->second.control))
-        {
-            if (!emit_to_gcode_available)
-            {
-                // Remove "Emit to G-code" option and repopulate
-                wxString current_value = combo->GetValue();
-                combo->Clear();
-                combo->Append(_L("Use for time estimate"));
-                combo->Append(_L("Ignore"));
-
-                // Find matching selection or default to "Use for time estimate"
-                int sel = wxNOT_FOUND;
-                for (unsigned int i = 0; i < combo->GetCount(); ++i)
-                {
-                    if (combo->GetString(i) == current_value)
-                    {
-                        sel = static_cast<int>(i);
-                        break;
-                    }
-                }
-                if (sel == wxNOT_FOUND)
-                    sel = 0; // "Use for time estimate"
-                combo->SetSelection(sel);
-            }
-        }
-    }
+    // Emit to G-code is offered on a Marlin printer alone: on another firmware the combo is built without it
+    UpdateMachineLimitsUsageChoices();
 }
 
 void PrinterSettingsPanel::AddApplyToOtherExtrudersButton(wxWindow *parent, wxSizer *sizer, size_t /*extruder_idx*/)
@@ -2907,6 +3748,7 @@ void PrinterSettingsPanel::AddApplyToOtherExtrudersButton(wxWindow *parent, wxSi
                   const size_t extruder_idx = m_selected_extruder;
                   static const std::vector<std::string> extruder_options = {"fan_spinup_time",
                                                                             "fan_spinup_response_type",
+                                                                            "fan_lowest_speed",
                                                                             "min_layer_height",
                                                                             "max_layer_height",
                                                                             "extruder_offset",
@@ -2959,6 +3801,8 @@ void PrinterSettingsPanel::AddApplyToOtherExtrudersButton(wxWindow *parent, wxSi
                   }
                   if (GetPlater())
                       GetPlater()->on_config_change(config);
+                  // The copied lowest running fan speed may change the value the fan curve graphs read
+                  update_fan_curves_for_printer_change();
 
                   RefreshFromConfig();
               });
@@ -2993,18 +3837,18 @@ void PrinterSettingsPanel::AddBedShapeRow(wxWindow *parent, wxSizer *group)
 
     // Left side: label (50% width)
     auto *left_sizer = new wxBoxSizer(wxHORIZONTAL);
-    auto *label = new wxStaticText(parent, wxID_ANY, _L("Bed shape:"), wxDefaultPosition, wxDefaultSize,
+    auto *label = new wxStaticText(parent, wxID_ANY, _L("Build plate shape:"), wxDefaultPosition, wxDefaultSize,
                                    wxST_ELLIPSIZE_END);
     label->SetMinSize(wxSize(1, -1));
-    label->SetToolTip(_L("Shape and size of the print bed"));
+    label->SetToolTip(_L("Shape and size of the build plate"));
     left_sizer->Add(label, 1, wxALIGN_CENTER_VERTICAL | wxLEFT, em / 4);
     row_sizer->Add(left_sizer, 1, wxEXPAND);
 
     // Right side: button left-justified in value area (50% width)
     auto *right_sizer = new wxBoxSizer(wxHORIZONTAL);
-    auto *btn = new ScalableButton(parent, wxID_ANY, "settings_white", _L("Set bed shape"), wxDefaultSize,
+    auto *btn = new ScalableButton(parent, wxID_ANY, "settings_white", _L("Set build plate shape"), wxDefaultSize,
                                    wxDefaultPosition, wxBU_LEFT | wxBU_EXACTFIT);
-    btn->SetToolTip(_L("Open bed shape editor"));
+    btn->SetToolTip(_L("Open build plate shape editor"));
     btn->Bind(wxEVT_BUTTON,
               [](wxCommandEvent &)
               {
@@ -3045,8 +3889,17 @@ void PrinterSettingsPanel::AddBedShapeRow(wxWindow *parent, wxSizer *group)
     m_auxiliary_rows.emplace_back(row_sizer, group);
 }
 
+// The extruder count row's value: the count, which is what the row shows and what its marks and undo compare. The
+// diameters themselves belong to the nozzle editor.
+static std::string extruder_count_value(const DynamicPrintConfig &config)
+{
+    const auto *diameters = config.option<ConfigOptionFloats>("nozzle_diameter");
+    return std::to_string(diameters != nullptr ? diameters->values.size() : size_t(1));
+}
+
 // The extruder count row, first in the Capabilities group: a spinner over the size of the
-// nozzle_diameter vector, registered under that key so it locks and undoes like a row.
+// nozzle_diameter vector, registered under that key (the visibility registry's name for it) so it locks and undoes
+// like a row, on the count alone.
 void PrinterSettingsPanel::AddExtruderCountRow(wxWindow *parent, wxSizer *group)
 {
     const int em = wxGetApp().em_unit();
@@ -3074,7 +3927,7 @@ void PrinterSettingsPanel::AddExtruderCountRow(wxWindow *parent, wxSizer *group)
     if (auto *nozzle_opt = config.option<ConfigOptionFloats>("nozzle_diameter"))
     {
         extruder_count = static_cast<int>(nozzle_opt->values.size());
-        current_value = config.opt_serialize("nozzle_diameter");
+        current_value = extruder_count_value(config);
     }
 
     // Use preserved original value if available (persists across rebuilds)
@@ -3092,6 +3945,7 @@ void PrinterSettingsPanel::AddExtruderCountRow(wxWindow *parent, wxSizer *group)
     auto *spin = new SpinInput(parent, text_value, "", wxDefaultPosition, wxSize(GetScaledInputWidth(), -1), 0, 1,
                                int(MAX_EXTRUDERS), extruder_count);
     spin->SetToolTip(_L("Number of extruders of the printer."));
+    PREFLIGHT_DOOR_NAME(spin->GetText(), "door.sidebar.printer.count");
 
     // Store UI elements for undo tracking (use nozzle_diameter as the key)
     SettingUIElements ui_elem;
@@ -3106,43 +3960,7 @@ void PrinterSettingsPanel::AddExtruderCountRow(wxWindow *parent, wxSizer *group)
     // Update undo UI to reflect current state
     UpdateUndoUI("nozzle_diameter");
 
-    // Undo mark click reverts
-    icons->SetOnClick(RowIcons::Undo,
-                      [this, spin]()
-                      {
-                          auto it = m_setting_controls.find("nozzle_diameter");
-                          if (it == m_setting_controls.end())
-                              return;
-
-                          // Revert to original value
-                          DynamicPrintConfig &config = wxGetApp().preset_bundle->printers.get_edited_preset().config;
-                          config.set_deserialize_strict("nozzle_diameter", it->second.original_value);
-
-                          // Clear preserved original value since we're reverting
-                          m_preserved_original_values.erase("nozzle_diameter");
-
-                          // Update spin to show original count
-                          if (auto *nozzle_opt = config.option<ConfigOptionFloats>("nozzle_diameter"))
-                          {
-                              int count = static_cast<int>(nozzle_opt->values.size());
-                              spin->SetValue(count);
-                              UpdateExtruderCount(static_cast<size_t>(count));
-                          }
-
-                          // Update undo UI
-                          UpdateUndoUI("nozzle_diameter");
-
-                          // Sync with tab - must call extruders_count_changed to properly rebuild
-                          if (auto *nozzle_opt2 = config.option<ConfigOptionFloats>("nozzle_diameter"))
-                          {
-                              size_t count = nozzle_opt2->values.size();
-                              if (auto *tab = dynamic_cast<TabPrinter *>(wxGetApp().get_tab(Preset::TYPE_PRINTER)))
-                              {
-                                  tab->extruders_count_changed(count);
-                                  tab->update_dirty();
-                              }
-                          }
-                      });
+    icons->SetOnClick(RowIcons::Undo, [this]() { UndoExtruderCount(); });
 
     m_extruder_count_spin = spin;
     spin->Bind(wxEVT_SPINCTRL,
@@ -3157,63 +3975,116 @@ void PrinterSettingsPanel::AddExtruderCountRow(wxWindow *parent, wxSizer *group)
     group->Add(row_sizer, 0, wxEXPAND | wxTOP | wxBOTTOM, em / 4);
 }
 
+// The Nozzle group's first line on the Extruders page: the selected extruder's nozzle selector as the sidebar's
+// extruder rows show it, the gear opening the nozzle editor for that extruder, a pick installing the picked nozzle on
+// it; the description on hover only
+void PrinterSettingsPanel::AddNozzleRow(wxWindow *parent, wxSizer *group)
+{
+    const int em = wxGetApp().em_unit();
+    auto *row_sizer = new wxBoxSizer(wxHORIZONTAL);
+    auto *left_sizer = new wxBoxSizer(wxHORIZONTAL);
+    const wxColour bg_color = SidebarColors::Background();
+
+    // The lock compares the installed nozzle with the system preset's; the undo arrow takes back the nozzle editor's
+    // last OK, as the sidebar's extruder rows do
+    RowIcons *icons = AddRowIcons(parent, left_sizer, std::string());
+    icons->SetOnClick(RowIcons::Undo, []() { wxGetApp().undo_nozzles(); });
+    m_nozzle_icons = icons;
+
+    auto *label_text = new wxStaticText(parent, wxID_ANY, _L("Nozzle") + ":", wxDefaultPosition, wxDefaultSize,
+                                        wxST_ELLIPSIZE_END);
+    label_text->SetMinSize(wxSize(1, -1));
+    label_text->SetBackgroundColour(bg_color);
+    if (const ConfigOptionDef *def = print_config_def.get("nozzle"))
+        label_text->SetToolTip(_(def->tooltip));
+    left_sizer->Add(label_text, 1, wxALIGN_CENTER_VERTICAL | wxLEFT, em / 4);
+    row_sizer->Add(left_sizer, 1, wxEXPAND);
+
+    auto *value_sizer = new wxBoxSizer(wxHORIZONTAL);
+    // The gear and the pick act on the extruder selected at the time of the click
+    auto *selector = create_nozzle_selector(parent,
+                                            [this]()
+                                            {
+                                                if (auto *tab = dynamic_cast<TabPrinter *>(
+                                                        wxGetApp().get_tab(Preset::TYPE_PRINTER)))
+                                                    tab->edit_nozzles(m_selected_extruder);
+                                            });
+    selector->Bind(wxEVT_COMBOBOX,
+                   [this, selector](wxCommandEvent &) { pick_nozzle_from_selector(*selector, m_selected_extruder); });
+    m_nozzle_selector = selector;
+    // The diameter alone: the flags and identifier stay on hover, since a long identifier beside the selector would
+    // push it out of the sidebar's value column
+    value_sizer->Add(selector, 0, wxALIGN_CENTER_VERTICAL);
+    row_sizer->Add(value_sizer, 1, wxEXPAND);
+
+    group->Add(row_sizer, 0, wxEXPAND | wxTOP | wxBOTTOM, em / 4);
+    m_auxiliary_rows.emplace_back(row_sizer, group);
+    UpdateNozzleRow();
+}
+
+void PrinterSettingsPanel::UpdateNozzleRow()
+{
+    if (m_nozzle_selector == nullptr || wxGetApp().preset_bundle == nullptr)
+        return;
+    const PresetCollection &printers = wxGetApp().preset_bundle->printers;
+    const DynamicPrintConfig &config = printers.get_edited_preset().config;
+    // The installed nozzle the normalization rule gives, so a stale stored identity never shows
+    const PrinterNozzles nozzles = printer_nozzles(config);
+    const size_t i = m_selected_extruder;
+    if (i >= nozzles.installed.size())
+        return;
+
+    // The printer's nozzles as the list, the installed one selected; the diameter alone on the face, the description
+    // on hover
+    show_nozzle_selector(*m_nozzle_selector, config, i);
+
+    if (m_nozzle_icons == nullptr)
+        return;
+    const Preset *system_preset = printers.get_selected_preset_parent();
+    const auto *system_diameters = system_preset != nullptr
+                                       ? system_preset->config.option<ConfigOptionFloats>("nozzle_diameter")
+                                       : nullptr;
+    const size_t system_count = system_diameters != nullptr ? system_diameters->values.size() : 0;
+    set_lock(m_nozzle_icons, i < system_count && !same_nozzle(printer_nozzle_identity(config, i),
+                                                              printer_nozzle_identity(system_preset->config, i)));
+    const bool can_undo = wxGetApp().can_undo_nozzles();
+    set_undo(m_nozzle_icons, can_undo);
+    if (can_undo)
+        m_nozzle_icons->SetTip(RowIcons::Undo, _L("Undo the last change made in Edit nozzles"));
+}
+
+// A cut that would drop unsaved filament edits asks first; a refused count leaves the row as it was
 void PrinterSettingsPanel::SetExtruderCount(int new_count)
 {
     if (new_count < 1)
         new_count = 1;
+    // The count the row shows again when the cut is refused
+    int before = 1;
+    const DynamicPrintConfig &edited = wxGetApp().preset_bundle->printers.get_edited_preset().config;
+    if (const auto *nozzles = edited.option<ConfigOptionFloats>("nozzle_diameter"))
+        before = static_cast<int>(nozzles->values.size());
     // A caller other than the spinner (a test hook) shows the count on it
     if (m_extruder_count_spin != nullptr && m_extruder_count_spin->GetValue() != new_count)
         m_extruder_count_spin->SetValue(new_count);
 
+    // The Filament tab leaves an extruder the cut removes before the slots are cut, asking about its unsaved edits
+    if (auto *filament_tab = dynamic_cast<TabFilament *>(wxGetApp().get_tab(Preset::TYPE_FILAMENT));
+        filament_tab != nullptr && !filament_tab->leave_extruders_cut_to(static_cast<size_t>(new_count)))
+    {
+        // Closed under the question: nothing is touched
+        if (wxGetApp().plater() == nullptr)
+            return;
+        // SetValue sends no spin event, so the old count is only shown again
+        if (m_extruder_count_spin != nullptr)
+            m_extruder_count_spin->SetValue(before);
+        return;
+    }
+
     DynamicPrintConfig &config = wxGetApp().preset_bundle->printers.get_edited_preset().config;
 
-    // Resize nozzle_diameter array
-    auto *nozzle_opt = config.option<ConfigOptionFloats>("nozzle_diameter", true);
-    if (nozzle_opt)
-    {
-        std::vector<double> diameters = nozzle_opt->values;
-        double default_diameter = diameters.empty() ? 0.4 : diameters[0];
-        diameters.resize(static_cast<size_t>(new_count), default_diameter);
-        nozzle_opt->values = diameters;
-    }
-
-    // Resize other per-extruder options to match
-    static const std::vector<std::string> extruder_options = {"extruder_colour",
-                                                              "extruder_offset",
-                                                              "retract_length",
-                                                              "retract_lift",
-                                                              "retract_lift_above",
-                                                              "retract_lift_below",
-                                                              "retract_speed",
-                                                              "deretract_speed",
-                                                              "retract_restart_extra",
-                                                              "retract_before_travel",
-                                                              "retract_layer_change",
-                                                              "retract_before_wipe",
-                                                              "wipe",
-                                                              "wipe_extend",
-                                                              "wipe_length",
-                                                              "retract_length_toolchange",
-                                                              "retract_restart_extra_toolchange",
-                                                              "min_layer_height",
-                                                              "max_layer_height",
-                                                              "fan_spinup_time",
-                                                              "fan_spinup_response_type",
-                                                              "travel_ramping_lift",
-                                                              "travel_max_lift",
-                                                              "travel_slope",
-                                                              "travel_lift_before_obstacle"};
-
-    for (const std::string &opt_key : extruder_options)
-    {
-        ConfigOption *opt = config.option(opt_key, true);
-        if (opt)
-        {
-            auto *vec_opt = dynamic_cast<ConfigOptionVectorBase *>(opt);
-            if (vec_opt)
-                vec_opt->resize(static_cast<size_t>(new_count));
-        }
-    }
+    // Every per-extruder vector resized by the one rule the Printer tab's spinner uses: a new extruder takes
+    // extruder 1's values, its nozzle included
+    config.set_num_extruders(static_cast<unsigned int>(new_count));
 
     // Mark preset as dirty
     wxGetApp().preset_bundle->printers.get_edited_preset().set_dirty(true);
@@ -3246,6 +4117,37 @@ void PrinterSettingsPanel::SetExtruderCount(int new_count)
     // Trigger plater update - this will also trigger sidebar preset updates
     if (GetPlater())
         GetPlater()->on_config_change(config);
+}
+
+// The row's original value is the saved count; the count change path resizes the per-extruder vectors and rebuilds
+// the extruder pages, and the nozzles installed on the extruders that remain are left as the nozzle editor set them.
+// A cut that would drop unsaved filament edits asks first; a refused count leaves the row as it was
+void PrinterSettingsPanel::UndoExtruderCount()
+{
+    auto it = m_setting_controls.find("nozzle_diameter");
+    if (it == m_setting_controls.end())
+        return;
+    const int count = std::max(1, std::atoi(it->second.original_value.c_str()));
+    // Asked before the original value is let go, so the row, its mark and the spinner stay on a refusal or a close
+    // under the question, and the next click asks again
+    if (auto *filament_tab = dynamic_cast<TabFilament *>(wxGetApp().get_tab(Preset::TYPE_FILAMENT));
+        filament_tab != nullptr && !filament_tab->leave_extruders_cut_to(static_cast<size_t>(count)))
+        return;
+    m_preserved_original_values.erase("nozzle_diameter");
+    SetExtruderCount(count);
+}
+
+void PrinterSettingsPanel::SetSingleExtruderMultiMaterial(bool on)
+{
+    auto it = m_setting_controls.find("single_extruder_multi_material");
+    if (it == m_setting_controls.end())
+        return;
+    auto *cb = dynamic_cast<::CheckBox *>(it->second.control);
+    if (cb == nullptr)
+        return;
+    // SetValue raises no event, so the checkbox's handler runs as its click runs it
+    cb->SetValue(on);
+    OnSettingChanged("single_extruder_multi_material");
 }
 
 bool PrinterSettingsPanel::ShouldShowSingleExtruderMM() const
@@ -3548,7 +4450,7 @@ void PrinterSettingsPanel::CreateSettingRow(wxWindow *parent, wxSizer *sizer, co
         {
             for (const std::string &enum_label : opt_def->enum_def->labels())
             {
-                combo->Append(from_u8(enum_label));
+                combo->Append(_(from_u8(enum_label)));
             }
         }
 
@@ -3581,8 +4483,9 @@ void PrinterSettingsPanel::CreateSettingRow(wxWindow *parent, wxSizer *sizer, co
         auto *value_sizer = new wxBoxSizer(wxHORIZONTAL);
         int min_val = opt_def->min > INT_MIN ? static_cast<int>(opt_def->min) : 0;
         // An option naming an extruder stops at the printer's extruder count
-        int max_val = wxGetApp().extruder_role_max(opt_key,
-                                                   opt_def->max < INT_MAX ? static_cast<int>(opt_def->max) : 10000);
+        int max_val = wxGetApp().extruder_role_max(opt_key, opt_def->max < float(INT_MAX)
+                                                                ? static_cast<int>(opt_def->max)
+                                                                : 10000);
         int value = 0;
         if (config.has(opt_key))
         {
@@ -3621,9 +4524,8 @@ void PrinterSettingsPanel::CreateSettingRow(wxWindow *parent, wxSizer *sizer, co
 
         if (config.has(opt_key))
         {
-            wxString value_str = from_u8(config.opt_serialize(opt_key));
-            text->SetValue(value_str);
             original_value = config.opt_serialize(opt_key);
+            text->SetValue(numeric_field_text(original_value));
         }
         if (!tooltip.empty())
             text->SetToolTip(tooltip);
@@ -3672,7 +4574,7 @@ void PrinterSettingsPanel::CreateSettingRow(wxWindow *parent, wxSizer *sizer, co
             if (opt && !opt->values.empty())
             {
                 // Show only the first value (normal mode)
-                text->SetValue(wxString::Format("%g", opt->values[0]));
+                text->SetValue(numeric_field_text(opt->values[0]));
             }
             original_value = config.opt_serialize(opt_key);
         }
@@ -3719,8 +4621,7 @@ void PrinterSettingsPanel::CreateSettingRow(wxWindow *parent, wxSizer *sizer, co
 
         if (config.has(opt_key))
         {
-            wxString value_str = from_u8(config.opt_serialize(opt_key));
-            text->SetValue(value_str);
+            text->SetValue(option_field_text(config, opt_key));
             original_value = config.opt_serialize(opt_key);
         }
         if (!tooltip.empty())
@@ -3757,68 +4658,106 @@ void PrinterSettingsPanel::CreateSettingRow(wxWindow *parent, wxSizer *sizer, co
         UpdateUndoUI(opt_key);
 
         // Undo mark click reverts the value
-        undo_icon->SetOnClick(RowIcons::Undo,
-                              [this, opt_key]()
-                              {
-                                  auto it = m_setting_controls.find(opt_key);
-                                  if (it == m_setting_controls.end())
-                                      return;
-
-                                  const ConfigOptionDef *def = print_config_def.get(opt_key);
-                                  if (!def)
-                                      return;
-
-                                  // Revert to original value
-                                  switch (def->type)
-                                  {
-                                  case coBool:
-                                      if (auto *cb = dynamic_cast<::CheckBox *>(it->second.control))
-                                      {
-                                          cb->SetValue(it->second.original_value == "1");
-                                      }
-                                      break;
-                                  case coInt:
-                                      if (auto *spin = dynamic_cast<SpinInput *>(it->second.control))
-                                      {
-                                          spin->SetValue(std::stoi(it->second.original_value));
-                                      }
-                                      break;
-                                  case coEnum:
-                                      if (auto *combo = dynamic_cast<::ComboBox *>(it->second.control))
-                                      {
-                                          if (def->enum_def && def->enum_def->has_values())
-                                          {
-                                              const auto &values = def->enum_def->values();
-                                              for (size_t idx = 0; idx < values.size(); ++idx)
-                                              {
-                                                  if (values[idx] == it->second.original_value)
-                                                  {
-                                                      combo->SetSelection(static_cast<int>(idx));
-                                                      break;
-                                                  }
-                                              }
-                                          }
-                                      }
-                                      break;
-                                  default:
-                                      if (auto *text_input = dynamic_cast<::TextInput *>(it->second.control))
-                                      {
-                                          text_input->SetValue(from_u8(it->second.original_value));
-                                      }
-                                      else if (auto *text = dynamic_cast<wxTextCtrl *>(it->second.control))
-                                      {
-                                          text->SetValue(from_u8(it->second.original_value));
-                                      }
-                                      break;
-                                  }
-
-                                  OnSettingChanged(opt_key);
-                                  UpdateUndoUI(opt_key);
-                              });
+        undo_icon->SetOnClick(RowIcons::Undo, [this, opt_key]() { UndoSetting(opt_key); });
     }
 
     sizer->Add(row_sizer, 0, wxEXPAND | wxTOP | wxBOTTOM, em / 4);
 }
+
+void PrinterSettingsPanel::UndoSetting(const std::string &opt_key)
+{
+    auto it = m_setting_controls.find(opt_key);
+    if (it == m_setting_controls.end())
+        return;
+
+    const ConfigOptionDef *def = print_config_def.get(opt_key);
+    if (!def)
+        return;
+
+    // Revert to original value
+    switch (def->type)
+    {
+    case coBool:
+        if (auto *cb = dynamic_cast<::CheckBox *>(it->second.control))
+        {
+            cb->SetValue(it->second.original_value == "1");
+        }
+        break;
+    case coInt:
+        if (auto *spin = dynamic_cast<SpinInput *>(it->second.control))
+        {
+            spin->SetValue(std::stoi(it->second.original_value));
+        }
+        break;
+    case coEnum:
+        select_enum_value(dynamic_cast<::ComboBox *>(it->second.control), def, it->second.original_value);
+        break;
+    case coFloats:
+        // The row edits the first value (normal mode) of the stored list, which
+        // goes back into the config with all its digits; the field shows it
+        if (auto *text_input = dynamic_cast<::TextInput *>(it->second.control))
+        {
+            const std::string &original = it->second.original_value;
+            const std::string first = original.substr(0, original.find(','));
+            double restored = 0.;
+            if (RestoreFloatEntry(opt_key, 0, first, restored))
+                text_input->SetValue(numeric_field_text(restored));
+            else
+                text_input->SetValue(numeric_field_text(first));
+        }
+        break;
+    case coString:
+    case coStrings:
+        // The saved serialized value goes back and the field shows its text, so the commit below stores nothing
+        GetEditedConfig().set_deserialize_strict(opt_key, it->second.original_value);
+        if (auto *text_input = dynamic_cast<::TextInput *>(it->second.control))
+            text_input->SetValue(option_field_text(GetEditedConfig(), opt_key));
+        else if (auto *text = dynamic_cast<wxTextCtrl *>(it->second.control))
+            text->SetValue(option_field_text(GetEditedConfig(), opt_key));
+        break;
+    default:
+    {
+        // A number goes back into the config with all its digits and the
+        // field shows it, so the commit below keeps it
+        const auto shown = RestoreNumericValue(opt_key, it->second.original_value);
+        if (auto *text_input = dynamic_cast<::TextInput *>(it->second.control))
+        {
+            text_input->SetValue(field_text(def, shown));
+        }
+        else if (auto *text = dynamic_cast<wxTextCtrl *>(it->second.control))
+        {
+            text->SetValue(field_text(def, shown));
+        }
+        break;
+    }
+    }
+
+    OnSettingChanged(opt_key);
+    UpdateUndoUI(opt_key);
+}
+
+#ifdef PREFLIGHT_TEST_HOOKS
+wxWindow *PrinterSettingsPanel::SettingControl(const std::string &opt_key, int extruder) const
+{
+    // A row of the Extruders page stands for the selected extruder only
+    auto it = m_setting_controls.find(opt_key);
+    if (it == m_setting_controls.end() || IsExtruderRowKey(opt_key) != (extruder >= 0))
+        return nullptr;
+    if (extruder >= 0 && size_t(extruder) != m_selected_extruder)
+        return nullptr;
+    return it->second.control;
+}
+
+void PrinterSettingsPanel::ClickSettingUndo(const std::string &opt_key)
+{
+    // A row of the Extruders page, the thumbnails row and a multi-line row have undo marks of their own
+    auto it = m_setting_controls.find(opt_key);
+    if (it == m_setting_controls.end() || IsExtruderRowKey(opt_key) || opt_key == "thumbnails" ||
+        is_multiline_field(it->second.control))
+        return;
+    UndoSetting(opt_key);
+}
+#endif
 
 void PrinterSettingsPanel::CreateMultilineSettingRow(wxWindow *parent, wxSizer *sizer, const std::string &opt_key,
                                                      const wxString &label, int num_lines)
@@ -3862,8 +4801,7 @@ void PrinterSettingsPanel::CreateMultilineSettingRow(wxWindow *parent, wxSizer *
 
     if (config.has(opt_key))
     {
-        wxString value_str = from_u8(config.opt_serialize(opt_key));
-        text->SetValue(value_str);
+        text->SetValue(option_field_text(config, opt_key));
         original_value = config.opt_serialize(opt_key);
     }
     if (!tooltip.empty())
@@ -3900,9 +4838,11 @@ void PrinterSettingsPanel::CreateMultilineSettingRow(wxWindow *parent, wxSizer *
                           if (it == m_setting_controls.end())
                               return;
 
+                          // The saved serialized value goes back, and the field shows its text
                           if (auto *txt = dynamic_cast<wxTextCtrl *>(it->second.control))
                           {
-                              txt->SetValue(from_u8(it->second.original_value));
+                              GetEditedConfig().set_deserialize_strict(opt_key, it->second.original_value);
+                              txt->SetValue(option_field_text(GetEditedConfig(), opt_key));
                           }
 
                           OnSettingChanged(opt_key);
@@ -4010,7 +4950,7 @@ void PrinterSettingsPanel::CreateExtruderSettingRow(wxWindow *parent, wxSizer *s
             auto *opt = float_values(config, opt_key);
             if (opt && extruder_idx < opt->values.size())
             {
-                text->SetValue(wxString::Format("%g", opt->values[extruder_idx]));
+                text->SetValue(numeric_field_text(opt->values[extruder_idx]));
             }
         }
         // Get original value from SAVED preset (for undo comparison)
@@ -4018,7 +4958,7 @@ void PrinterSettingsPanel::CreateExtruderSettingRow(wxWindow *parent, wxSizer *s
         {
             auto *saved_opt = float_values(saved_config, opt_key);
             if (saved_opt && extruder_idx < saved_opt->values.size())
-                original_value = into_u8(wxString::Format("%g", saved_opt->values[extruder_idx]));
+                original_value = float_to_string_decimal_point(saved_opt->values[extruder_idx]);
         }
         if (!tooltip.empty())
             text->SetToolTip(tooltip);
@@ -4055,7 +4995,7 @@ void PrinterSettingsPanel::CreateExtruderSettingRow(wxWindow *parent, wxSizer *s
     {
         auto *value_sizer = new wxBoxSizer(wxHORIZONTAL);
         int min_val = opt_def->min > INT_MIN ? static_cast<int>(opt_def->min) : 0;
-        int max_val = opt_def->max < INT_MAX ? static_cast<int>(opt_def->max) : 10000;
+        int max_val = opt_def->max < float(INT_MAX) ? static_cast<int>(opt_def->max) : 10000;
         int value = 0;
         if (config.has(opt_key))
         {
@@ -4242,9 +5182,9 @@ void PrinterSettingsPanel::CreateExtruderSettingRow(wxWindow *parent, wxSizer *s
             }
         }
 
-        auto *x_text = new wxTextCtrl(parent, wxID_ANY, wxString::Format("%g", x_val), wxDefaultPosition,
+        auto *x_text = new wxTextCtrl(parent, wxID_ANY, offset_axis_text(x_val), wxDefaultPosition,
                                       wxSize(GetScaledSmallInputWidth(), -1), wxBORDER_SIMPLE);
-        auto *y_text = new wxTextCtrl(parent, wxID_ANY, wxString::Format("%g", y_val), wxDefaultPosition,
+        auto *y_text = new wxTextCtrl(parent, wxID_ANY, offset_axis_text(y_val), wxDefaultPosition,
                                       wxSize(GetScaledSmallInputWidth(), -1), wxBORDER_SIMPLE);
 
         // Apply theme colors on creation - use unified accessors
@@ -4271,17 +5211,17 @@ void PrinterSettingsPanel::CreateExtruderSettingRow(wxWindow *parent, wxSizer *s
             if (m_disable_update)
                 return; // a re-bind writing the selected extruder's values into the fields
             const size_t extruder_idx = m_selected_extruder;
-            double x = 0, y = 0;
-            x_text->GetValue().ToDouble(&x);
-            y_text->GetValue().ToDouble(&y);
-
             DynamicPrintConfig &cfg = wxGetApp().preset_bundle->printers.get_edited_preset().config;
+            Vec2d point;
+            if (!point_fields_value(cfg.option<ConfigOptionPoints>(opt_key), extruder_idx, x_text, y_text, point))
+                return;
+
             auto *opt = cfg.option<ConfigOptionPoints>(opt_key, true);
             if (opt)
             {
                 while (opt->values.size() <= extruder_idx)
                     opt->values.push_back(Vec2d(0, 0));
-                opt->values[extruder_idx] = Vec2d(x, y);
+                opt->values[extruder_idx] = point;
 
                 wxGetApp().preset_bundle->printers.get_edited_preset().set_dirty(true);
                 if (auto *tab = wxGetApp().get_tab(Preset::TYPE_PRINTER))
@@ -4333,7 +5273,7 @@ void PrinterSettingsPanel::CreateExtruderSettingRow(wxWindow *parent, wxSizer *s
         {
             for (const std::string &enum_label : opt_def->enum_def->labels())
             {
-                combo->Append(from_u8(enum_label));
+                combo->Append(_(from_u8(enum_label)));
             }
         }
 
@@ -4435,9 +5375,15 @@ void PrinterSettingsPanel::CreateExtruderSettingRow(wxWindow *parent, wxSizer *s
                     break;
                 case coFloats:
                 case coPercents:
+                    // The selected extruder's entry goes back into the config with all its digits; the
+                    // field shows it, so the commit below keeps it
                     if (auto *text_input = dynamic_cast<::TextInput *>(it->second.control))
                     {
-                        text_input->SetValue(from_u8(original));
+                        double restored = 0.;
+                        if (RestoreFloatEntry(opt_key, m_selected_extruder, original, restored))
+                            text_input->SetValue(numeric_field_text(restored));
+                        else
+                            text_input->SetValue(numeric_field_text(original));
                     }
                     break;
                 case coInts:
@@ -4453,21 +5399,7 @@ void PrinterSettingsPanel::CreateExtruderSettingRow(wxWindow *parent, wxSizer *s
                     }
                     break;
                 case coEnums:
-                    if (auto *combo = dynamic_cast<::ComboBox *>(it->second.control))
-                    {
-                        if (def->enum_def && def->enum_def->has_values())
-                        {
-                            const auto &values = def->enum_def->values();
-                            for (size_t idx = 0; idx < values.size(); ++idx)
-                            {
-                                if (values[idx] == original)
-                                {
-                                    combo->SetSelection(static_cast<int>(idx));
-                                    break;
-                                }
-                            }
-                        }
-                    }
+                    select_enum_value(dynamic_cast<::ComboBox *>(it->second.control), def, original);
                     break;
                 case coStrings:
                     if (auto *text_input = dynamic_cast<::TextInput *>(it->second.control))
@@ -4485,15 +5417,31 @@ void PrinterSettingsPanel::CreateExtruderSettingRow(wxWindow *parent, wxSizer *s
                     }
                     break;
                 case coPoints:
-                    // The original is "<x>x<y>"
+                    // The original is "<x>x<y>". When it is the saved preset's point, that point goes back
+                    // into the config with all its digits; the fields show it, so the commit below keeps it
                     if (auto *x_field = dynamic_cast<wxTextCtrl *>(it->second.control);
                         x_field != nullptr && it->second.control_y != nullptr)
                     {
                         const size_t sep = original.find('x');
-                        const double x = sep == std::string::npos ? 0. : std::atof(original.substr(0, sep).c_str());
-                        const double y = sep == std::string::npos ? 0. : std::atof(original.substr(sep + 1).c_str());
-                        x_field->ChangeValue(wxString::Format("%g", x));
-                        static_cast<wxTextCtrl *>(it->second.control_y)->ChangeValue(wxString::Format("%g", y));
+                        Vec2d restored(sep == std::string::npos ? 0. : std::atof(original.substr(0, sep).c_str()),
+                                       sep == std::string::npos ? 0. : std::atof(original.substr(sep + 1).c_str()));
+                        const size_t idx = m_selected_extruder;
+                        const auto *saved =
+                            wxGetApp().preset_bundle->printers.get_selected_preset().config.option<ConfigOptionPoints>(
+                                opt_key);
+                        auto *edited =
+                            wxGetApp().preset_bundle->printers.get_edited_preset().config.option<ConfigOptionPoints>(
+                                opt_key);
+                        if (saved != nullptr && idx < saved->values.size() && edited != nullptr &&
+                            idx < edited->values.size() &&
+                            std::to_string(saved->values[idx].x()) + "x" + std::to_string(saved->values[idx].y()) ==
+                                original)
+                        {
+                            restored = saved->values[idx];
+                            edited->values[idx] = restored;
+                        }
+                        x_field->ChangeValue(offset_axis_text(restored.x()));
+                        static_cast<wxTextCtrl *>(it->second.control_y)->ChangeValue(offset_axis_text(restored.y()));
                     }
                     break;
                 default:
@@ -4547,35 +5495,63 @@ void PrinterSettingsPanel::OnExtruderSettingChanged(const std::string &opt_key, 
 
     case coFloats:
     case coPercents:
+    {
+        // The stored entry, which a field still showing it gives back
+        const ConfigOptionFloats *stored = float_values(config, opt_key);
+        const double current = (stored != nullptr && extruder_idx < stored->values.size())
+                                   ? stored->values[extruder_idx]
+                                   : 0.;
+        // Text that is not one whole number stores nothing, and the field shows the stored entry again
         if (auto *text_input = dynamic_cast<::TextInput *>(it->second.control))
         {
             double new_value = 0;
-            if (text_input->GetValue().ToDouble(&new_value))
+            if (numeric_field_value(text_input->GetValue(), current, new_value))
             {
+                const NumberRange range = hold_typed_entry(opt_def, current, new_value);
                 auto *opt = float_values(config, opt_key, true);
                 if (opt)
                 {
                     while (opt->values.size() <= extruder_idx)
                         opt->values.push_back(0.0);
                     opt->values[extruder_idx] = new_value;
+                    show_field_text(text_input, numeric_field_text(new_value));
+                    if (range != NumberRange::Inside)
+                        note_held_number(opt_def, range == NumberRange::Outside);
                 }
+            }
+            else
+            {
+                const wxString rejected = text_input->GetValue();
+                show_field_text(text_input, numeric_field_text(current));
+                report_invalid_number(rejected);
             }
         }
         else if (auto *text = dynamic_cast<wxTextCtrl *>(it->second.control))
         {
             double new_value = 0;
-            if (text->GetValue().ToDouble(&new_value))
+            if (numeric_field_value(text->GetValue(), current, new_value))
             {
+                const NumberRange range = hold_typed_entry(opt_def, current, new_value);
                 auto *opt = float_values(config, opt_key, true);
                 if (opt)
                 {
                     while (opt->values.size() <= extruder_idx)
                         opt->values.push_back(0.0);
                     opt->values[extruder_idx] = new_value;
+                    show_field_text(text, numeric_field_text(new_value));
+                    if (range != NumberRange::Inside)
+                        note_held_number(opt_def, range == NumberRange::Outside);
                 }
+            }
+            else
+            {
+                const wxString rejected = text->GetValue();
+                show_field_text(text, numeric_field_text(current));
+                report_invalid_number(rejected);
             }
         }
         break;
+    }
 
     case coInts:
         if (auto *spin = dynamic_cast<SpinInput *>(it->second.control))
@@ -4629,12 +5605,11 @@ void PrinterSettingsPanel::OnExtruderSettingChanged(const std::string &opt_key, 
         break;
 
     case coEnums:
-        if (auto *combo = dynamic_cast<::ComboBox *>(it->second.control))
+        if (auto value = selected_enum_value(dynamic_cast<::ComboBox *>(it->second.control), opt_def))
         {
-            int sel = combo->GetSelection();
-            if (sel != wxNOT_FOUND && opt_def->enum_def && opt_def->enum_def->has_values())
+            if (auto idx = opt_def->enum_def->value_to_index(*value))
             {
-                int enum_val = opt_def->enum_def->index_to_enum(sel);
+                int enum_val = opt_def->enum_def->index_to_enum(*idx);
                 auto *opt = dynamic_cast<ConfigOptionEnumsGeneric *>(config.optptr(opt_key, true));
                 if (opt)
                 {
@@ -4650,14 +5625,15 @@ void PrinterSettingsPanel::OnExtruderSettingChanged(const std::string &opt_key, 
         if (auto *x_field = dynamic_cast<wxTextCtrl *>(it->second.control);
             x_field != nullptr && it->second.control_y != nullptr)
         {
-            double x = 0, y = 0;
-            x_field->GetValue().ToDouble(&x);
-            static_cast<wxTextCtrl *>(it->second.control_y)->GetValue().ToDouble(&y);
+            Vec2d point;
+            if (!point_fields_value(config.option<ConfigOptionPoints>(opt_key), extruder_idx, x_field,
+                                    static_cast<wxTextCtrl *>(it->second.control_y), point))
+                break;
             if (auto *opt = config.option<ConfigOptionPoints>(opt_key, true))
             {
                 while (opt->values.size() <= extruder_idx)
                     opt->values.push_back(Vec2d(0, 0));
-                opt->values[extruder_idx] = Vec2d(x, y);
+                opt->values[extruder_idx] = point;
             }
         }
         break;
@@ -4681,6 +5657,12 @@ void PrinterSettingsPanel::OnExtruderSettingChanged(const std::string &opt_key, 
     if (GetPlater())
         GetPlater()->on_config_change(config);
 
+    // The Print panel's overhang speed curves read the extruder's nozzle
+    if (overhang_curve_reads_key(opt_key))
+        wxGetApp().sidebar().update_overhang_curve();
+    if (opt_key == "fan_lowest_speed")
+        update_fan_curves_for_printer_change();
+
     // Apply toggle logic to enable/disable dependent options
     ApplyToggleRules();
 
@@ -4689,12 +5671,6 @@ void PrinterSettingsPanel::OnExtruderSettingChanged(const std::string &opt_key, 
     UpdateExtruderMarks();
     if (opt_key == "extruder_colour")
         UpdateExtruderSelector();
-
-    // If nozzle_diameter changed, also update the top nozzle spinners
-    if (opt_key == "nozzle_diameter")
-    {
-        wxGetApp().sidebar().refresh_printer_nozzles();
-    }
     // Note: m_disable_update is reset by DisableUpdateGuard destructor
 }
 
@@ -4731,83 +5707,83 @@ void PrinterSettingsPanel::OnSettingChanged(const std::string &opt_key)
             config.set_key_value(opt_key, new ConfigOptionInt(spin->GetValue()));
         }
         else if (auto *text_input = dynamic_cast<::TextInput *>(it->second.control))
-        {
-            config.set_deserialize_strict(opt_key, into_u8(text_input->GetValue()));
-        }
+            store_numeric_field(config, opt_key, text_input);
         else if (auto *text = dynamic_cast<wxTextCtrl *>(it->second.control))
-        {
-            config.set_deserialize_strict(opt_key, into_u8(text->GetValue()));
-        }
+            store_numeric_field(config, opt_key, text);
         break;
     case coEnum:
-        if (auto *combo = dynamic_cast<::ComboBox *>(it->second.control))
-        {
-            int sel = combo->GetSelection();
-            if (sel != wxNOT_FOUND && opt_def->enum_def && opt_def->enum_def->has_values())
-            {
-                const auto &values = opt_def->enum_def->values();
-                if (sel < static_cast<int>(values.size()))
-                {
-                    config.set_deserialize_strict(opt_key, values[sel]);
-                }
-            }
-        }
+        if (auto value = selected_enum_value(dynamic_cast<::ComboBox *>(it->second.control), opt_def))
+            config.set_deserialize_strict(opt_key, *value);
         break;
     case coFloat:
     case coFloatOrPercent:
     case coPercent:
         if (auto *text_input = dynamic_cast<::TextInput *>(it->second.control))
-        {
-            std::string value_str = into_u8(text_input->GetValue());
-            config.set_deserialize_strict(opt_key, value_str);
-        }
+            store_numeric_field(config, opt_key, text_input);
         else if (auto *text = dynamic_cast<wxTextCtrl *>(it->second.control))
-        {
-            std::string value_str = into_u8(text->GetValue());
-            config.set_deserialize_strict(opt_key, value_str);
-        }
+            store_numeric_field(config, opt_key, text);
         break;
     case coFloats:
+    {
+        // The stored first value, which a field still showing it gives back
+        const ConfigOptionFloats *stored = float_values(config, opt_key);
+        const double current = (stored != nullptr && !stored->values.empty()) ? stored->values[0] : 0.;
+        // Text that is not one whole number stores nothing, and the field shows the stored value again
         if (auto *text_input = dynamic_cast<::TextInput *>(it->second.control))
         {
             // Only update the first value (normal mode), preserve other values
             double new_value = 0;
-            if (text_input->GetValue().ToDouble(&new_value))
+            if (numeric_field_value(text_input->GetValue(), current, new_value))
             {
+                const NumberRange range = hold_typed_entry(opt_def, current, new_value);
                 auto *opt = config.option<ConfigOptionFloats>(opt_key, true);
                 if (opt && !opt->values.empty())
                 {
                     opt->values[0] = new_value;
+                    show_field_text(text_input, numeric_field_text(new_value));
+                    if (range != NumberRange::Inside)
+                        note_held_number(opt_def, range == NumberRange::Outside);
                 }
+            }
+            else
+            {
+                const wxString rejected = text_input->GetValue();
+                show_field_text(text_input, numeric_field_text(current));
+                report_invalid_number(rejected);
             }
         }
         else if (auto *text = dynamic_cast<wxTextCtrl *>(it->second.control))
         {
             // Only update the first value (normal mode), preserve other values
             double new_value = 0;
-            if (text->GetValue().ToDouble(&new_value))
+            if (numeric_field_value(text->GetValue(), current, new_value))
             {
+                const NumberRange range = hold_typed_entry(opt_def, current, new_value);
                 auto *opt = config.option<ConfigOptionFloats>(opt_key, true);
                 if (opt && !opt->values.empty())
                 {
                     opt->values[0] = new_value;
+                    show_field_text(text, numeric_field_text(new_value));
+                    if (range != NumberRange::Inside)
+                        note_held_number(opt_def, range == NumberRange::Outside);
                 }
+            }
+            else
+            {
+                const wxString rejected = text->GetValue();
+                show_field_text(text, numeric_field_text(current));
+                report_invalid_number(rejected);
             }
         }
         break;
+    }
     case coString:
     case coStrings:
     default:
         if (auto *text_input = dynamic_cast<::TextInput *>(it->second.control))
-        {
-            std::string value_str = into_u8(text_input->GetValue());
-            config.set_deserialize_strict(opt_key, value_str);
-        }
+            store_text_field(config, opt_key, text_input->GetValue());
         else if (auto *text = dynamic_cast<wxTextCtrl *>(it->second.control))
-        {
-            std::string value_str = into_u8(text->GetValue());
-            config.set_deserialize_strict(opt_key, value_str);
-        }
+            store_text_field(config, opt_key, text->GetValue());
         break;
     }
 
@@ -4833,27 +5809,20 @@ void PrinterSettingsPanel::OnSettingChanged(const std::string &opt_key)
 
         const GCodeFlavor flavor = config.option<ConfigOptionEnum<GCodeFlavor>>("gcode_flavor")->value;
 
-        // Silently force TimeEstimateOnly for Klipper/RRF when EmitToGCode is selected
-        // Mirrors TabPrinter behavior - these firmwares don't support emitting limits to G-code
+        // Emit to G-code is offered on a Marlin printer alone, so on another firmware a stored Emit to G-code takes
+        // the mode that firmware keeps, with no popup, as on the Printer Settings page
         const auto *limits_usage = config.option<ConfigOptionEnum<MachineLimitsUsage>>("machine_limits_usage");
-        bool is_emit_to_gcode = limits_usage && limits_usage->value == MachineLimitsUsage::EmitToGCode;
-        if ((flavor == gcfKlipper || flavor == gcfRepRapFirmware || flavor == gcfRapid) && is_emit_to_gcode)
-        {
-            config.set_key_value("machine_limits_usage",
-                                 new ConfigOptionEnum<MachineLimitsUsage>(MachineLimitsUsage::TimeEstimateOnly));
+        const MachineLimitsUsage stored_usage = limits_usage != nullptr ? limits_usage->value
+                                                                        : MachineLimitsUsage::TimeEstimateOnly;
+        const MachineLimitsUsage kept_usage = machine_limits_usage_for(flavor, stored_usage);
+        if (limits_usage != nullptr && kept_usage != stored_usage)
+            config.set_key_value("machine_limits_usage", new ConfigOptionEnum<MachineLimitsUsage>(kept_usage));
 
-            // Update the combo box if it exists
-            auto usage_it = m_setting_controls.find("machine_limits_usage");
-            if (usage_it != m_setting_controls.end())
-            {
-                if (auto *combo = dynamic_cast<::ComboBox *>(usage_it->second.control))
-                {
-                    // TimeEstimateOnly is index 1 (after EmitToGCode which is index 0)
-                    combo->SetSelection(static_cast<int>(MachineLimitsUsage::TimeEstimateOnly));
-                }
-                UpdateUndoUI("machine_limits_usage");
-            }
-        }
+        // The modes offered depend on the firmware, so the combo is rebuilt on every firmware change
+        UpdateMachineLimitsUsageChoices();
+        if (limits_usage != nullptr && kept_usage != stored_usage &&
+            m_setting_controls.find("machine_limits_usage") != m_setting_controls.end())
+            UpdateUndoUI("machine_limits_usage");
 
         // Check if stealth mode needs to be disabled for this flavor
         // Only Marlin firmware flavors support stealth mode
@@ -4930,7 +5899,7 @@ void PrinterSettingsPanel::OnSettingChanged(const std::string &opt_key)
                 bool needs_equalize = false;
                 for (size_t i = 1; i < nozzle_opt->values.size(); ++i)
                 {
-                    if (std::fabs(nozzle_opt->values[i] - nozzle_opt->values[0]) > EPSILON ||
+                    if (std::fabs(nozzle_opt->values[i] - nozzle_opt->values[0]) > kNozzleDiameterTolerance ||
                         (i < high_flow_opt->values.size() && high_flow_opt->values[i] != high_flow_opt->values[0]))
                     {
                         needs_equalize = true;
@@ -4948,22 +5917,11 @@ void PrinterSettingsPanel::OnSettingChanged(const std::string &opt_key)
                     MessageDialog dialog(wxGetApp().mainframe, msg_text, _L("Extruder settings do not match"),
                                          wxICON_WARNING | wxYES_NO);
 
-                    if (dialog.ShowModal() == wxID_YES)
+                    // Yes installs extruder 1's nozzle on every extruder through the nozzle commit; the rebuild below
+                    // shows it. Declining, or a Yes the commit refuses, turns the flag off again.
+                    if (dialog.ShowModal() != wxID_YES || !wxGetApp().equalize_nozzles_to_first())
                     {
-                        // Equalize nozzle diameters and high flow
-                        std::vector<double> new_diameters(nozzle_opt->values.size(), nozzle_opt->values[0]);
-                        std::vector<unsigned char> new_high_flow(
-                            high_flow_opt->values.size(), high_flow_opt->values.empty() ? 0 : high_flow_opt->values[0]);
-
-                        config.set_key_value("nozzle_diameter", new ConfigOptionFloats(new_diameters));
-                        config.set_key_value("nozzle_high_flow", new ConfigOptionBools(new_high_flow));
-                    }
-                    else
-                    {
-                        // User declined - disable SEMM
                         config.set_key_value("single_extruder_multi_material", new ConfigOptionBool(false));
-
-                        // Update checkbox
                         if (auto *cb = dynamic_cast<::CheckBox *>(it->second.control))
                             cb->SetValue(false);
                         UpdateUndoUI(opt_key);
@@ -5045,6 +6003,12 @@ void PrinterSettingsPanel::OnSettingChanged(const std::string &opt_key)
         GetPlater()->on_config_change(config);
     }
 
+    // The Print panel's overhang speed curves read the extruder's nozzle
+    if (overhang_curve_reads_key(opt_key))
+        wxGetApp().sidebar().update_overhang_curve();
+    if (opt_key == "fan_lowest_speed")
+        update_fan_curves_for_printer_change();
+
     // Apply toggle logic to enable/disable dependent options
     ApplyToggleRules();
     // Note: m_disable_update is reset by DisableUpdateGuard destructor
@@ -5078,7 +6042,7 @@ void PrinterSettingsPanel::UpdateUndoUI(const std::string &opt_key)
                 if (auto *opt = float_values(config, base_key))
                 {
                     if (extruder_idx < opt->values.size())
-                        current_value = into_u8(wxString::Format("%g", opt->values[extruder_idx]));
+                        current_value = float_to_string_decimal_point(opt->values[extruder_idx]);
                 }
                 break;
             case coBools:
@@ -5130,8 +6094,10 @@ void PrinterSettingsPanel::UpdateUndoUI(const std::string &opt_key)
     }
     else
     {
-        // Non-extruder-specific key - use standard serialization
-        if (config.has(opt_key))
+        // Non-extruder-specific key - use standard serialization; the extruder count row compares its count
+        if (opt_key == "nozzle_diameter")
+            current_value = extruder_count_value(config);
+        else if (config.has(opt_key))
             current_value = config.opt_serialize(opt_key);
     }
 
@@ -5175,7 +6141,7 @@ void PrinterSettingsPanel::UpdateUndoUI(const std::string &opt_key)
                     if (auto *opt = float_values(system_preset->config, base_key))
                     {
                         if (extruder_idx < opt->values.size())
-                            system_value = into_u8(wxString::Format("%g", opt->values[extruder_idx]));
+                            system_value = float_to_string_decimal_point(opt->values[extruder_idx]);
                     }
                     break;
                 case coBools:
@@ -5204,6 +6170,8 @@ void PrinterSettingsPanel::UpdateUndoUI(const std::string &opt_key)
                 }
             }
         }
+        else if (opt_key == "nozzle_diameter")
+            system_value = extruder_count_value(system_preset->config);
         else if (system_preset->config.has(opt_key))
         {
             system_value = system_preset->config.opt_serialize(opt_key);
@@ -5298,7 +6266,7 @@ void PrinterSettingsPanel::RefreshFromConfig(bool extruder_rows_only)
                     auto *opt = float_values(config, base_key);
                     if (opt && extruder_idx < opt->values.size())
                     {
-                        text_input->SetValue(wxString::Format("%g", opt->values[extruder_idx]));
+                        text_input->SetValue(numeric_field_text(opt->values[extruder_idx]));
                     }
                 }
                 else if (auto *text = dynamic_cast<wxTextCtrl *>(ui_elem.control))
@@ -5306,7 +6274,7 @@ void PrinterSettingsPanel::RefreshFromConfig(bool extruder_rows_only)
                     auto *opt = float_values(config, base_key);
                     if (opt && extruder_idx < opt->values.size())
                     {
-                        text->SetValue(wxString::Format("%g", opt->values[extruder_idx]));
+                        text->SetValue(numeric_field_text(opt->values[extruder_idx]));
                     }
                 }
                 break;
@@ -5366,17 +6334,7 @@ void PrinterSettingsPanel::RefreshFromConfig(bool extruder_rows_only)
                             {
                                 std::vector<std::string> serialized = vec_opt->vserialize();
                                 if (extruder_idx < serialized.size())
-                                {
-                                    const auto &values = opt_def->enum_def->values();
-                                    for (size_t idx = 0; idx < values.size(); ++idx)
-                                    {
-                                        if (values[idx] == serialized[extruder_idx])
-                                        {
-                                            combo->SetSelection(static_cast<int>(idx));
-                                            break;
-                                        }
-                                    }
-                                }
+                                    select_enum_value(combo, opt_def, serialized[extruder_idx]);
                             }
                         }
                     }
@@ -5389,9 +6347,9 @@ void PrinterSettingsPanel::RefreshFromConfig(bool extruder_rows_only)
                     auto *opt = config.option<ConfigOptionPoints>(base_key);
                     if (opt && extruder_idx < opt->values.size())
                     {
-                        x_field->ChangeValue(wxString::Format("%g", opt->values[extruder_idx].x()));
+                        x_field->ChangeValue(offset_axis_text(opt->values[extruder_idx].x()));
                         static_cast<wxTextCtrl *>(ui_elem.control_y)
-                            ->ChangeValue(wxString::Format("%g", opt->values[extruder_idx].y()));
+                            ->ChangeValue(offset_axis_text(opt->values[extruder_idx].y()));
                     }
                 }
                 break;
@@ -5427,22 +6385,7 @@ void PrinterSettingsPanel::RefreshFromConfig(bool extruder_rows_only)
                 }
                 break;
             case coEnum:
-                if (auto *combo = dynamic_cast<::ComboBox *>(ui_elem.control))
-                {
-                    if (opt_def->enum_def && opt_def->enum_def->has_values())
-                    {
-                        std::string current = config.opt_serialize(opt_key);
-                        const auto &values = opt_def->enum_def->values();
-                        for (size_t idx = 0; idx < values.size(); ++idx)
-                        {
-                            if (values[idx] == current)
-                            {
-                                combo->SetSelection(static_cast<int>(idx));
-                                break;
-                            }
-                        }
-                    }
-                }
+                select_enum_value(dynamic_cast<::ComboBox *>(ui_elem.control), opt_def, config.opt_serialize(opt_key));
                 break;
             case coFloats:
                 if (auto *text_input = dynamic_cast<::TextInput *>(ui_elem.control))
@@ -5450,7 +6393,7 @@ void PrinterSettingsPanel::RefreshFromConfig(bool extruder_rows_only)
                     auto *opt = config.option<ConfigOptionFloats>(opt_key);
                     if (opt && !opt->values.empty())
                     {
-                        text_input->SetValue(wxString::Format("%g", opt->values[0]));
+                        text_input->SetValue(numeric_field_text(opt->values[0]));
                     }
                 }
                 else if (auto *text = dynamic_cast<wxTextCtrl *>(ui_elem.control))
@@ -5458,18 +6401,18 @@ void PrinterSettingsPanel::RefreshFromConfig(bool extruder_rows_only)
                     auto *opt = config.option<ConfigOptionFloats>(opt_key);
                     if (opt && !opt->values.empty())
                     {
-                        text->SetValue(wxString::Format("%g", opt->values[0]));
+                        text->SetValue(numeric_field_text(opt->values[0]));
                     }
                 }
                 break;
             default:
                 if (auto *text_input = dynamic_cast<::TextInput *>(ui_elem.control))
                 {
-                    text_input->SetValue(from_u8(config.opt_serialize(opt_key)));
+                    text_input->SetValue(option_field_text(config, opt_key));
                 }
                 else if (auto *text = dynamic_cast<wxTextCtrl *>(ui_elem.control))
                 {
-                    text->SetValue(from_u8(config.opt_serialize(opt_key)));
+                    text->SetValue(option_field_text(config, opt_key));
                 }
                 break;
             }
@@ -5521,9 +6464,13 @@ void PrinterSettingsPanel::RefreshFromConfig(bool extruder_rows_only)
             text->SetForegroundColour(is_editable ? SidebarColors::InputForeground()
                                                   : SidebarColors::DisabledForeground());
             RedrawWindow(text->GetHWND(), NULL, NULL, RDW_ERASE | RDW_INVALIDATE | RDW_FRAME | RDW_ALLCHILDREN);
+#else
+            (void) text; // The colours are set only on Windows.
 #endif
         }
     }
+    // The Nozzle row is not a setting control: it reads the selected extruder's nozzle and the editor's history
+    UpdateNozzleRow();
     // Note: m_disable_update is reset by DisableUpdateGuard destructor
 }
 
@@ -5559,7 +6506,7 @@ void PrinterSettingsPanel::ComputeOriginalValue(const std::string &opt_key, Sett
                 if (auto *opt = float_values(config, base_key))
                 {
                     if (extruder_idx < opt->values.size())
-                        ui_elem.original_value = into_u8(wxString::Format("%g", opt->values[extruder_idx]));
+                        ui_elem.original_value = float_to_string_decimal_point(opt->values[extruder_idx]);
                 }
                 break;
             case coBools:
@@ -5605,6 +6552,8 @@ void PrinterSettingsPanel::ComputeOriginalValue(const std::string &opt_key, Sett
                 break;
             }
         }
+        else if (opt_key == "nozzle_diameter")
+            ui_elem.original_value = extruder_count_value(config);
         else
         {
             if (config.has(opt_key))
@@ -5648,14 +6597,14 @@ void PrinterSettingsPanel::UpdateMachineLimitsUsageChoices()
     const DynamicPrintConfig &config = wxGetApp().preset_bundle->printers.get_edited_preset().config;
     const GCodeFlavor flavor = config.option<ConfigOptionEnum<GCodeFlavor>>("gcode_flavor")->value;
 
-    // Klipper, RRF and Rapid keep their limits in their own configuration: no "Emit to G-code"
-    bool emit_to_gcode_available = (flavor != gcfKlipper && flavor != gcfRepRapFirmware && flavor != gcfRapid);
+    // Emit to G-code is offered on a Marlin printer alone: the other firmwares keep their limits in their own
+    // configuration or have none
+    const bool emit_to_gcode_available = machine_limits_written(flavor, MachineLimitsUsage::EmitToGCode);
     auto usage_it = m_setting_controls.find("machine_limits_usage");
     if (usage_it != m_setting_controls.end())
     {
         if (auto *combo = dynamic_cast<::ComboBox *>(usage_it->second.control))
         {
-            wxString current_value = combo->GetValue();
             combo->Clear();
             if (emit_to_gcode_available)
             {
@@ -5664,21 +6613,10 @@ void PrinterSettingsPanel::UpdateMachineLimitsUsageChoices()
             combo->Append(_L("Use for time estimate"));
             combo->Append(_L("Ignore"));
 
-            // Find matching selection or default to "Use for time estimate"
-            int sel = wxNOT_FOUND;
-            for (unsigned int i = 0; i < combo->GetCount(); ++i)
-            {
-                if (combo->GetString(i) == current_value)
-                {
-                    sel = static_cast<int>(i);
-                    break;
-                }
-            }
-            if (sel == wxNOT_FOUND)
-            {
-                sel = emit_to_gcode_available ? 1 : 0; // "Use for time estimate"
-            }
-            combo->SetSelection(sel);
+            // The config's value, selected by its label in the rebuilt combo
+            if (config.has("machine_limits_usage"))
+                select_enum_value(combo, print_config_def.get("machine_limits_usage"),
+                                  config.opt_serialize("machine_limits_usage"));
         }
     }
 }
@@ -5697,6 +6635,14 @@ void PrinterSettingsPanel::msw_rescale()
     // The selector's row height follows the em unit
     if (m_extruder_bar != nullptr)
         m_extruder_bar->UpdateAppearance();
+    // The Nozzle row's selector keeps its width in the new em
+    if (m_nozzle_selector != nullptr)
+    {
+        m_nozzle_selector->Rescale();
+        m_nozzle_selector->SetMinSize(wxSize(nozzle_selector_width(*m_nozzle_selector), -1));
+    }
+    if (m_nozzle_icons != nullptr)
+        rescale_icons(m_nozzle_icons);
 
     TabbedSettingsPanel::msw_rescale();
 }
@@ -5707,6 +6653,15 @@ void PrinterSettingsPanel::sys_color_changed()
 
     // Get current theme background color
     wxColour bg_color = SidebarColors::Background();
+
+    // The Nozzle row keeps the input colours for its selector, the sidebar colours for the rest
+    if (m_nozzle_selector != nullptr)
+        theme_nozzle_selector(*m_nozzle_selector);
+    if (m_nozzle_icons != nullptr)
+    {
+        m_nozzle_icons->SetBackgroundColour(bg_color);
+        m_nozzle_icons->Refresh();
+    }
 
     // Refresh ALL setting controls for the new theme
     for (auto &[opt_key, ui_elem] : m_setting_controls)
@@ -6017,6 +6972,44 @@ void PrinterSettingsPanel::OnSysColorChanged()
 // FilamentSettingsPanel Implementation - Filament settings with tabbed categories
 // ============================================================================
 
+// The dynamic fan curve graph under the Dynamic fan speeds group of the Filament panel's Cooling page (alive while the
+// page's content is)
+struct SidebarFanCurve
+{
+    wxWeakRef<OverhangCurvePanel> panel;
+};
+
+static SidebarFanCurve &sidebar_fan_curve()
+{
+    static SidebarFanCurve curve;
+    return curve;
+}
+
+// Gives the graph the edited filament preset's fan curve. Its row is pinned and hidden as a setting row is, so its
+// shown state is left to the visibility walk. While the bands do not print it draws them greyed
+static void update_sidebar_fan_curve()
+{
+    OverhangCurvePanel *panel = sidebar_fan_curve().panel.get();
+    if (panel == nullptr || wxGetApp().preset_bundle == nullptr)
+        return;
+    // The edited preset is the filament of the extruder the Filament tab's selector shows; the printer's fan conforms to
+    // that extruder's lowest running speed
+    int extruder = 0;
+    if (auto *tab = dynamic_cast<TabFilament *>(wxGetApp().get_tab(Preset::TYPE_FILAMENT)))
+        extruder = tab->get_active_extruder();
+    OverhangFanModel model = overhang_fan_model(*wxGetApp().preset_bundle,
+                                                printer_fan_lowest_speed(*wxGetApp().preset_bundle, extruder));
+    panel->set_fan_model(model);
+}
+
+static void update_fan_curves_for_printer_change()
+{
+    update_sidebar_fan_curve();
+    // The tab's description pass refreshes its fan curve graph
+    if (Tab *tab = wxGetApp().get_tab(Preset::TYPE_FILAMENT))
+        tab->update_description_lines();
+}
+
 FilamentSettingsPanel::FilamentSettingsPanel(wxWindow *parent, Plater *plater) : TabbedSettingsPanel(parent, plater)
 {
     BuildUI();
@@ -6058,6 +7051,7 @@ wxPanel *FilamentSettingsPanel::BuildTabContent(int tab_index)
     wxPanel *content = BuildPageFromSpec(page);
     if (page == "overrides")
         UpdateOverridesToggleState();
+    update_sidebar_fan_curve();
     return content;
 }
 
@@ -6075,10 +7069,46 @@ void FilamentSettingsPanel::CreateSpecRow(wxWindow *parent, wxSizer *group, cons
 void FilamentSettingsPanel::AfterSpecRow(wxWindow *parent, wxSizer *group, const SettingRow &row,
                                          size_t /*extruder_idx*/)
 {
+    const int em = wxGetApp().em_unit();
+
+    if (std::string_view(row.key) == "overhang_fan_speed_3")
+    {
+        // After the last row of the Dynamic fan speeds group, the fan curve graph: a row of its own, registered under a
+        // key that is no option, so the row pins and hides as a setting row does. Its label line carries the pin and
+        // no lock or undo mark, there being no value; the label line and the graph are one sizer, so the row's show
+        // and hide carry both
+        const std::string key = "overhang_fan_curve";
+        auto *curve_sizer = new wxBoxSizer(wxVERTICAL);
+        auto *label_sizer = new wxBoxSizer(wxHORIZONTAL);
+        RowIcons *icons = AddRowIcons(parent, label_sizer, key, false);
+        wxStaticText *curve_label = add_drawn_row_label(parent, label_sizer, _L("Fan speed curve"));
+        curve_sizer->Add(label_sizer, 0, wxEXPAND);
+        auto *panel = new OverhangCurvePanel(
+            parent, []() { return SidebarColors::Background(); }, []() { return SidebarColors::Foreground(); });
+        sidebar_fan_curve().panel = panel;
+        curve_sizer->Add(panel, 0, wxEXPAND | wxLEFT | wxRIGHT | wxTOP, em / 4);
+        group->Add(curve_sizer, 0, wxEXPAND | wxTOP | wxBOTTOM, em / 4);
+
+        // The graph stands as the row's control
+        SettingUIElements ui_elem;
+        ui_elem.control = panel;
+        ui_elem.lock_icon = icons;
+        ui_elem.undo_icon = icons;
+        ui_elem.label_text = curve_label;
+        ui_elem.row_sizer = curve_sizer;
+        ui_elem.parent_sizer = group;
+        m_setting_controls[key] = ui_elem;
+        NoteRowPlacement(key);
+        // Hidden while the sidebar visibility is off (built anyway, for show and hide)
+        if (get_app_config()->get("sidebar_visibility", key) == "0")
+            group->Hide(curve_sizer);
+        update_sidebar_fan_curve();
+        return;
+    }
+
     if (std::string_view(row.key) != "filament_purge_multiplier")
         return;
 
-    const int em = wxGetApp().em_unit();
     auto *row_sizer = new wxBoxSizer(wxHORIZONTAL);
 
     auto *left_sizer = new wxBoxSizer(wxHORIZONTAL);
@@ -6195,7 +7225,7 @@ void FilamentSettingsPanel::CreateSettingRow(wxWindow *parent, wxSizer *sizer, c
         {
             for (const std::string &enum_label : opt_def->enum_def->labels())
             {
-                combo->Append(from_u8(enum_label));
+                combo->Append(_(from_u8(enum_label)));
             }
         }
 
@@ -6235,7 +7265,7 @@ void FilamentSettingsPanel::CreateSettingRow(wxWindow *parent, wxSizer *sizer, c
         {
             for (const std::string &enum_label : opt_def->enum_def->labels())
             {
-                combo->Append(from_u8(enum_label));
+                combo->Append(_(from_u8(enum_label)));
             }
         }
 
@@ -6282,7 +7312,7 @@ void FilamentSettingsPanel::CreateSettingRow(wxWindow *parent, wxSizer *sizer, c
     {
         auto *value_sizer = new wxBoxSizer(wxHORIZONTAL);
         int min_val = opt_def->min > INT_MIN ? static_cast<int>(opt_def->min) : 0;
-        int max_val = opt_def->max < INT_MAX ? static_cast<int>(opt_def->max) : 10000;
+        int max_val = opt_def->max < float(INT_MAX) ? static_cast<int>(opt_def->max) : 10000;
         int value = 0;
         if (config.has(opt_key))
         {
@@ -6349,9 +7379,8 @@ void FilamentSettingsPanel::CreateSettingRow(wxWindow *parent, wxSizer *sizer, c
 
         if (config.has(opt_key))
         {
-            wxString value_str = from_u8(config.opt_serialize(opt_key));
-            text->SetValue(value_str);
             original_value = config.opt_serialize(opt_key);
+            text->SetValue(numeric_field_text(original_value));
         }
         if (!tooltip.empty())
             text->SetToolTip(tooltip);
@@ -6396,6 +7425,7 @@ void FilamentSettingsPanel::CreateSettingRow(wxWindow *parent, wxSizer *sizer, c
             auto *value_sizer = new wxBoxSizer(wxHORIZONTAL);
             auto *combo = new ::ComboBox(parent, wxID_ANY, wxEmptyString, wxDefaultPosition, wxSize(16 * em, -1), 0,
                                          nullptr, DD_NO_CHECK_ICON);
+            PREFLIGHT_DOOR_NAME(combo, "field.sidebar." + opt_key);
 
             for (const std::string &val : opt_def->enum_def->values())
                 combo->Append(from_u8(val));
@@ -6403,15 +7433,8 @@ void FilamentSettingsPanel::CreateSettingRow(wxWindow *parent, wxSizer *sizer, c
             if (config.has(opt_key))
             {
                 original_value = config.opt_serialize(opt_key);
-                // Find and select the matching value
-                for (size_t idx = 0; idx < opt_def->enum_def->values().size(); ++idx)
-                {
-                    if (opt_def->enum_def->values()[idx] == original_value)
-                    {
-                        combo->SetSelection(static_cast<int>(idx));
-                        break;
-                    }
-                }
+                // The entry equal to the option's text is selected, else the list shows the text
+                show_list_text(combo, opt_def, option_field_text(config, opt_key));
             }
             if (!tooltip.empty())
                 combo->SetToolTip(tooltip);
@@ -6483,8 +7506,7 @@ void FilamentSettingsPanel::CreateSettingRow(wxWindow *parent, wxSizer *sizer, c
 
             if (config.has(opt_key))
             {
-                wxString value_str = from_u8(config.opt_serialize(opt_key));
-                text->SetValue(value_str);
+                text->SetValue(option_field_text(config, opt_key));
                 original_value = config.opt_serialize(opt_key);
             }
             if (!tooltip.empty())
@@ -6520,95 +7542,7 @@ void FilamentSettingsPanel::CreateSettingRow(wxWindow *parent, wxSizer *sizer, c
 
         UpdateUndoUI(opt_key);
 
-        undo_icon->SetOnClick(RowIcons::Undo,
-                              [this, opt_key]()
-                              {
-                                  auto it = m_setting_controls.find(opt_key);
-                                  if (it == m_setting_controls.end())
-                                      return;
-
-                                  const ConfigOptionDef *def = print_config_def.get(opt_key);
-                                  if (!def)
-                                      return;
-
-                                  switch (def->type)
-                                  {
-                                  case coBool:
-                                  case coBools:
-                                      if (auto *cb = dynamic_cast<::CheckBox *>(it->second.control))
-                                      {
-                                          cb->SetValue(it->second.original_value == "1");
-                                      }
-                                      break;
-                                  case coInt:
-                                  case coInts:
-                                      if (auto *spin = dynamic_cast<SpinInput *>(it->second.control))
-                                      {
-                                          spin->SetValue(std::stoi(it->second.original_value));
-                                      }
-                                      break;
-                                  case coEnum:
-                                      if (auto *combo = dynamic_cast<::ComboBox *>(it->second.control))
-                                      {
-                                          if (def->enum_def && def->enum_def->has_values())
-                                          {
-                                              const auto &values = def->enum_def->values();
-                                              for (size_t idx = 0; idx < values.size(); ++idx)
-                                              {
-                                                  if (values[idx] == it->second.original_value)
-                                                  {
-                                                      combo->SetSelection(static_cast<int>(idx));
-                                                      break;
-                                                  }
-                                              }
-                                          }
-                                      }
-                                      break;
-                                  default:
-                                      if (opt_key == "filament_colour")
-                                      {
-                                          // Only restore the panel visual; the OnSettingChanged call
-                                          // below reads it back and performs the single commit.
-                                          if (auto *panel = dynamic_cast<wxPanel *>(it->second.control))
-                                          {
-                                              wxColour clr(from_u8(it->second.original_value));
-                                              if (clr.IsOk())
-                                              {
-                                                  panel->SetBackgroundColour(clr);
-                                                  panel->Refresh();
-                                              }
-                                          }
-                                      }
-                                      else if (auto *combo = dynamic_cast<::ComboBox *>(it->second.control))
-                                      {
-                                          // select_open string: revert dropdown selection
-                                          if (def->enum_def && def->enum_def->has_values())
-                                          {
-                                              const auto &values = def->enum_def->values();
-                                              for (size_t idx = 0; idx < values.size(); ++idx)
-                                              {
-                                                  if (values[idx] == it->second.original_value)
-                                                  {
-                                                      combo->SetSelection(static_cast<int>(idx));
-                                                      break;
-                                                  }
-                                              }
-                                          }
-                                      }
-                                      else if (auto *text_input = dynamic_cast<::TextInput *>(it->second.control))
-                                      {
-                                          text_input->SetValue(from_u8(it->second.original_value));
-                                      }
-                                      else if (auto *text = dynamic_cast<wxTextCtrl *>(it->second.control))
-                                      {
-                                          text->SetValue(from_u8(it->second.original_value));
-                                      }
-                                      break;
-                                  }
-
-                                  OnSettingChanged(opt_key);
-                                  UpdateUndoUI(opt_key);
-                              });
+        undo_icon->SetOnClick(RowIcons::Undo, [this, opt_key]() { UndoSetting(opt_key); });
     }
 
     sizer->Add(row_sizer, 0, wxEXPAND | wxTOP | wxBOTTOM, em / 4);
@@ -6617,6 +7551,135 @@ void FilamentSettingsPanel::CreateSettingRow(wxWindow *parent, wxSizer *sizer, c
     if (get_app_config()->get("sidebar_visibility", opt_key) == "0")
         sizer->Hide(row_sizer);
 }
+
+void FilamentSettingsPanel::UndoSetting(const std::string &opt_key)
+{
+    auto it = m_setting_controls.find(opt_key);
+    if (it == m_setting_controls.end())
+        return;
+
+    const ConfigOptionDef *def = print_config_def.get(opt_key);
+    if (!def)
+        return;
+
+    switch (def->type)
+    {
+    case coBool:
+    case coBools:
+        if (auto *cb = dynamic_cast<::CheckBox *>(it->second.control))
+        {
+            cb->SetValue(it->second.original_value == "1");
+        }
+        break;
+    case coInt:
+    case coInts:
+        if (auto *spin = dynamic_cast<SpinInput *>(it->second.control))
+        {
+            spin->SetValue(std::stoi(it->second.original_value));
+        }
+        break;
+    case coEnum:
+        select_enum_value(dynamic_cast<::ComboBox *>(it->second.control), def, it->second.original_value);
+        break;
+    default:
+        if (opt_key == "filament_colour")
+        {
+            // Only restore the panel visual; the OnSettingChanged call
+            // below reads it back and performs the single commit.
+            if (auto *panel = dynamic_cast<wxPanel *>(it->second.control))
+            {
+                wxColour clr(from_u8(it->second.original_value));
+                if (clr.IsOk())
+                {
+                    panel->SetBackgroundColour(clr);
+                    panel->Refresh();
+                }
+            }
+        }
+        else if (dynamic_cast<::ComboBox *>(it->second.control) != nullptr &&
+                 (def->type == coString || def->type == coStrings))
+        {
+            // select_open string: the saved serialized value goes back, a custom text included, and the list
+            // shows it, so the commit below stores nothing
+            GetEditedConfig().set_deserialize_strict(opt_key, it->second.original_value);
+            show_list_text(static_cast<::ComboBox *>(it->second.control), def,
+                           option_field_text(GetEditedConfig(), opt_key));
+        }
+        else if (auto *combo = dynamic_cast<::ComboBox *>(it->second.control))
+        {
+            // A list of another option: revert the dropdown selection
+            if (def->enum_def && def->enum_def->has_values())
+            {
+                const auto &values = def->enum_def->values();
+                for (size_t idx = 0; idx < values.size(); ++idx)
+                {
+                    if (values[idx] == it->second.original_value)
+                    {
+                        combo->SetSelection(static_cast<int>(idx));
+                        break;
+                    }
+                }
+            }
+        }
+        else if (def->type == coString || def->type == coStrings)
+        {
+            // The saved serialized value goes back and the field shows its text, so the commit below stores
+            // nothing
+            GetEditedConfig().set_deserialize_strict(opt_key, it->second.original_value);
+            if (auto *text_input = dynamic_cast<::TextInput *>(it->second.control))
+                text_input->SetValue(option_field_text(GetEditedConfig(), opt_key));
+            else if (auto *text = dynamic_cast<wxTextCtrl *>(it->second.control))
+                text->SetValue(option_field_text(GetEditedConfig(), opt_key));
+        }
+        else if (dynamic_cast<::TextInput *>(it->second.control) != nullptr ||
+                 dynamic_cast<wxTextCtrl *>(it->second.control) != nullptr)
+        {
+            // A number goes back into the config with all its digits and the
+            // field shows it, so the commit below keeps it
+            const auto shown = RestoreNumericValue(opt_key, it->second.original_value);
+            if (auto *text_input = dynamic_cast<::TextInput *>(it->second.control))
+                text_input->SetValue(field_text(def, shown));
+            else if (auto *text = dynamic_cast<wxTextCtrl *>(it->second.control))
+                text->SetValue(field_text(def, shown));
+        }
+        break;
+    }
+
+    OnSettingChanged(opt_key);
+    UpdateUndoUI(opt_key);
+}
+
+#ifdef PREFLIGHT_TEST_HOOKS
+wxWindow *FilamentSettingsPanel::SettingControl(const std::string &opt_key) const
+{
+    auto it = m_setting_controls.find(opt_key);
+    return it != m_setting_controls.end() ? it->second.control : nullptr;
+}
+
+void FilamentSettingsPanel::ClickSettingUndo(const std::string &opt_key)
+{
+    // A row with a tick box and a multi-line row have undo marks of their own
+    auto it = m_setting_controls.find(opt_key);
+    if (it == m_setting_controls.end() || it->second.enable_checkbox != nullptr ||
+        is_multiline_field(it->second.control))
+        return;
+    UndoSetting(opt_key);
+}
+
+void FilamentSettingsPanel::SetSettingTicked(const std::string &opt_key, bool ticked)
+{
+    auto it = m_setting_controls.find(opt_key);
+    if (it == m_setting_controls.end() || it->second.enable_checkbox == nullptr)
+        return;
+    // The box set and its event sent through it, so the row's own handler runs as after a click
+    ::CheckBox *box = it->second.enable_checkbox;
+    box->SetValue(ticked);
+    wxCommandEvent e(wxEVT_CHECKBOX, box->GetId());
+    e.SetEventObject(box);
+    e.SetInt(int(ticked));
+    box->GetEventHandler()->ProcessEvent(e);
+}
+#endif
 
 void FilamentSettingsPanel::CreateMultilineSettingRow(wxWindow *parent, wxSizer *sizer, const std::string &opt_key,
                                                       const wxString &label, int num_lines)
@@ -6664,8 +7727,7 @@ void FilamentSettingsPanel::CreateMultilineSettingRow(wxWindow *parent, wxSizer 
 
     if (config.has(opt_key))
     {
-        wxString value_str = from_u8(config.opt_serialize(opt_key));
-        text->SetValue(value_str);
+        text->SetValue(option_field_text(config, opt_key));
         original_value = config.opt_serialize(opt_key);
     }
     if (!tooltip.empty())
@@ -6700,9 +7762,11 @@ void FilamentSettingsPanel::CreateMultilineSettingRow(wxWindow *parent, wxSizer 
                           if (it == m_setting_controls.end())
                               return;
 
+                          // The saved serialized value goes back, and the field shows its text
                           if (auto *txt = dynamic_cast<wxTextCtrl *>(it->second.control))
                           {
-                              txt->SetValue(from_u8(it->second.original_value));
+                              GetEditedConfig().set_deserialize_strict(opt_key, it->second.original_value);
+                              txt->SetValue(option_field_text(GetEditedConfig(), opt_key));
                           }
 
                           OnSettingChanged(opt_key);
@@ -6821,8 +7885,7 @@ void FilamentSettingsPanel::CreateNullableSettingRow(wxWindow *parent, wxSizer *
             original_value = config.opt_serialize(opt_key);
             if (!is_nil)
             {
-                wxString value_str = from_u8(original_value);
-                text->SetValue(value_str);
+                text->SetValue(numeric_field_text(original_value));
                 last_meaningful_value = original_value;
             }
             else
@@ -7035,9 +8098,10 @@ void FilamentSettingsPanel::CreateNullableSettingRow(wxWindow *parent, wxSizer *
                                       enable_checkbox->SetValue(true);
 
                                       // Restore the value to control
+                                      const ConfigOptionDef *def = print_config_def.get(opt_key);
                                       if (auto *text = dynamic_cast<wxTextCtrl *>(it->second.control))
                                       {
-                                          text->SetValue(from_u8(original));
+                                          text->SetValue(field_text(def, original));
                                       }
                                       else if (auto *cb = dynamic_cast<::CheckBox *>(it->second.control))
                                       {
@@ -7045,9 +8109,13 @@ void FilamentSettingsPanel::CreateNullableSettingRow(wxWindow *parent, wxSizer *
                                       }
                                       else if (auto *text_input = dynamic_cast<::TextInput *>(it->second.control))
                                       {
-                                          text_input->SetValue(from_u8(original));
+                                          text_input->SetValue(field_text(def, original));
                                       }
 
+                                      // Enabling stores the remembered value: for a number the original,
+                                      // whole, so it keeps the digits its field does not show
+                                      if (is_numeric_text_option(def) || (def != nullptr && def->type == coInts))
+                                          it->second.last_meaningful_value = original;
                                       OnNullableSettingChanged(opt_key, true);
                                   }
 
@@ -7066,6 +8134,16 @@ void FilamentSettingsPanel::CreateNullableSettingRow(wxWindow *parent, wxSizer *
         sizer->Hide(row_sizer);
 }
 
+// The state of the toggle rule a row names, as the panel's rule pass computes it; a row without a rule is always enabled
+static bool row_toggle_rule_enabled(const std::string &key, const DynamicPrintConfig &config, size_t extruders_count)
+{
+    const SettingRow *row = find_setting_row(key);
+    if (row == nullptr || row->toggle_rule == nullptr)
+        return true;
+    const ToggleRule *rule = find_toggle_rule(row->toggle_rule);
+    return rule == nullptr || rule->enabled({config, rule->per_extruder ? 0 : -1, extruders_count});
+}
+
 void FilamentSettingsPanel::OnNullableSettingChanged(const std::string &opt_key, bool is_checked)
 {
     if (m_disable_update)
@@ -7079,11 +8157,14 @@ void FilamentSettingsPanel::OnNullableSettingChanged(const std::string &opt_key,
         return;
 
     DynamicPrintConfig &config = wxGetApp().preset_bundle->filaments.get_edited_preset().config;
+    const ConfigOptionDef *opt_def = print_config_def.get(opt_key);
 
     if (is_checked)
     {
-        // Enable the field and restore last meaningful value
-        if (it->second.control)
+        // Enable the field and restore last meaningful value; while the row's toggle rule is off, or an open
+        // calibration test controls the key, the field stays disabled (an undo can check the box then)
+        if (it->second.control && row_toggle_rule_enabled(opt_key, config, ToggleExtrudersCount()) &&
+            !calibration_controls_field(SettingPresetFilament, opt_key))
         {
             // TextInput wraps a wxTextCtrl but derives from wxWindow, not wxTextCtrl.
             // Check for TextInput first - its Enable() handles editable state + colors on Windows.
@@ -7118,11 +8199,11 @@ void FilamentSettingsPanel::OnNullableSettingChanged(const std::string &opt_key,
         // Set the value on the control
         if (auto *text_input = dynamic_cast<::TextInput *>(it->second.control))
         {
-            text_input->SetValue(from_u8(value_to_set));
+            text_input->SetValue(field_text(opt_def, value_to_set));
         }
         else if (auto *text = dynamic_cast<wxTextCtrl *>(it->second.control))
         {
-            text->SetValue(from_u8(value_to_set));
+            text->SetValue(field_text(opt_def, value_to_set));
         }
         else if (auto *cb = dynamic_cast<::CheckBox *>(it->second.control))
         {
@@ -7131,6 +8212,21 @@ void FilamentSettingsPanel::OnNullableSettingChanged(const std::string &opt_key,
 
         // Set in config (non-nil)
         config.set_deserialize_strict(opt_key, value_to_set);
+
+        // A remembered number beyond the option's declared limits takes the limit, and the field shows it
+        if (ConfigOption *stored = config.option(opt_key); opt_def != nullptr && stored != nullptr)
+        {
+            const HeldNumbers held = hold_option_to_range(*opt_def, *stored);
+            if (held.any())
+            {
+                const wxString shown = field_text(opt_def, config.opt_serialize(opt_key));
+                if (auto *text_input = dynamic_cast<::TextInput *>(it->second.control))
+                    text_input->SetValue(shown);
+                else if (auto *text = dynamic_cast<wxTextCtrl *>(it->second.control))
+                    text->SetValue(shown);
+                note_held_number(opt_def, held.outside > 0);
+            }
+        }
     }
     else
     {
@@ -7160,19 +8256,29 @@ void FilamentSettingsPanel::OnNullableSettingChanged(const std::string &opt_key,
             }
         }
 
-        // Store current value as last meaningful before setting to nil
+        // Store current value as last meaningful before setting to nil, a number in its serialized form.
+        // Text that is not a whole number keeps the value remembered before.
+        const std::string stored = config.has(opt_key) ? config.opt_serialize(opt_key) : std::string();
         if (auto *text_input = dynamic_cast<::TextInput *>(it->second.control))
         {
             std::string current = into_u8(text_input->GetValue());
             if (current != into_u8(_L("N/A")) && !current.empty())
-                it->second.last_meaningful_value = current;
+            {
+                const std::string value = remembered_field_value(opt_def, text_input->GetValue(), stored);
+                if (!value.empty())
+                    it->second.last_meaningful_value = value;
+            }
             text_input->SetValue(_L("N/A"));
         }
         else if (auto *text = dynamic_cast<wxTextCtrl *>(it->second.control))
         {
             std::string current = into_u8(text->GetValue());
             if (current != into_u8(_L("N/A")) && !current.empty())
-                it->second.last_meaningful_value = current;
+            {
+                const std::string value = remembered_field_value(opt_def, text->GetValue(), stored);
+                if (!value.empty())
+                    it->second.last_meaningful_value = value;
+            }
             text->SetValue(_L("N/A"));
         }
         else if (auto *cb = dynamic_cast<::CheckBox *>(it->second.control))
@@ -7186,7 +8292,6 @@ void FilamentSettingsPanel::OnNullableSettingChanged(const std::string &opt_key,
         {
             // Setting the entire option to its nil state
             // For nullable options, we need to set the nil value
-            const ConfigOptionDef *opt_def = print_config_def.get(opt_key);
             if (opt_def)
             {
                 switch (opt_def->type)
@@ -7401,36 +8506,25 @@ void FilamentSettingsPanel::OnSettingChanged(const std::string &opt_key)
         else if (auto *text_input = dynamic_cast<::TextInput *>(it->second.control))
         {
             // TextInput fallback for nullable coInts (e.g. idle_temperature)
-            config.set_deserialize_strict(opt_key, into_u8(text_input->GetValue()));
+            store_numeric_field(config, opt_key, text_input);
         }
         else if (auto *text = dynamic_cast<wxTextCtrl *>(it->second.control))
         {
-            config.set_deserialize_strict(opt_key, into_u8(text->GetValue()));
+            store_numeric_field(config, opt_key, text);
         }
         break;
     case coEnum:
-        if (auto *combo = dynamic_cast<::ComboBox *>(it->second.control))
-        {
-            int sel = combo->GetSelection();
-            if (sel != wxNOT_FOUND && opt_def->enum_def && opt_def->enum_def->has_values())
-            {
-                const auto &values = opt_def->enum_def->values();
-                if (sel < static_cast<int>(values.size()))
-                {
-                    config.set_deserialize_strict(opt_key, values[sel]);
-                }
-            }
-        }
+        if (auto value = selected_enum_value(dynamic_cast<::ComboBox *>(it->second.control), opt_def))
+            config.set_deserialize_strict(opt_key, *value);
         break;
     case coEnums:
         // For vector enums (e.g. cooling_slowdown_logic, fan_spinup_response_type),
         // set only the first extruder value to preserve other extruder values.
-        if (auto *combo = dynamic_cast<::ComboBox *>(it->second.control))
+        if (auto value = selected_enum_value(dynamic_cast<::ComboBox *>(it->second.control), opt_def))
         {
-            int sel = combo->GetSelection();
-            if (sel != wxNOT_FOUND && opt_def->enum_def && opt_def->enum_def->has_values())
+            if (auto idx = opt_def->enum_def->value_to_index(*value))
             {
-                int enum_val = opt_def->enum_def->index_to_enum(sel);
+                int enum_val = opt_def->enum_def->index_to_enum(*idx);
                 auto *opt = dynamic_cast<ConfigOptionEnumsGeneric *>(config.optptr(opt_key, true));
                 if (opt && !opt->values.empty())
                     opt->values[0] = enum_val;
@@ -7444,15 +8538,9 @@ void FilamentSettingsPanel::OnSettingChanged(const std::string &opt_key)
     case coPercent:
     case coPercents:
         if (auto *text_input = dynamic_cast<::TextInput *>(it->second.control))
-        {
-            std::string value_str = into_u8(text_input->GetValue());
-            config.set_deserialize_strict(opt_key, value_str);
-        }
+            store_numeric_field(config, opt_key, text_input);
         else if (auto *text = dynamic_cast<wxTextCtrl *>(it->second.control))
-        {
-            std::string value_str = into_u8(text->GetValue());
-            config.set_deserialize_strict(opt_key, value_str);
-        }
+            store_numeric_field(config, opt_key, text);
         break;
     case coString:
     case coStrings:
@@ -7475,29 +8563,24 @@ void FilamentSettingsPanel::OnSettingChanged(const std::string &opt_key)
         }
         else if (auto *combo = dynamic_cast<::ComboBox *>(it->second.control))
         {
-            // select_open string: get value from dropdown selection or typed text
+            // select_open string: the picked entry or the typed text, as the option's text; a list's other
+            // entries are kept
             int sel = combo->GetSelection();
             if (sel != wxNOT_FOUND && opt_def->enum_def && opt_def->enum_def->has_values() &&
                 sel < static_cast<int>(opt_def->enum_def->values().size()))
             {
-                config.set_deserialize_strict(opt_key, opt_def->enum_def->values()[sel]);
+                store_text_field(config, opt_key, from_u8(opt_def->enum_def->values()[sel]));
             }
             else
             {
                 // User typed a custom value
-                config.set_deserialize_strict(opt_key, into_u8(combo->GetValue()));
+                store_text_field(config, opt_key, combo->GetValue());
             }
         }
         else if (auto *text_input = dynamic_cast<::TextInput *>(it->second.control))
-        {
-            std::string value_str = into_u8(text_input->GetValue());
-            config.set_deserialize_strict(opt_key, value_str);
-        }
+            store_text_field(config, opt_key, text_input->GetValue());
         else if (auto *text = dynamic_cast<wxTextCtrl *>(it->second.control))
-        {
-            std::string value_str = into_u8(text->GetValue());
-            config.set_deserialize_strict(opt_key, value_str);
-        }
+            store_text_field(config, opt_key, text->GetValue());
         break;
     }
 
@@ -7612,12 +8695,19 @@ void FilamentSettingsPanel::OnSettingChanged(const std::string &opt_key)
         GetPlater()->on_config_change(config);
     }
 
+    // The Print panel's overhang speed curves read the filament's flow and speed limits
+    if (overhang_curve_reads_key(opt_key))
+        wxGetApp().sidebar().update_overhang_curve();
+
     // Apply toggle logic to enable/disable dependent options
     ApplyToggleRules();
 
     // Update override toggle states (e.g. ramping lift enables max_lift, travel_slope, etc.
     // and retract_length > 0 enables retract_speed, deretract_speed, etc.)
     UpdateOverridesToggleState();
+
+    // A band, the toggle, manual fan controls or the cooling settings may change the fan curve graph
+    update_sidebar_fan_curve();
     // Note: m_disable_update is reset by DisableUpdateGuard destructor
 }
 
@@ -7755,22 +8845,7 @@ void FilamentSettingsPanel::RefreshFromConfig()
             }
             break;
         case coEnum:
-            if (auto *combo = dynamic_cast<::ComboBox *>(ui_elem.control))
-            {
-                if (opt_def->enum_def && opt_def->enum_def->has_values())
-                {
-                    std::string current = config.opt_serialize(opt_key);
-                    const auto &values = opt_def->enum_def->values();
-                    for (size_t idx = 0; idx < values.size(); ++idx)
-                    {
-                        if (values[idx] == current)
-                        {
-                            combo->SetSelection(static_cast<int>(idx));
-                            break;
-                        }
-                    }
-                }
-            }
+            select_enum_value(dynamic_cast<::ComboBox *>(ui_elem.control), opt_def, config.opt_serialize(opt_key));
             break;
         case coEnums:
             // For vector enums, extract only the first extruder's value for display.
@@ -7787,17 +8862,7 @@ void FilamentSettingsPanel::RefreshFromConfig()
                         {
                             std::vector<std::string> serialized = vec_opt->vserialize();
                             if (!serialized.empty())
-                            {
-                                const auto &values = opt_def->enum_def->values();
-                                for (size_t idx = 0; idx < values.size(); ++idx)
-                                {
-                                    if (values[idx] == serialized[0])
-                                    {
-                                        combo->SetSelection(static_cast<int>(idx));
-                                        break;
-                                    }
-                                }
-                            }
+                                select_enum_value(combo, opt_def, serialized[0]);
                         }
                     }
                 }
@@ -7823,32 +8888,16 @@ void FilamentSettingsPanel::RefreshFromConfig()
             }
             else if (auto *combo = dynamic_cast<::ComboBox *>(ui_elem.control))
             {
-                // select_open string: update dropdown selection or set custom text
-                std::string current = config.opt_serialize(opt_key);
-                bool found = false;
-                if (opt_def->enum_def && opt_def->enum_def->has_values())
-                {
-                    const auto &values = opt_def->enum_def->values();
-                    for (size_t idx = 0; idx < values.size(); ++idx)
-                    {
-                        if (values[idx] == current)
-                        {
-                            combo->SetSelection(static_cast<int>(idx));
-                            found = true;
-                            break;
-                        }
-                    }
-                }
-                if (!found)
-                    combo->SetValue(from_u8(current));
+                // select_open string: the entry equal to the option's text selected, else the text
+                show_list_text(combo, opt_def, option_field_text(config, opt_key));
             }
             else if (auto *text_input = dynamic_cast<::TextInput *>(ui_elem.control))
             {
-                text_input->SetValue(from_u8(config.opt_serialize(opt_key)));
+                text_input->SetValue(option_field_text(config, opt_key));
             }
             else if (auto *text = dynamic_cast<wxTextCtrl *>(ui_elem.control))
             {
-                text->SetValue(from_u8(config.opt_serialize(opt_key)));
+                text->SetValue(option_field_text(config, opt_key));
             }
             break;
         }
@@ -7861,6 +8910,9 @@ void FilamentSettingsPanel::RefreshFromConfig()
 
     // Apply toggle logic to enable/disable dependent options
     ApplyToggleRules();
+
+    // A preset load, a change on the Filament tab or an extruder switch there may change the fan curve graph
+    update_sidebar_fan_curve();
 
     // Call SysColorsChanged on parent controls (TextInput, SpinInput, ComboBox)
     // These controls contain ThemedTextCtrl and handle their own color management via WM_CTLCOLOREDIT
@@ -7885,6 +8937,8 @@ void FilamentSettingsPanel::RefreshFromConfig()
             text->SetForegroundColour(is_editable ? SidebarColors::InputForeground()
                                                   : SidebarColors::DisabledForeground());
             RedrawWindow(text->GetHWND(), NULL, NULL, RDW_ERASE | RDW_INVALIDATE | RDW_FRAME | RDW_ALLCHILDREN);
+#else
+            (void) text; // The colours are set only on Windows.
 #endif
         }
     }
@@ -7907,6 +8961,15 @@ void FilamentSettingsPanel::ResetOriginalValues()
 void FilamentSettingsPanel::ApplyToggleState(const std::string &registry_key, bool enabled, const wxString &reason)
 {
     ApplyToggleStateTo(m_setting_controls, registry_key, enabled, reason);
+
+    // A nullable row: the rule enables its checkbox, and its field only while the checkbox is also checked
+    const auto cb_it = m_override_checkboxes.find(registry_key);
+    if (cb_it == m_override_checkboxes.end() || cb_it->second == nullptr)
+        return;
+    cb_it->second->Enable(enabled);
+    const auto it = m_setting_controls.find(registry_key);
+    if (it != m_setting_controls.end() && it->second.control != nullptr)
+        ToggleOptionControl(it->second.control, enabled && cb_it->second->GetValue());
 }
 
 void FilamentSettingsPanel::msw_rescale()
@@ -7920,6 +8983,9 @@ void FilamentSettingsPanel::msw_rescale()
         if (auto *spin = dynamic_cast<SpinInputBase *>(ui_elem.control))
             spin->Rescale();
     }
+    // The fan curve graph's height is in em
+    if (OverhangCurvePanel *panel = sidebar_fan_curve().panel.get())
+        panel->msw_rescale();
 
     TabbedSettingsPanel::msw_rescale();
 }
@@ -7994,6 +9060,8 @@ void FilamentSettingsPanel::OnSysColorChanged()
         else if (auto *checkbox = dynamic_cast<::CheckBox *>(ui_elem.control))
             checkbox->sys_color_changed();
     }
+    // The fan curve graph repaints from the new palette
+    update_sidebar_fan_curve();
 }
 
 // ============================================================================
@@ -8012,8 +9080,6 @@ ProcessSection::ProcessSection(wxWindow *parent, Plater *plater)
 
 void ProcessSection::BuildUI()
 {
-    int em = wxGetApp().em_unit();
-
     m_main_sizer = new wxBoxSizer(wxVERTICAL);
 
     // Settings panel with all categories in a continuous scrollable list
@@ -8204,8 +9270,7 @@ private:
 
         int tab_count = (int) m_tabs.size();
         int tab_width = size.GetWidth() / tab_count;
-        int icon_size = em * 16 / 10; // 1.6em logical icon size
-        int padding = em * 6 / 10;    // 0.6em padding
+        int padding = em * 6 / 10; // 0.6em padding
 
         // Colors
         wxColour text_normal = is_dark ? UIColors::TabTextNormalDark() : UIColors::TabTextNormalLight();
@@ -8406,6 +9471,21 @@ Sidebar::Sidebar(Plater *parent)
 }
 
 Sidebar::~Sidebar() {}
+
+#ifdef _WIN32
+// The sidebar floats over the 3D canvas as a sibling of it, and the canvas draws its frames around the siblings
+// that are visible. Freezing a window sends it WM_SETREDRAW, which clears its visible style until the thaw, and the
+// canvas then draws over the sidebar. So the sidebar's own window is never frozen: wx freezes each of its children
+// on its own, which still holds the content still.
+void Sidebar::DoFreeze() {}
+
+// Each child repainted at its own thaw; this repaints the sidebar's background between them
+void Sidebar::DoThaw()
+{
+    if (IsShown())
+        Refresh();
+}
+#endif
 
 void Sidebar::BuildUI()
 {
@@ -8627,14 +9707,17 @@ void Sidebar::ApplyTabVisibility()
     // Hide the non-bold unified label when the bold tabbed label is shown (and vice versa)
     if (m_nozzle_unified_label)
         m_nozzle_unified_label->Show(!show_pinned_labels);
+    // The build plate title takes the weight of the nozzle title shown beside it
+    if (m_bed_type_label)
+        m_bed_type_label->SetFont(show_pinned_labels ? wxGetApp().bold_font() : wxGetApp().normal_font());
     // The rows' chevron stands beside whichever title is shown
     UpdateExtruderRowsView();
 
     // A shown or hidden label changes the pinned block's minimum height, and wx keeps the cached
     // best sizes of every parent until a child invalidates them; without this the sections lay
     // out at the height they had while the labels were hidden and clip the rows below.
-    for (wxStaticText *label :
-         {m_print_pinned_label, m_printer_pinned_label, m_nozzle_pinned_label, m_nozzle_unified_label})
+    for (wxStaticText *label : {m_print_pinned_label, m_printer_pinned_label, m_nozzle_pinned_label,
+                                m_nozzle_unified_label, m_bed_type_label})
         if (label)
             label->InvalidateBestSize();
 
@@ -8771,6 +9854,40 @@ void Sidebar::BindDeadSpaceHandlers(wxWindow *root)
     bind_handler(root);
 }
 
+// Commits the field being edited before a press acts. True when that store showed "Invalid numeric input.":
+// the press then does nothing, as a click the box took does nothing
+static bool press_stopped_by_invalid_field(Sidebar &sidebar)
+{
+    if (!sidebar.CommitFocusedField())
+        return false;
+    DBG_COUNT_LOAD("SIDEBAR_PRESS_STOPPED_BY_INVALID_FIELD");
+    return true;
+}
+
+// A Rename pencil, with the tooltip of the Settings pages' Rename icon
+static ScalableButton *create_rename_button(wxWindow *parent)
+{
+    auto *button = new ScalableButton(parent, wxID_ANY, "edit");
+#ifdef _WIN32
+    // Disabled, the pencil is the icon at reduced opacity. With no disabled bitmap the icon is blended
+    // toward white, which is brighter than the enabled icon on a dark palette.
+    button->SetBitmapDisabled_(ScalableBitmap(parent, "edit_disabled"));
+#endif
+    button->SetToolTip(_L("Rename preset"));
+    return button;
+}
+
+// Whether an extruder row's pencil can act: the extruder has a filament slot and its filament is one the
+// user can rename
+static bool extruder_filament_renamable(size_t extruder)
+{
+    const PresetBundle *bundle = wxGetApp().preset_bundle;
+    if (bundle == nullptr || extruder >= bundle->extruders_filaments.size())
+        return false;
+    const Preset *preset = bundle->extruders_filaments[extruder].get_selected_preset();
+    return preset != nullptr && preset->is_renamable();
+}
+
 void Sidebar::CreatePrinterSection()
 {
     m_printer_section = new CollapsibleSection(m_scrolled_panel, _L("Printer Settings"), false);
@@ -8804,6 +9921,7 @@ void Sidebar::CreatePrinterSection()
 
     // Printer preset combo with save button
     m_combo_printer = new PlaterPresetComboBox(m_printer_content, Preset::TYPE_PRINTER);
+    PREFLIGHT_DOOR_NAME(m_combo_printer, "door.sidebar.printer.presets");
     m_combo_printer->SetMinSize(wxSize(1, -1)); // Allow combo to shrink
     m_combo_printer->SetForegroundColour(SidebarColors::Foreground());
 
@@ -8817,9 +9935,9 @@ void Sidebar::CreatePrinterSection()
     m_btn_save_printer = new ScalableButton(m_printer_content, wxID_ANY, "save");
     m_btn_save_printer->SetToolTip(_L("Save current settings to preset"));
     m_btn_save_printer->Bind(wxEVT_BUTTON,
-                             [this](wxCommandEvent &) { wxGetApp().get_tab(Preset::TYPE_PRINTER)->save_preset(); });
-    combo_sizer->Add(m_btn_save_printer, 0, wxALIGN_CENTER_VERTICAL | wxRIGHT, em / 4);
+                             [](wxCommandEvent &) { wxGetApp().get_tab(Preset::TYPE_PRINTER)->save_preset(); });
 
+    // The gear sits before the save icon, so the save icons of this row and the rows below line up
     m_btn_edit_physical_printer = new ScalableButton(m_printer_content, wxID_ANY, "cog");
     m_btn_edit_physical_printer->SetToolTip(_L("Edit physical printer"));
     m_btn_edit_physical_printer->Bind(wxEVT_BUTTON,
@@ -8850,7 +9968,22 @@ void Sidebar::CreatePrinterSection()
                                               }
                                           }
                                       });
-    combo_sizer->Add(m_btn_edit_physical_printer, 0, wxALIGN_CENTER_VERTICAL);
+    combo_sizer->Add(m_btn_edit_physical_printer, 0, wxALIGN_CENTER_VERTICAL | wxRIGHT, em / 4);
+
+    // Rename sits left of the save icon, so the save icons stay in one column
+    m_btn_rename_printer = create_rename_button(m_printer_content);
+    PREFLIGHT_DOOR_NAME(m_btn_rename_printer, "door.sidebar.printer.rename");
+    m_btn_rename_printer->Bind(wxEVT_BUTTON,
+                               [this](wxCommandEvent &)
+                               {
+                                   if (!press_stopped_by_invalid_field(*this))
+                                       if (Tab *tab = wxGetApp().get_tab(Preset::TYPE_PRINTER))
+                                           tab->rename_preset();
+                                   // Whatever happened, the pencils show what they can do now
+                                   update_rename_buttons();
+                               });
+    combo_sizer->Add(m_btn_rename_printer, 0, wxALIGN_CENTER_VERTICAL | wxRIGHT, em / 4);
+    combo_sizer->Add(m_btn_save_printer, 0, wxALIGN_CENTER_VERTICAL);
 
     pinned_sizer->Add(combo_sizer, 0, wxEXPAND | wxALL, em / 2);
 
@@ -8877,8 +10010,7 @@ void Sidebar::CreatePrinterSection()
     };
 
     // Compact label for nozzle/filament rows, shown only on the Objects tab in tabbed mode
-    m_nozzle_pinned_label = new wxStaticText(m_printer_content, wxID_ANY,
-                                             _L("Nozzle diameter / Filament per extruder:"));
+    m_nozzle_pinned_label = new wxStaticText(m_printer_content, wxID_ANY, _L("Nozzle / Filament per extruder:"));
     m_nozzle_pinned_label->SetFont(wxGetApp().bold_font());
     m_nozzle_pinned_label->SetForegroundColour(SidebarColors::Foreground());
     m_nozzle_pinned_label->Hide();
@@ -8889,8 +10021,7 @@ void Sidebar::CreatePrinterSection()
     pinned_sizer->Add(m_printer_filament_sizer, 0, wxEXPAND | wxLEFT | wxRIGHT | wxBOTTOM, em / 2);
 
     // The same title, non-bold, shown where the bold one is not (unified mode, the Printer tab)
-    m_nozzle_unified_label = new wxStaticText(m_printer_content, wxID_ANY,
-                                              _L("Nozzle diameter / Filament per extruder:"));
+    m_nozzle_unified_label = new wxStaticText(m_printer_content, wxID_ANY, _L("Nozzle / Filament per extruder:"));
     m_nozzle_unified_label->SetForegroundColour(SidebarColors::Foreground());
     m_printer_filament_sizer->Add(make_rows_title(m_nozzle_unified_label, &m_nozzle_unified_chevron), 0, wxBOTTOM,
                                   em / 4);
@@ -8907,6 +10038,43 @@ void Sidebar::CreatePrinterSection()
     m_extruder_rows->SetContentSizer(m_extruder_rows_sizer);
     m_printer_filament_sizer->Add(m_extruder_rows, 0, wxEXPAND);
     m_extruder_rows_expanded = get_app_config()->get("sidebar_expanded", "plater/extruder_rows") == "1";
+
+    // The installed build plate under the nozzle rows: a title line as the nozzle rows have, then the lock and undo
+    // marks and the build plate selector. The lock compares the installed plate with the system preset's; the undo
+    // arrow takes back the last change made in the build plates editor or by a pick.
+    m_bed_type_label = new wxStaticText(m_printer_content, wxID_ANY, _L("Build plate:"));
+    m_bed_type_label->SetForegroundColour(SidebarColors::Foreground());
+    m_printer_filament_sizer->Add(m_bed_type_label, 0, wxTOP, em / 2);
+
+    auto *bed_type_sizer = new wxBoxSizer(wxHORIZONTAL);
+    m_bed_type_icons = new RowIcons(m_printer_content, false, true, true);
+    m_bed_type_icons->SetBackgroundColour(SidebarColors::Background());
+    m_bed_type_icons->SetLeadingMargin(false);
+    m_bed_type_icons->SetOnClick(RowIcons::Undo, []() { wxGetApp().undo_bed_types(); });
+    bed_type_sizer->Add(m_bed_type_icons, 0, wxALIGN_CENTER_VERTICAL | wxRIGHT, GetIconMargin() * 2);
+
+    // Shows the installed plate's name; the gear opens the build plates editor, the list picks another of the
+    // printer's plates. It takes the rest of the row
+    auto *bed_type_selector = create_bed_type_selector(m_printer_content,
+                                                       []()
+                                                       {
+                                                           if (auto *tab = dynamic_cast<TabPrinter *>(
+                                                                   wxGetApp().get_tab(Preset::TYPE_PRINTER)))
+                                                               tab->edit_bed_types();
+                                                       });
+    bed_type_selector->SetMinSize(wxSize(1, -1)); // Allow the selector to shrink
+    bed_type_selector->Bind(wxEVT_COMBOBOX,
+                            [bed_type_selector](wxCommandEvent &) { pick_bed_type_from_selector(*bed_type_selector); });
+    m_bed_type_combo = bed_type_selector;
+    bed_type_sizer->Add(m_bed_type_combo, 1, wxALIGN_CENTER_VERTICAL | wxRIGHT, em / 4);
+
+    // The row saves the printer preset's other changes, as the filament rows save theirs
+    m_bed_type_save_button = new ScalableButton(m_printer_content, wxID_ANY, "save");
+    m_bed_type_save_button->SetToolTip(_L("Save current settings to preset"));
+    m_bed_type_save_button->Bind(wxEVT_BUTTON,
+                                 [](wxCommandEvent &) { wxGetApp().get_tab(Preset::TYPE_PRINTER)->save_preset(); });
+    bed_type_sizer->Add(m_bed_type_save_button, 0, wxALIGN_CENTER_VERTICAL);
+    m_printer_filament_sizer->Add(bed_type_sizer, 0, wxEXPAND | wxTOP, em / 4);
 
     m_printer_content->SetSizer(pinned_sizer);
     m_printer_section->SetPinnedContent(m_printer_content);
@@ -8944,6 +10112,31 @@ void Sidebar::CreateFilamentSection()
 
     int em = wxGetApp().em_unit();
 
+    // The extruder whose filament the dropdown below assigns and the settings edit, as the Filament page's
+    // selector; its items are filled by sync_filament_section, which shows it with more than one slot
+    m_filament_extruder_selector = new BitmapComboBox(m_filament_content, wxID_ANY, wxEmptyString, wxDefaultPosition,
+                                                      wxSize(12 * em, -1), 0, nullptr, wxCB_READONLY);
+    PREFLIGHT_DOOR_NAME(m_filament_extruder_selector, "door.sidebar.filament.extruder");
+    wxGetApp().UpdateDarkUI(m_filament_extruder_selector);
+    m_filament_extruder_selector->SysColorsChanged();
+    m_filament_extruder_selector->Hide();
+    // Moves the Filament tab to the picked extruder. Handled here, so the pick never reaches the sidebar's
+    // preset handler
+    m_filament_extruder_selector->Bind(wxEVT_COMBOBOX,
+                                       [this](wxCommandEvent &evt)
+                                       {
+                                           // Read from the event: the switch below refreshes the sidebar, which
+                                           // sets the control back to the tab's extruder
+                                           const int pick = evt.GetSelection();
+                                           if (!press_stopped_by_invalid_field(*this))
+                                               if (auto *tab = dynamic_cast<TabFilament *>(
+                                                       wxGetApp().get_tab(Preset::TYPE_FILAMENT)))
+                                                   tab->set_active_extruder(pick);
+                                           // Back on the tab's extruder after a refusal or a cancel
+                                           sync_filament_section();
+                                       });
+    m_filaments_sizer->Add(m_filament_extruder_selector, 0, wxLEFT | wxRIGHT | wxTOP, em / 2);
+
     // Initial filament combo with save button
     PlaterPresetComboBox *combo = nullptr;
     init_filament_combo(&combo, 0);
@@ -8956,10 +10149,23 @@ void Sidebar::CreateFilamentSection()
 
     combo_sizer->Add(combo, 1, wxEXPAND | wxRIGHT, em / 4);
 
+    m_btn_rename_filament = create_rename_button(m_filament_content);
+    PREFLIGHT_DOOR_NAME(m_btn_rename_filament, "door.sidebar.filament.rename");
+    m_btn_rename_filament->Bind(wxEVT_BUTTON,
+                                [this](wxCommandEvent &)
+                                {
+                                    if (!press_stopped_by_invalid_field(*this))
+                                        if (Tab *tab = wxGetApp().get_tab(Preset::TYPE_FILAMENT))
+                                            tab->rename_preset();
+                                    update_rename_buttons();
+                                });
+    combo_sizer->Add(m_btn_rename_filament, 0, wxALIGN_CENTER_VERTICAL | wxRIGHT, em / 4);
+
     m_btn_save_filament = new ScalableButton(m_filament_content, wxID_ANY, "save");
+    PREFLIGHT_DOOR_NAME(m_btn_save_filament, "door.sidebar.filament.save");
     m_btn_save_filament->SetToolTip(_L("Save current settings to preset"));
     m_btn_save_filament->Bind(wxEVT_BUTTON,
-                              [this](wxCommandEvent &) { wxGetApp().get_tab(Preset::TYPE_FILAMENT)->save_preset(); });
+                              [](wxCommandEvent &) { wxGetApp().get_tab(Preset::TYPE_FILAMENT)->save_preset(); });
     combo_sizer->Add(m_btn_save_filament, 0, wxALIGN_CENTER_VERTICAL);
 
     m_filaments_sizer->Add(combo_sizer, 0, wxEXPAND | wxALL, em / 2);
@@ -9005,6 +10211,7 @@ void Sidebar::CreateProcessSection()
     pinned_sizer->Add(m_print_pinned_label, 0, wxLEFT | wxTOP, em / 2);
 
     m_combo_print = new PlaterPresetComboBox(pinned_panel, Preset::TYPE_PRINT);
+    PREFLIGHT_DOOR_NAME(m_combo_print, "door.sidebar.print.presets");
     m_combo_print->SetMinSize(wxSize(1, -1)); // Allow combo to shrink
     m_combo_print->SetForegroundColour(SidebarColors::Foreground());
 
@@ -9014,10 +10221,22 @@ void Sidebar::CreateProcessSection()
     auto *combo_sizer = new wxBoxSizer(wxHORIZONTAL);
     combo_sizer->Add(m_combo_print, 1, wxEXPAND | wxRIGHT, em / 4);
 
+    m_btn_rename_print = create_rename_button(pinned_panel);
+    PREFLIGHT_DOOR_NAME(m_btn_rename_print, "door.sidebar.print.rename");
+    m_btn_rename_print->Bind(wxEVT_BUTTON,
+                             [this](wxCommandEvent &)
+                             {
+                                 if (!press_stopped_by_invalid_field(*this))
+                                     if (Tab *tab = wxGetApp().get_tab(Preset::TYPE_PRINT))
+                                         tab->rename_preset();
+                                 update_rename_buttons();
+                             });
+    combo_sizer->Add(m_btn_rename_print, 0, wxALIGN_CENTER_VERTICAL | wxRIGHT, em / 4);
+
     m_btn_save_print = new ScalableButton(pinned_panel, wxID_ANY, "save");
     m_btn_save_print->SetToolTip(_L("Save current settings to preset"));
     m_btn_save_print->Bind(wxEVT_BUTTON,
-                           [this](wxCommandEvent &) { wxGetApp().get_tab(Preset::TYPE_PRINT)->save_preset(); });
+                           [](wxCommandEvent &) { wxGetApp().get_tab(Preset::TYPE_PRINT)->save_preset(); });
     combo_sizer->Add(m_btn_save_print, 0, wxALIGN_CENTER_VERTICAL);
 
     pinned_sizer->Add(combo_sizer, 0, wxEXPAND | wxALL, em / 2);
@@ -9259,10 +10478,13 @@ static void open_filament_color_picker(int extr_idx)
 void Sidebar::init_filament_combo(PlaterPresetComboBox **combo, int extr_idx)
 {
     *combo = new PlaterPresetComboBox(m_filament_content, Preset::TYPE_FILAMENT);
+    PREFLIGHT_DOOR_NAME(*combo, "door.sidebar.filament.presets");
     (*combo)->SetMinSize(wxSize(1, -1)); // Allow combo to shrink
     (*combo)->set_extruder_idx(extr_idx);
     (*combo)->SetForegroundColour(SidebarColors::Foreground());
-    (*combo)->SetOnClickIcon([extr_idx]() { open_filament_color_picker(extr_idx); });
+    // The colour of the extruder the dropdown shows, which follows the Filament tab
+    PlaterPresetComboBox *dropdown = *combo;
+    dropdown->SetOnClickIcon([dropdown]() { open_filament_color_picker(dropdown->get_extruder_idx()); });
 }
 
 void Sidebar::remove_unused_filament_combos(size_t current_count)
@@ -9279,7 +10501,10 @@ void Sidebar::remove_unused_filament_combos(size_t current_count)
 void Sidebar::init_printer_filament_combo(PlaterPresetComboBox **combo, int extr_idx)
 {
     *combo = new PlaterPresetComboBox(m_extruder_rows->GetContentPanel(), Preset::TYPE_FILAMENT);
+    PREFLIGHT_DOOR_NAME(*combo, "door.sidebar.extruder." + std::to_string(extr_idx + 1) + ".presets");
     (*combo)->SetMinSize(wxSize(1, -1)); // Allow combo to shrink
+    // The row is narrow; the open list widens to its longest name
+    (*combo)->GetDropDown().SetUseContentWidth(true);
     (*combo)->set_extruder_idx(extr_idx);
     (*combo)->SetForegroundColour(SidebarColors::Foreground());
     (*combo)->SetOnClickIcon([extr_idx]() { open_filament_color_picker(extr_idx); });
@@ -9313,27 +10538,6 @@ void Sidebar::UpdatePrinterFilamentCombos()
 
     int em = wxGetApp().em_unit();
 
-    // Original values come from the SAVED presets (not the edited/in-memory version), so undo
-    // shows as modified only when the user changed a value from what is saved. The print preset's
-    // print_nozzle_diameters govern the printer's nozzle_diameter: they are applied on every
-    // preset load without dirtying the printer, so the baseline is the saved print preset where
-    // it carries a value and the saved printer preset for the extruders it does not cover.
-    std::vector<double> original_nozzle_values;
-    const Preset &saved_preset = wxGetApp().preset_bundle->printers.get_selected_preset();
-    const auto *saved_nozzles = saved_preset.config.option<ConfigOptionFloats>("nozzle_diameter");
-    if (saved_nozzles)
-        original_nozzle_values = saved_nozzles->values;
-    // Fallback to current values if saved preset doesn't have them
-    if (original_nozzle_values.empty() && nozzle_diameter)
-        original_nozzle_values = nozzle_diameter->values;
-    const auto *saved_print_nozzles =
-        wxGetApp().preset_bundle->prints.get_selected_preset().config.option<ConfigOptionFloats>(
-            "print_nozzle_diameters");
-    if (saved_print_nozzles)
-        for (size_t i = 0; i < original_nozzle_values.size() && i < saved_print_nozzles->values.size(); ++i)
-            if (saved_print_nozzles->values[i] > 0.)
-                original_nozzle_values[i] = saved_print_nozzles->values[i];
-
     wxColour bg_color = SidebarColors::Background();
 
     // A count change removes the rows past the new count and adds rows for new extruders; the other
@@ -9346,8 +10550,9 @@ void Sidebar::UpdatePrinterFilamentCombos()
         m_printer_nozzle_row_sizers.pop_back();
         m_printer_nozzle_icons.pop_back();
         m_printer_nozzle_numbers.pop_back();
-        m_printer_nozzle_spins.pop_back();
+        m_printer_nozzle_selectors.pop_back();
         m_printer_filament_combos.pop_back();
+        m_printer_filament_rename_buttons.pop_back();
         m_printer_filament_save_buttons.pop_back();
     }
     for (size_t i = m_printer_nozzle_row_sizers.size(); i < extruder_count; ++i)
@@ -9356,133 +10561,48 @@ void Sidebar::UpdatePrinterFilamentCombos()
         // Create horizontal sizer for this row
         auto *row_sizer = new wxBoxSizer(wxHORIZONTAL);
 
-        double nozzle_value = 0.4;
-        if (nozzle_diameter && i < nozzle_diameter->values.size())
-            nozzle_value = nozzle_diameter->values[i];
-
-        // The lock (the value against the system preset) and the undo mark (against the saved
-        // preset) in one window, flush left with their gaps after them
+        // The lock compares the installed nozzle with the system preset's; the undo arrow takes back the last change
+        // made in the nozzle editor, whichever row is clicked
         auto *icons = new RowIcons(parent, false, true, true);
         icons->SetBackgroundColour(bg_color);
         icons->SetLeadingMargin(false);
+        icons->SetOnClick(RowIcons::Undo, []() { wxGetApp().undo_nozzles(); });
         m_printer_nozzle_icons.push_back(icons);
         row_sizer->Add(icons, 0, wxALIGN_CENTER_VERTICAL | wxRIGHT, GetIconMargin() * 2);
 
-        // The extruder's number, right-aligned in the width of the widest so the spins line up
+        // The extruder's number, right-aligned in one column so the nozzle selectors line up: one digit wide
+        // for up to nine extruders, two beyond (the widest digit per place)
+        const wxString number_sample(extruder_count >= 10 ? "88" : "8");
         auto *number = new wxStaticText(parent, wxID_ANY, wxString::Format("%zu", i + 1), wxDefaultPosition,
-                                        wxSize(parent->GetTextExtent(wxString::Format("%zu", MAX_EXTRUDERS)).x, -1),
+                                        wxSize(parent->GetTextExtent(number_sample).x, -1),
                                         wxALIGN_RIGHT | wxST_NO_AUTORESIZE);
         number->SetForegroundColour(SidebarColors::Foreground());
         number->SetToolTip(wxString::Format(_L("Extruder %zu"), i + 1));
         m_printer_nozzle_numbers.push_back(number);
         row_sizer->Add(number, 0, wxALIGN_CENTER_VERTICAL | wxRIGHT, em / 2);
 
-        // Undo click handler
-        icons->SetOnClick(RowIcons::Undo,
-                          [this, i]()
-                          {
-                              if (i >= m_printer_nozzle_spins.size() || i >= m_printer_nozzle_original_values.size())
-                                  return;
-
-                              double original_value = m_printer_nozzle_original_values[i];
-                              m_printer_nozzle_spins[i]->SetValue(original_value);
-
-                              // Update printer config
-                              auto &printer_config = wxGetApp().preset_bundle->printers.get_edited_preset().config;
-                              auto *nozzles = printer_config.option<ConfigOptionFloats>("nozzle_diameter");
-                              if (nozzles && i < nozzles->values.size())
-                              {
-                                  nozzles->values[i] = original_value;
-
-                                  // Sync to print preset
-                                  auto &print_config = wxGetApp().preset_bundle->prints.get_edited_preset().config;
-                                  auto *print_nozzles =
-                                      print_config.option<ConfigOptionFloats>("print_nozzle_diameters", true);
-                                  if (print_nozzles && i < print_nozzles->values.size())
-                                      print_nozzles->values[i] = original_value;
-
-                                  // Update tabs UI
-                                  Tab *printer_tab = wxGetApp().get_tab(Preset::TYPE_PRINTER);
-                                  if (printer_tab)
-                                  {
-                                      printer_tab->reload_config();
-                                      printer_tab->update_dirty();
-                                  }
-                                  Tab *print_tab = wxGetApp().get_tab(Preset::TYPE_PRINT);
-                                  if (print_tab)
-                                  {
-                                      print_tab->reload_config();
-                                      print_tab->update_dirty();
-                                  }
-                              }
-
-                              update_nozzle_undo_ui(i);
-
-                              // Also update the accordion panel's nozzle field and undo UI
-                              if (m_printer_settings_panel)
-                                  m_printer_settings_panel->RefreshFromConfig();
-                          });
-
-        // Create nozzle diameter spin control (width and height scaled with DPI)
-        int em = wxGetApp().em_unit();
-        int spin_width = int(5.5 * em);
-        int spin_height = int(2.4 * em); // Proper height for spin control
-        auto *spin = new SpinInputDouble(parent, wxString::Format("%.1f", nozzle_value), "", wxDefaultPosition,
-                                         wxSize(spin_width, spin_height), 0, 0.1, 2.0, nozzle_value, 0.10);
-        spin->SetDigits(1);
-        m_printer_nozzle_spins.push_back(spin);
-
-        // Event handler for nozzle diameter change
-        spin->Bind(wxEVT_SPINCTRL,
-                   [this, i](wxCommandEvent &)
-                   {
-                       if (i >= m_printer_nozzle_spins.size())
-                           return;
-
-                       double new_value = m_printer_nozzle_spins[i]->GetValue();
-
-                       // Update printer config
-                       auto &printer_config = wxGetApp().preset_bundle->printers.get_edited_preset().config;
-                       auto *nozzles = printer_config.option<ConfigOptionFloats>("nozzle_diameter");
-                       if (nozzles && i < nozzles->values.size())
-                       {
-                           nozzles->values[i] = new_value;
-
-                           // Sync to print preset's print_nozzle_diameters
-                           auto &print_config = wxGetApp().preset_bundle->prints.get_edited_preset().config;
-                           auto *print_nozzles = print_config.option<ConfigOptionFloats>("print_nozzle_diameters",
-                                                                                         true);
-                           if (print_nozzles)
-                           {
-                               while (print_nozzles->values.size() < nozzles->values.size())
-                                   print_nozzles->values.push_back(nozzles->values[print_nozzles->values.size()]);
-                               if (i < print_nozzles->values.size())
-                                   print_nozzles->values[i] = new_value;
-                           }
-
-                           // Update tabs UI
-                           Tab *printer_tab = wxGetApp().get_tab(Preset::TYPE_PRINTER);
-                           if (printer_tab)
-                           {
-                               printer_tab->reload_config();
-                               printer_tab->update_dirty();
-                           }
-                           Tab *print_tab = wxGetApp().get_tab(Preset::TYPE_PRINT);
-                           if (print_tab)
-                           {
-                               print_tab->reload_config();
-                               print_tab->update_dirty();
-                           }
-                       }
-
-                       update_nozzle_undo_ui(i);
-
-                       // Also update the accordion panel's nozzle field and undo UI
-                       if (m_printer_settings_panel)
-                           m_printer_settings_panel->RefreshFromConfig();
-                   });
-
-        row_sizer->Add(spin, 0, wxALIGN_CENTER_VERTICAL | wxRIGHT, em / 2);
+        // Shows the installed nozzle's diameter; the gear opens the nozzle editor for this extruder, the list picks
+        // another of the printer's nozzles. As wide as a two-decimal diameter, the gear and the arrow; the rest of the
+        // row goes to the filament combo
+        auto *selector = create_nozzle_selector(parent,
+                                                [i]()
+                                                {
+                                                    if (auto *tab = dynamic_cast<TabPrinter *>(
+                                                            wxGetApp().get_tab(Preset::TYPE_PRINTER)))
+                                                        tab->edit_nozzles(i);
+                                                });
+        selector->Bind(wxEVT_COMBOBOX, [selector, i](wxCommandEvent &) { pick_nozzle_from_selector(*selector, i); });
+        // As the filament combo does: the wheel scrolls the rows, and past their ends the sidebar. The inner edit
+        // control, hidden in a read-only combo, forwards it too
+        const auto forward_wheel = [this](wxMouseEvent &evt)
+        {
+            if (!m_extruder_rows->GetEventHandler()->ProcessEvent(evt))
+                m_scrolled_panel->GetEventHandler()->ProcessEvent(evt);
+        };
+        selector->Bind(wxEVT_MOUSEWHEEL, forward_wheel);
+        selector->GetTextCtrl()->Bind(wxEVT_MOUSEWHEEL, forward_wheel);
+        m_printer_nozzle_selectors.push_back(selector);
+        row_sizer->Add(selector, 0, wxALIGN_CENTER_VERTICAL | wxRIGHT, em / 4);
 
         // Create filament combo
         PlaterPresetComboBox *combo = nullptr;
@@ -9490,10 +10610,40 @@ void Sidebar::UpdatePrinterFilamentCombos()
         m_printer_filament_combos.push_back(combo);
         row_sizer->Add(combo, 1, wxEXPAND | wxALIGN_CENTER_VERTICAL | wxRIGHT, em / 4);
 
+        auto *btn_rename = create_rename_button(parent);
+        PREFLIGHT_DOOR_NAME(btn_rename, "door.sidebar.extruder." + std::to_string(i + 1) + ".rename");
+        // Renames this row's filament: the Filament tab moves to this extruder first
+        btn_rename->Bind(wxEVT_BUTTON,
+                         [this, i](wxCommandEvent &)
+                         {
+                             if (!press_stopped_by_invalid_field(*this))
+                             {
+                                 if (!extruder_filament_renamable(i))
+                                     DBG_COUNT_LOAD("PRESET_RENAME_CONTROL_REFUSED");
+                                 else if (auto *tab = dynamic_cast<TabFilament *>(
+                                              wxGetApp().get_tab(Preset::TYPE_FILAMENT));
+                                          tab != nullptr && tab->set_active_extruder(int(i), false))
+                                     tab->rename_preset();
+                             }
+                             // Whatever happened, the pencils show what they can do now
+                             update_rename_buttons();
+                         });
+        m_printer_filament_rename_buttons.push_back(btn_rename);
+        row_sizer->Add(btn_rename, 0, wxALIGN_CENTER_VERTICAL | wxRIGHT, em / 4);
+
         auto *btn_save = new ScalableButton(parent, wxID_ANY, "save");
+        PREFLIGHT_DOOR_NAME(btn_save, "door.sidebar.extruder." + std::to_string(i + 1) + ".save");
         btn_save->SetToolTip(_L("Save current settings to preset"));
+        // Saves this row's filament: the Filament tab moves to this extruder first
         btn_save->Bind(wxEVT_BUTTON,
-                       [](wxCommandEvent &) { wxGetApp().get_tab(Preset::TYPE_FILAMENT)->save_preset(); });
+                       [this, i](wxCommandEvent &)
+                       {
+                           if (press_stopped_by_invalid_field(*this))
+                               return;
+                           auto *tab = dynamic_cast<TabFilament *>(wxGetApp().get_tab(Preset::TYPE_FILAMENT));
+                           if (tab != nullptr && tab->set_active_extruder(int(i), false))
+                               tab->save_preset();
+                       });
         m_printer_filament_save_buttons.push_back(btn_save);
         row_sizer->Add(btn_save, 0, wxALIGN_CENTER_VERTICAL);
 
@@ -9501,27 +10651,14 @@ void Sidebar::UpdatePrinterFilamentCombos()
         m_printer_nozzle_row_sizers.push_back(row_sizer);
     }
 
-    // Update original values from current parent preset
-    m_printer_nozzle_original_values.clear();
-    for (size_t i = 0; i < extruder_count; ++i)
-    {
-        double original_value = 0.4;
-        if (i < original_nozzle_values.size())
-            original_value = original_nozzle_values[i];
-        m_printer_nozzle_original_values.push_back(original_value);
-    }
+    // Every number column takes the width the count needs, so the rows kept from a smaller count
+    // widen to two digits at ten
+    for (wxStaticText *number : m_printer_nozzle_numbers)
+        number->SetMinSize(wxSize(number->GetParent()->GetTextExtent(extruder_count >= 10 ? "88" : "8").x, -1));
 
-    // Just update existing spin control values
-    for (size_t i = 0; i < m_printer_nozzle_spins.size() && i < extruder_count; ++i)
-    {
-        if (m_printer_nozzle_spins[i] && nozzle_diameter && i < nozzle_diameter->values.size())
-        {
-            m_printer_nozzle_spins[i]->SetValue(nozzle_diameter->values[i]);
-        }
-    }
-
-    // Update all undo UI states
-    update_all_nozzle_undo_ui();
+    // The nozzle selectors follow the edited printer on every call: a list grown by an identity the list lacked
+    // changes no count
+    update_nozzle_rows();
 
     // Update all combo selections
     for (auto *combo : m_printer_filament_combos)
@@ -9530,6 +10667,9 @@ void Sidebar::UpdatePrinterFilamentCombos()
             combo->update();
     }
 
+    // The bed type row follows the printer the rows were rebuilt for
+    update_bed_type_row();
+
     // Added or removed rows change the block's minimum height; clear the cached best sizes up to
     // the sidebar so the next layout measures the new rows.
     UpdateExtruderRowsView();
@@ -9537,6 +10677,9 @@ void Sidebar::UpdatePrinterFilamentCombos()
     m_printer_content->Layout();
     // A row added or removed while the viewport keeps its height sends it no size event
     m_extruder_rows->UpdateScrollbar();
+
+    // The new rows' pencils take their state
+    update_rename_buttons();
 }
 
 void Sidebar::UpdateExtruderRowsView()
@@ -9583,29 +10726,75 @@ void Sidebar::ToggleExtruderRows()
     Thaw();
 }
 
-void Sidebar::update_nozzle_undo_ui(size_t idx)
+void Sidebar::update_nozzle_rows()
 {
-    if (idx >= m_printer_nozzle_spins.size() || idx >= m_printer_nozzle_icons.size() ||
-        idx >= m_printer_nozzle_original_values.size())
+    if (m_nozzle_rows_updating || wxGetApp().preset_bundle == nullptr || m_printer_nozzle_selectors.empty())
         return;
+    DisableUpdateGuard guard(m_nozzle_rows_updating);
 
-    auto *spin = m_printer_nozzle_spins[idx];
-    RowIcons *icons = m_printer_nozzle_icons[idx];
-    if (!spin || !icons)
-        return;
+    const PresetCollection &printers = wxGetApp().preset_bundle->printers;
+    const DynamicPrintConfig &config = printers.get_edited_preset().config;
 
-    // Both marks against the saved value: lock_open and the undo arrow while it differs
-    const bool is_modified = std::abs(spin->GetValue() - m_printer_nozzle_original_values[idx]) > 0.001;
-    set_lock(icons, is_modified);
-    set_undo(icons, is_modified);
+    // The lock compares each extruder's stored identity with the system preset's, closed for an extruder the system
+    // preset does not have; the undo arrow shows on every row while the nozzle editor has a change to take back
+    const Preset *system_preset = printers.get_selected_preset_parent();
+    const auto *system_diameters = system_preset != nullptr
+                                       ? system_preset->config.option<ConfigOptionFloats>("nozzle_diameter")
+                                       : nullptr;
+    const size_t system_count = system_diameters != nullptr ? system_diameters->values.size() : 0;
+    const bool can_undo = wxGetApp().can_undo_nozzles();
+
+    for (size_t i = 0; i < m_printer_nozzle_selectors.size(); ++i)
+    {
+        if (i < m_printer_nozzle_icons.size())
+        {
+            RowIcons *icons = m_printer_nozzle_icons[i];
+            set_lock(icons, i < system_count && !same_nozzle(printer_nozzle_identity(config, i),
+                                                             printer_nozzle_identity(system_preset->config, i)));
+            set_undo(icons, can_undo);
+            // The arrow says what it takes back, which is not the row's own value
+            if (can_undo && icons != nullptr)
+                icons->SetTip(RowIcons::Undo, _L("Undo the last change made in Edit nozzles"));
+        }
+
+        // The printer's nozzles as the list, the installed one as normalization resolves it selected, so a stale
+        // stored identity never shows; the diameter alone on the face and the description on hover, as the filament
+        // dropdown shows its preset's name
+        show_nozzle_selector(*m_printer_nozzle_selectors[i], config, i);
+    }
+    // The Printer panel's Extruders page shows the selected extruder's nozzle the same way
+    if (m_printer_settings_panel != nullptr)
+        m_printer_settings_panel->UpdateNozzleRow();
 }
 
-void Sidebar::update_all_nozzle_undo_ui()
+void Sidebar::update_bed_type_row()
 {
-    for (size_t i = 0; i < m_printer_nozzle_spins.size(); ++i)
-    {
-        update_nozzle_undo_ui(i);
-    }
+    if (m_bed_type_combo == nullptr || m_bed_type_updating || wxGetApp().preset_bundle == nullptr)
+        return;
+    DisableUpdateGuard guard(m_bed_type_updating);
+    // Every change of the selected printer, its installed plate or that plate's offset ends here, so the build plate
+    // breadcrumb stands only while the row shows what it says. The row is refreshed while the sidebar is built, before
+    // the application has its plater.
+    if (Plater *plater = wxGetApp().plater(); plater != nullptr)
+        plater->close_stale_bed_type_notice();
+
+    const PresetCollection &printers = wxGetApp().preset_bundle->printers;
+    const DynamicPrintConfig &config = printers.get_edited_preset().config;
+    // The printer's plates as the list, the installed one selected; its name on the face and its description on hover
+    show_bed_type_selector(*m_bed_type_combo, config);
+
+    // The lock compares the installed plate with the system preset's, closed without a system preset; the undo arrow
+    // shows while the build plates editor has a change to take back
+    const Preset *system_preset = printers.get_selected_preset_parent();
+    const bool differs = system_preset != nullptr &&
+                         !bed_type_names_equal(printer_bed_type_name(config),
+                                               printer_bed_type_name(system_preset->config));
+    set_lock(m_bed_type_icons, differs);
+    const bool can_undo = wxGetApp().can_undo_bed_types();
+    set_undo(m_bed_type_icons, can_undo);
+    // The arrow says what it takes back, which is not the row's own value
+    if (can_undo && m_bed_type_icons != nullptr)
+        m_bed_type_icons->SetTip(RowIcons::Undo, _L("Undo the last change made in Edit build plates"));
 }
 
 void Sidebar::set_extruders_count(size_t count)
@@ -9638,6 +10827,9 @@ void Sidebar::extruders_count_changed(size_t count)
         m_process_content->settings_panel()->UpdateExtruderRoleRanges();
     if (Tab *tab = wxGetApp().get_tab(Preset::TYPE_PRINT))
         tab->update_extruder_role_ranges();
+    // The Filament section's selector lists the filament slots
+    sync_filament_section();
+    update_rename_buttons();
 }
 
 void Sidebar::update_extruder_colors()
@@ -9650,6 +10842,10 @@ void Sidebar::update_extruder_colors()
 
 void Sidebar::update_presets(Preset::Type preset_type)
 {
+    // The Filament section's dropdown takes its extruder before it is refilled
+    if (preset_type == Preset::TYPE_FILAMENT || preset_type == Preset::TYPE_PRINTER)
+        sync_filament_section();
+
     switch (preset_type)
     {
     case Preset::TYPE_PRINTER:
@@ -9669,6 +10865,10 @@ void Sidebar::update_presets(Preset::Type preset_type)
             m_printer_settings_panel->ResetOriginalValues();
             m_printer_settings_panel->RefreshFromConfig();
         }
+        // The Print panel's overhang speed curves read the printer's nozzle, the fan curve graphs its lowest running fan
+        // speed
+        update_overhang_curve();
+        update_fan_curves_for_printer_change();
         break;
     case Preset::TYPE_PRINT:
         if (m_combo_print)
@@ -9678,7 +10878,6 @@ void Sidebar::update_presets(Preset::Type preset_type)
             m_process_content->ResetOriginalValues();
             m_process_content->UpdateFromConfig();
         }
-        // The nozzle rows take their baseline from the print preset's print_nozzle_diameters.
         UpdatePrinterFilamentCombos();
         break;
     case Preset::TYPE_FILAMENT:
@@ -9698,14 +10897,20 @@ void Sidebar::update_presets(Preset::Type preset_type)
             m_filament_settings_panel->ResetOriginalValues();
             m_filament_settings_panel->RefreshFromConfig();
         }
+        // The Print panel's overhang speed curves read the filament's flow and speed limits
+        update_overhang_curve();
         break;
     default:
         break;
     }
+
+    // A preset saved, renamed or selected changes what the pencils can rename
+    update_rename_buttons();
 }
 
 void Sidebar::update_all_preset_comboboxes()
 {
+    sync_filament_section();
     if (m_combo_printer)
         m_combo_printer->update();
     if (m_combo_print)
@@ -9720,6 +10925,7 @@ void Sidebar::update_all_preset_comboboxes()
         if (combo)
             combo->update();
     }
+    update_rename_buttons();
 }
 
 void Sidebar::update_printer_presets_combobox()
@@ -9730,6 +10936,7 @@ void Sidebar::update_printer_presets_combobox()
 
 void Sidebar::update_all_filament_comboboxes()
 {
+    sync_filament_section();
     for (auto *combo : m_combos_filament)
     {
         if (combo)
@@ -9740,6 +10947,84 @@ void Sidebar::update_all_filament_comboboxes()
         if (combo)
             combo->update();
     }
+    update_rename_buttons();
+}
+
+void Sidebar::sync_filament_section()
+{
+    auto *tab = dynamic_cast<TabFilament *>(wxGetApp().get_tab(Preset::TYPE_FILAMENT));
+    if (tab == nullptr || wxGetApp().preset_bundle == nullptr)
+        return;
+
+    const size_t slots = wxGetApp().preset_bundle->extruders_filaments.size();
+    const int active = tab->get_active_extruder();
+    // The tab's extruder; one that is not known yet or has no slot is shown as Extruder 1
+    int extruder = active;
+    if (active < 0 || size_t(active) >= slots)
+    {
+        DBG_COUNT_LOAD("SIDEBAR_FILAMENT_EXTRUDER_UNKNOWN");
+        extruder = 0;
+    }
+
+    // The dropdown is never given an extruder without a slot
+    PlaterPresetComboBox *combo = m_combos_filament.empty() ? nullptr : m_combos_filament.front();
+    if (combo != nullptr && size_t(extruder) < slots && combo->get_extruder_idx() != extruder)
+    {
+        combo->set_extruder_idx(extruder);
+        combo->update();
+        // The fan curve conforms to the lowest running fan speed of the extruder shown
+        update_sidebar_fan_curve();
+    }
+
+    if (m_filament_extruder_selector == nullptr)
+        return;
+    // Refilled only when the slot count changed, as this may run inside the selector's own event
+    if (m_filament_extruder_selector->GetCount() != slots)
+    {
+        m_filament_extruder_selector->Clear();
+        for (size_t id = 1; id <= slots; ++id)
+            m_filament_extruder_selector->Append(format_wxstr("%1% %2%", _L("Extruder"), id),
+                                                 *get_bmp_bundle("funnel"));
+    }
+    if (size_t(extruder) < slots && m_filament_extruder_selector->GetSelection() != extruder)
+        m_filament_extruder_selector->SetSelection(extruder);
+    const bool show = slots > 1;
+    if (m_filament_extruder_selector->IsShown() != show)
+    {
+        m_filament_extruder_selector->Show(show);
+        // The section's height changes with the selector's row
+        if (m_filament_content != nullptr)
+        {
+            m_filament_content->InvalidateBestSize();
+            m_filament_content->Layout();
+        }
+        if (m_scrolled_panel != nullptr)
+        {
+            m_scrolled_panel->FitInside();
+            m_scrolled_panel->Layout();
+        }
+    }
+}
+
+void Sidebar::update_rename_buttons()
+{
+    Tab *filament_tab = wxGetApp().get_tab(Preset::TYPE_FILAMENT);
+    if (filament_tab == nullptr)
+        return;
+
+    // A pencil that cannot act is disabled, not hidden, so no row changes its layout
+    const auto set_state = [](ScalableButton *button, const Tab *tab)
+    {
+        if (button != nullptr)
+            button->Enable(tab != nullptr && tab->can_rename_preset());
+    };
+    set_state(m_btn_rename_print, wxGetApp().get_tab(Preset::TYPE_PRINT));
+    set_state(m_btn_rename_printer, wxGetApp().get_tab(Preset::TYPE_PRINTER));
+    set_state(m_btn_rename_filament, filament_tab);
+    // A row's pencil renames that row's filament, so it follows the row's slot, not the tab's preset
+    for (size_t i = 0; i < m_printer_filament_rename_buttons.size(); ++i)
+        if (ScalableButton *button = m_printer_filament_rename_buttons[i])
+            button->Enable(extruder_filament_renamable(i));
 }
 
 void Sidebar::collapse(bool collapse)
@@ -10013,6 +11298,8 @@ void Sidebar::on_select_preset(wxCommandEvent &evt)
         if (m_object_list)
             m_object_list->update_object_list_by_printer_technology();
         m_plater->update();
+        // A physical printer picked while its preset is selected refreshes nothing else of the sidebar
+        update_rename_buttons();
     }
 
 #ifdef __WXMSW__
@@ -10233,10 +11520,58 @@ wxStaticBoxSizer *Sidebar::create_probe_group_box(wxWindow *parent, const wxStri
     return m_printer_settings_panel != nullptr ? m_printer_settings_panel->CreateDetachedGroupBox(parent, label)
                                                : nullptr;
 }
+
+wxWindow *Sidebar::setting_control(Preset::Type type, const std::string &opt_key, int extruder) const
+{
+    switch (type)
+    {
+    case Preset::TYPE_PRINT:
+        if (extruder < 0 && m_process_content != nullptr && m_process_content->settings_panel() != nullptr)
+            return m_process_content->settings_panel()->SettingControl(opt_key);
+        return nullptr;
+    case Preset::TYPE_FILAMENT:
+        if (extruder < 0 && m_filament_settings_panel != nullptr)
+            return m_filament_settings_panel->SettingControl(opt_key);
+        return nullptr;
+    case Preset::TYPE_PRINTER:
+        return m_printer_settings_panel != nullptr ? m_printer_settings_panel->SettingControl(opt_key, extruder)
+                                                   : nullptr;
+    default:
+        return nullptr;
+    }
+}
+
+void Sidebar::click_setting_undo(Preset::Type type, const std::string &opt_key)
+{
+    switch (type)
+    {
+    case Preset::TYPE_PRINT:
+        if (m_process_content != nullptr && m_process_content->settings_panel() != nullptr)
+            m_process_content->settings_panel()->ClickSettingUndo(opt_key);
+        break;
+    case Preset::TYPE_FILAMENT:
+        if (m_filament_settings_panel != nullptr)
+            m_filament_settings_panel->ClickSettingUndo(opt_key);
+        break;
+    case Preset::TYPE_PRINTER:
+        if (m_printer_settings_panel != nullptr)
+            m_printer_settings_panel->ClickSettingUndo(opt_key);
+        break;
+    default:
+        break;
+    }
+}
+
+void Sidebar::set_setting_ticked(const std::string &opt_key, bool ticked)
+{
+    if (m_filament_settings_panel != nullptr)
+        m_filament_settings_panel->SetSettingTicked(opt_key, ticked);
+}
 #endif
 
-void Sidebar::CommitFocusedField()
+bool Sidebar::CommitFocusedField()
 {
+    const unsigned boxes_before = s_invalid_number_boxes;
     wxWindow *focused = wxWindow::FindFocus();
 
     // If a text input has focus, move focus away to commit the value
@@ -10251,6 +11586,8 @@ void Sidebar::CommitFocusedField()
         else
             SetFocusIgnoringChildren();
     }
+    // The focus loss stores the field; a store that refused its text showed the box inside this call
+    return s_invalid_number_boxes != boxes_before;
 }
 
 size_t Sidebar::printer_extruders_count() const
@@ -10268,6 +11605,45 @@ void Sidebar::set_printer_extruders_count(int count)
 {
     if (m_printer_settings_panel != nullptr)
         m_printer_settings_panel->SetExtruderCount(count);
+}
+
+void Sidebar::undo_printer_extruders_count()
+{
+    if (m_printer_settings_panel != nullptr)
+        m_printer_settings_panel->UndoExtruderCount();
+}
+
+void Sidebar::pick_nozzle(size_t extruder, int row)
+{
+    if (extruder >= m_printer_nozzle_selectors.size() || m_printer_nozzle_selectors[extruder] == nullptr)
+        return;
+    ::ComboBox *selector = m_printer_nozzle_selectors[extruder];
+    if (row < 0 || unsigned(row) >= selector->GetCount())
+        return;
+    // The selection set and the event sent as the list's click does, so the site's own handler makes the pick
+    selector->SetSelection(row);
+    wxCommandEvent e(wxEVT_COMBOBOX, selector->GetId());
+    e.SetEventObject(selector);
+    e.SetInt(row);
+    selector->GetEventHandler()->ProcessEvent(e);
+}
+
+void Sidebar::pick_bed_type(int row)
+{
+    if (m_bed_type_combo == nullptr || row < 0 || unsigned(row) >= m_bed_type_combo->GetCount())
+        return;
+    // The selection set and the event sent as the list's click does, so the row's own handler makes the pick
+    m_bed_type_combo->SetSelection(row);
+    wxCommandEvent e(wxEVT_COMBOBOX, m_bed_type_combo->GetId());
+    e.SetEventObject(m_bed_type_combo);
+    e.SetInt(row);
+    m_bed_type_combo->GetEventHandler()->ProcessEvent(e);
+}
+
+void Sidebar::set_printer_semm(bool on)
+{
+    if (m_printer_settings_panel != nullptr)
+        m_printer_settings_panel->SetSingleExtruderMultiMaterial(on);
 }
 
 void Sidebar::select_sidebar_tab(int index)
@@ -10315,6 +11691,9 @@ void Sidebar::refresh_settings_panel(Preset::Type type, bool reset_original_valu
                 m_printer_settings_panel->ResetOriginalValues();
             m_printer_settings_panel->RefreshFromConfig();
         }
+        // A Printer tab change may move the Print panel's overhang speed curves and the fan curve graphs
+        update_overhang_curve();
+        update_fan_curves_for_printer_change();
         break;
     case Preset::TYPE_FILAMENT:
         if (m_filament_settings_panel)
@@ -10323,10 +11702,22 @@ void Sidebar::refresh_settings_panel(Preset::Type type, bool reset_original_valu
                 m_filament_settings_panel->ResetOriginalValues();
             m_filament_settings_panel->RefreshFromConfig();
         }
+        // A Filament tab change may move the Print panel's overhang speed curves
+        update_overhang_curve();
         break;
     default:
         break;
     }
+}
+
+void Sidebar::refresh_settings_toggles()
+{
+    // Only the toggle pass of each panel: no value is read again and no row is rebuilt
+    TabbedSettingsPanel *panels[3] = {m_process_content ? m_process_content->settings_panel() : nullptr,
+                                      m_filament_settings_panel, m_printer_settings_panel};
+    for (TabbedSettingsPanel *panel : panels)
+        if (panel != nullptr)
+            panel->ReapplyToggleRules();
 }
 
 void Sidebar::msw_rescale()
@@ -10376,20 +11767,18 @@ void Sidebar::msw_rescale()
     for (RowIcons *icons : m_printer_nozzle_icons)
         rescale_icons(icons);
     for (wxStaticText *number : m_printer_nozzle_numbers)
-        number->SetMinSize(wxSize(number->GetParent()->GetTextExtent(wxString::Format("%zu", MAX_EXTRUDERS)).x, -1));
+        number->SetMinSize(
+            wxSize(number->GetParent()->GetTextExtent(m_printer_nozzle_numbers.size() >= 10 ? "88" : "8").x, -1));
     if (m_extruder_rows != nullptr)
         m_extruder_rows->msw_rescale();
 
-    // Update nozzle spin control sizes for DPI scaling
-    int spin_width = int(5.5 * em);
-    int spin_height = int(2.4 * em);
-    for (auto *spin : m_printer_nozzle_spins)
+    // The nozzle selectors keep their width in the new em
+    for (::ComboBox *selector : m_printer_nozzle_selectors)
     {
-        if (spin)
+        if (selector)
         {
-            spin->SetMinSize(wxSize(spin_width, spin_height));
-            spin->SetSize(wxSize(spin_width, spin_height));
-            spin->Rescale();
+            selector->Rescale();
+            selector->SetMinSize(wxSize(nozzle_selector_width(*selector), -1));
         }
     }
 
@@ -10404,6 +11793,18 @@ void Sidebar::msw_rescale()
     for (auto *combo : m_printer_filament_combos)
         if (combo)
             combo->msw_rescale();
+    rescale_icons(m_bed_type_icons);
+    if (m_bed_type_combo != nullptr)
+    {
+        m_bed_type_combo->Rescale();
+        m_bed_type_combo->SetMinSize(wxSize(1, -1));
+    }
+    // The Filament section's selector keeps its 12 em in the new em
+    if (m_filament_extruder_selector != nullptr)
+    {
+        m_filament_extruder_selector->Rescale();
+        m_filament_extruder_selector->SetMinSize(wxSize(12 * em, -1));
+    }
 
     // ScalableButton doesn't have msw_rescale, only sys_color_changed
 
@@ -10567,10 +11968,11 @@ void Sidebar::sys_color_changed()
             combo->sys_color_changed();
         }
     }
-    for (auto *spin : m_printer_nozzle_spins)
+    // The nozzle selectors on the input colours, their gear recoloured
+    for (::ComboBox *selector : m_printer_nozzle_selectors)
     {
-        if (spin)
-            spin->SysColorsChanged();
+        if (selector)
+            theme_nozzle_selector(*selector);
     }
     for (RowIcons *icons : m_printer_nozzle_icons)
     {
@@ -10591,8 +11993,20 @@ void Sidebar::sys_color_changed()
     for (wxStaticBitmap *chevron : {m_nozzle_pinned_chevron, m_nozzle_unified_chevron})
         if (chevron != nullptr)
             chevron->SetBackgroundColour(bg_color);
+    // The build plate row: the marks and label on the sidebar's colours, the selector on the input colours with its
+    // gear recoloured, as the nozzle selectors
+    if (m_bed_type_icons != nullptr)
+    {
+        m_bed_type_icons->SetBackgroundColour(bg_color);
+        m_bed_type_icons->Refresh();
+    }
+    if (m_bed_type_label != nullptr)
+        m_bed_type_label->SetForegroundColour(fg_color);
+    if (m_bed_type_combo != nullptr)
+        theme_nozzle_selector(*m_bed_type_combo);
     // Refresh undo UI and the chevrons to update icon bitmaps for new theme
-    update_all_nozzle_undo_ui();
+    update_nozzle_rows();
+    update_bed_type_row();
     UpdateExtruderRowsView();
 
     // Update ScalableButton icons
@@ -10604,6 +12018,24 @@ void Sidebar::sys_color_changed()
         m_btn_save_filament->sys_color_changed();
     if (m_btn_save_print)
         m_btn_save_print->sys_color_changed();
+    for (ScalableButton *button :
+         {m_btn_rename_print, m_btn_rename_printer, m_btn_rename_filament, m_bed_type_save_button})
+        if (button != nullptr)
+            button->sys_color_changed();
+    for (ScalableButton *button : m_printer_filament_rename_buttons)
+        if (button != nullptr)
+            button->sys_color_changed();
+    for (ScalableButton *button : m_printer_filament_save_buttons)
+        if (button != nullptr)
+            button->sys_color_changed();
+    // The Filament section's selector on the new colours, refilled with the palette's icons
+    if (m_filament_extruder_selector != nullptr)
+    {
+        wxGetApp().UpdateDarkUI(m_filament_extruder_selector);
+        m_filament_extruder_selector->SysColorsChanged();
+        m_filament_extruder_selector->Clear();
+        sync_filament_section();
+    }
 
     // The nozzle/filament rows' title
     if (m_nozzle_unified_label)

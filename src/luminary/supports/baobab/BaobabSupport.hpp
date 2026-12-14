@@ -58,6 +58,17 @@ inline constexpr double taper_angle_deg = 0.;
 // stock organic double wall, which is skipped whenever an offset probe happens to split the
 // island - and a wide concave canopy mouth splits it constantly.
 inline constexpr int wall_count = 2;
+
+// The shortest centre line drawn where an inner wall loop has no room, in bead widths: half the shortest
+// loop, because a line is one pass where the collapsed loop was two. Safe range 3 to 4: below 3 the
+// medial axis drops a piece under three spacings before this minimum is read.
+inline constexpr double wall_line_min_widths = 3.;
+
+// The shortest piece drawn of a centre line that shares part of its track with a longer one, in bead
+// widths. The part clear of the longer line is in no loop, so it is drawn down to a dot: half a width is
+// the radius of a bead's round end. Safe range 0.25 to 1: under 0.25 the slivers left where a line grazes
+// the clearance of another are drawn; over 1 the end of a line that meets a longer one end to end is not.
+inline constexpr double wall_piece_min_widths = 0.5;
 } // namespace Baobab
 
 // Effective taper override: in a build with the test hooks, PREFLIGHT_BAOBAB_TAPER_DEG sets the canopy
@@ -237,6 +248,38 @@ inline void baobab_atomic_max(std::atomic<T> &a, T v)
 
 // A disk of `radius` about `center`, its vertex count set by a chord tolerance.
 Polygon baobab_disk(const Point &center, coord_t radius);
+
+// The paths of one wall of one island.
+struct BaobabWallPaths
+{
+    Polygons loops;           // closed loops; the offset's own polygons in its own order unless `changed`
+    Polylines lines;          // centre lines of the stretches cut off the loops
+    bool changed = false;     // a stretch was cut
+    size_t cut = 0;           // stretches cut off the loops
+    size_t lines_short = 0;   // pieces of a cut stretch's centre line under the minimum, not drawn
+    size_t lines_shared = 0;  // centre lines not drawn: within one spacing of a longer one of the wall
+    size_t lines_trimmed = 0; // centre lines drawn in part: cut back where within one spacing of a longer one
+    size_t axis_empty = 0;    // stretches long enough for a line whose centre line came back empty; left on the loop
+    size_t no_line = 0;       // stretches too long to be a corner that gave no line; left on the loop
+};
+
+// Of the centre lines of one wall, the ones that do not share a track. The longest is kept whole (lines of
+// one length keep the order they came in). Each next longest keeps its pieces farther than `clearance`
+// from every line kept before it, a piece counting when it is at least `min_length` long. Then each line
+// keeps what is left of it farther than `clearance` from everything kept, in pieces of at least
+// `min_piece`. `dropped` is raised by one for each line that keeps no piece, `trimmed` for each line that
+// keeps a piece but not its whole length.
+Polylines baobab_lines_one_track(Polylines lines, coord_t clearance, double min_length, double min_piece,
+                                 size_t &dropped, size_t &trimmed);
+
+// Wall `wall` (0 is the outermost) of the island `outer` (contour and holes), inset by half a width plus
+// `wall` spacings. The first wall is the inset outline as it is: the beads above it rest on it. An inner
+// wall is a loop where its two sides are at least one spacing apart. A stretch where they are closer is
+// cut off the loop and drawn as one line on its centre when that line is at least
+// Baobab::wall_line_min_widths long; a shorter one is a corner and stays on the loop.
+// No two centre lines of the wall run within one spacing of each other: a line that would is drawn where
+// it is clear of the longer ones, in pieces of at least Baobab::wall_piece_min_widths.
+BaobabWallPaths baobab_wall_paths(const Polygons &outer, int wall, coord_t width, coord_t spacing);
 
 // Overwrite the routing settings from the support_baobab_* options: angles, trunk diameter
 // and its widening angle, trunk distance (the gather spacing), the derived tip diameter

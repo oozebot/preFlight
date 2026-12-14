@@ -89,7 +89,7 @@ public:
     void delete_selected_points();
     void update_model_object();
 
-    bool is_selection_rectangle_dragging() const { return m_selection_rectangle.is_dragging(); }
+    bool is_selection_rectangle_dragging() const override { return m_selection_rectangle.is_dragging(); }
 
     bool wants_enter_leave_snapshots() const override { return true; }
     std::string get_gizmo_entering_text() const override { return "Entering Brim Ears"; }
@@ -121,8 +121,6 @@ private:
     std::map<GLVolume *, std::shared_ptr<PickRaycaster>> m_mesh_raycaster_map;
     GLVolume *m_last_hit_volume;
     std::optional<CacheEntry> render_hover_point;
-
-    bool m_link_text_hover = false;
 
     PickingModel m_cylinder;
 
@@ -205,4 +203,3 @@ protected:
 wxDECLARE_EVENT(wxEVT_THREAD_DONE, wxCommandEvent);
 
 } // namespace DSKY
-

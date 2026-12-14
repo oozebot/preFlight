@@ -635,8 +635,8 @@ bool GLGizmosManager::process_delete_key()
 {
     // Mirrors the Delete handling in on_char(): the gizmos that use the Delete key to manage their
     // own selection must get the key instead of the object being deleted. The object list and the
-    // Edit menu's "Del" accelerator reach object deletion without going through the canvas, so they
-    // call this first to give the active gizmo a chance to consume the key.
+    // Edit menu's Delete item reach object deletion without going through the canvas, so they call
+    // this first to give the active gizmo a chance to consume the key.
     if (m_current == Cut || m_current == Measure || m_current == BrimEars)
     {
         if (gizmo_event(GizmoEventType::Delete))
@@ -652,6 +652,12 @@ bool GLGizmosManager::on_key(const KeyInput &key)
 {
     const int keyCode = key.key_code;
     bool processed = false;
+
+    // A painting tool's line snaps while Ctrl is held. The key itself updates the preview, so the mouse
+    // need not move; the canvas still handles the key as usual.
+    if (keyCode == WXK_CONTROL && key.type != KeyEventType::Char)
+        if (auto *painter = dynamic_cast<GLGizmoPainterBase *>(get_current()))
+            painter->set_line_snap_held(key.type == KeyEventType::KeyDown);
 
     if (key.type == KeyEventType::KeyUp)
     {
@@ -1136,6 +1142,11 @@ void GLGizmosManager::update_hover_state(const EType &type)
 bool GLGizmosManager::activate_gizmo(EType type)
 {
     assert(!m_gizmos.empty());
+
+    // While a calibration test is open only the Move gizmo turns on: every other is refused before it can change
+    // anything
+    if (type != Move && type != Undefined && wxGetApp().plater()->calibration_refuses("gizmo"))
+        return false;
 
     // already activated
     if (m_current == type)

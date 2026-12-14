@@ -67,6 +67,36 @@ option(PREFLIGHT_ENABLE_FORMAT_STEP "Enable compilation of STEP file support" ON
 option(PREFLIGHT_LOG_TO_FILE       "Enable logging into file")
 option(PREFLIGHT_BUILD_TESTS       "Build the in-process unit test suite (tests/unit, Catch2)" OFF)
 option(PREFLIGHT_TEST_HOOKS        "Compile the environment-driven test hooks (build.sh -debug)" OFF)
+# The crash report has a platform backend on Windows x64 and ARM64, Linux and macOS; elsewhere its entry points are
+# inline no-ops. The Windows backend walks the x64 or the ARM64 registers, so on Windows the knob starts ON for those
+# two targets only. The target is the one the compiler builds for (its architecture ID, detected by project() above:
+# x64, ARM64, ARM64EC, X86), never CMAKE_SYSTEM_PROCESSOR, which names the host as the cmake process sees it: AMD64
+# for an x64 cmake under emulation on an ARM64 machine, and the host's for a cross-compile without a toolchain file.
+set(_crash_report_arch "${CMAKE_CXX_COMPILER_ARCHITECTURE_ID}")
+if (_crash_report_arch STREQUAL "")
+    set(_crash_report_arch "${CMAKE_SYSTEM_PROCESSOR}")
+endif ()
+string(TOLOWER "${_crash_report_arch}" _crash_report_arch_lower)
+if (_crash_report_arch_lower MATCHES "^(x64|amd64|x86_64|arm64|aarch64)$")
+    set(_crash_report_supported TRUE)
+else ()
+    set(_crash_report_supported FALSE)
+endif ()
+if ((WIN32 AND _crash_report_supported) OR APPLE OR CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    set(PREFLIGHT_CRASH_REPORT_INITIAL ON)
+else ()
+    set(PREFLIGHT_CRASH_REPORT_INITIAL OFF)
+endif ()
+option(PREFLIGHT_CRASH_REPORT      "Compile the crash report (its core and the platform backend)" ${PREFLIGHT_CRASH_REPORT_INITIAL})
+# A value from the cache or the command line is kept by option(): a Windows target the backend does not support with
+# the knob ON stops here rather than deep in the backend's compile.
+if (WIN32 AND PREFLIGHT_CRASH_REPORT AND NOT _crash_report_supported)
+    message(FATAL_ERROR "PREFLIGHT_CRASH_REPORT is ON for a Windows ${_crash_report_arch} target, but the Windows "
+        "crash report backend supports x64 and ARM64 only. Configure with -DPREFLIGHT_CRASH_REPORT=OFF, or delete this "
+        "build directory's CMakeCache.txt (build.bat -clean) so the knob takes its initial value, OFF for this target.")
+endif ()
+message(STATUS "PREFLIGHT_CRASH_REPORT: ${PREFLIGHT_CRASH_REPORT} (initial value ${PREFLIGHT_CRASH_REPORT_INITIAL} "
+    "for target ${CMAKE_SYSTEM_NAME} ${_crash_report_arch})")
 option(PREFLIGHT_REPO_URL          "Preset repo URL")
 # Legacy Clipper 6.4.2 support has been removed
 
@@ -145,6 +175,11 @@ endif ()
 # compiled into debug builds only; a release build carries none of them
 if (PREFLIGHT_TEST_HOOKS)
     add_definitions(-DPREFLIGHT_TEST_HOOKS)
+endif ()
+
+# The crash report's core and platform backend; without it every crash report entry point is an inline no-op
+if (PREFLIGHT_CRASH_REPORT)
+    add_definitions(-DPREFLIGHT_CRASH_REPORT)
 endif ()
 
 if (MSVC AND CMAKE_CXX_COMPILER_ID STREQUAL Clang)
@@ -391,6 +426,14 @@ elseif(CMAKE_COMPILER_IS_GNUCC OR CMAKE_COMPILER_IS_GNUXX OR "${CMAKE_CXX_COMPIL
         set(CMAKE_SHARED_LINKER_FLAGS_RELEASE "${CMAKE_SHARED_LINKER_FLAGS_RELEASE} -flto")
         set(CMAKE_MODULE_LINKER_FLAGS_RELEASE "${CMAKE_MODULE_LINKER_FLAGS_RELEASE} -flto")
 
+        # macOS: the LTO link compiles the bitcode into one temporary object and deletes it after the link, while
+        # dsymutil reads the DWARF from that object through the binary's debug map. The link keeps it, one file per
+        # target in the build directory (preFlight-lto.o for the application), so two links never share a path.
+        if(APPLE)
+            set(_preflight_lto_object "${CMAKE_BINARY_DIR}/$<TARGET_PROPERTY:NAME>-lto.o")
+            add_link_options("$<$<CONFIG:Release>:LINKER:-object_path_lto,${_preflight_lto_object}>")
+        endif()
+
         # Enable parallel LTO on supported compilers for faster linking
         if("${CMAKE_CXX_COMPILER_ID}" STREQUAL "GNU" AND CMAKE_CXX_COMPILER_VERSION VERSION_GREATER_EQUAL 10.0)
             # GCC 10+ supports parallel LTO jobs
@@ -409,6 +452,30 @@ elseif(CMAKE_COMPILER_IS_GNUCC OR CMAKE_COMPILER_IS_GNUXX OR "${CMAKE_CXX_COMPIL
             message(STATUS "preFlight: Enabled Link-Time Optimization for Release builds (GCC -flto)")
         endif()
     endif()
+endif()
+
+# Linux Release builds carry debug information for crash reports: -g1 keeps function names, line tables and named
+# inlined entries, compressed with zlib. Packaging moves it into a debug file archived by the binary's build ID and
+# ships the binary stripped; a crash report is read from that archived debug file. The flags reach the LTO link
+# through the language flags.
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    set(PREFLIGHT_LINUX_DEBUG_INFO "-g1 -gz=zlib" CACHE STRING "Debug information flags of Linux Release builds")
+    set(CMAKE_C_FLAGS_RELEASE "${CMAKE_C_FLAGS_RELEASE} ${PREFLIGHT_LINUX_DEBUG_INFO}")
+    set(CMAKE_CXX_FLAGS_RELEASE "${CMAKE_CXX_FLAGS_RELEASE} ${PREFLIGHT_LINUX_DEBUG_INFO}")
+    set(CMAKE_EXE_LINKER_FLAGS_RELEASE "${CMAKE_EXE_LINKER_FLAGS_RELEASE} -Wl,--build-id")
+    set(CMAKE_SHARED_LINKER_FLAGS_RELEASE "${CMAKE_SHARED_LINKER_FLAGS_RELEASE} -Wl,--build-id")
+    set(CMAKE_MODULE_LINKER_FLAGS_RELEASE "${CMAKE_MODULE_LINKER_FLAGS_RELEASE} -Wl,--build-id")
+    message(STATUS "preFlight: Linux Release debug information: ${PREFLIGHT_LINUX_DEBUG_INFO}, -Wl,--build-id")
+endif()
+
+# macOS Release builds carry debug information for crash reports: -g1 keeps function names, line tables and named
+# inlined entries; Mach-O takes no -gz. Packaging collects it with dsymutil into a dSYM archived by the binary's
+# LC_UUID, which the linker always writes, and ships the binary stripped; a crash report is read from that dSYM.
+if(APPLE)
+    set(PREFLIGHT_MACOS_DEBUG_INFO "-g1" CACHE STRING "Debug information flags of macOS Release builds")
+    set(CMAKE_C_FLAGS_RELEASE "${CMAKE_C_FLAGS_RELEASE} ${PREFLIGHT_MACOS_DEBUG_INFO}")
+    set(CMAKE_CXX_FLAGS_RELEASE "${CMAKE_CXX_FLAGS_RELEASE} ${PREFLIGHT_MACOS_DEBUG_INFO}")
+    message(STATUS "preFlight: macOS Release debug information: ${PREFLIGHT_MACOS_DEBUG_INFO}")
 endif()
 
 set(LIBDIR_BIN ${CMAKE_CURRENT_BINARY_DIR}/src)
@@ -597,7 +664,7 @@ endif()
 # l10n
 set(L10N_DIR "${PREFLIGHT_RESOURCES_DIR}/localization")
 add_custom_target(gettext_make_pot
-    COMMAND xgettext --keyword=L --keyword=_L --keyword=_u8L --keyword=L_CONTEXT:1,2c --keyword=_L_PLURAL:1,2 --add-comments=TRN --from-code=UTF-8 --debug --boost
+    COMMAND xgettext --keyword=L --keyword=_L --keyword=_u8L --keyword=L_CONTEXT:1,2c --keyword=_L_PLURAL:1,2 --keyword=_u8L_PLURAL:1,2 --add-comments=TRN --from-code=UTF-8 --debug --boost
         -f "${L10N_DIR}/list.txt"
         -o "${L10N_DIR}/preFlight.pot"
     COMMAND hintsToPot ${PREFLIGHT_RESOURCES_DIR} ${L10N_DIR}
@@ -734,6 +801,33 @@ add_subdirectory(src)
 if (PREFLIGHT_BUILD_TESTS)
     add_subdirectory(tests/unit)
 endif ()
+
+# Only an image that contains the engine may link luminary. Under the Microsoft toolchain luminary is
+# an object library, and a target that links it directly takes a copy of every engine object. Every
+# other target that compiles against the engine links luminary_api. The check runs on every platform
+# so that an edit made on Linux or macOS cannot break the Windows build unseen.
+set(_pf_engine_images preFlight preflight_tests)
+function(preflight_check_engine_links _dir)
+    get_property(_targets DIRECTORY "${_dir}" PROPERTY BUILDSYSTEM_TARGETS)
+    foreach(_t ${_targets})
+        get_target_property(_type ${_t} TYPE)
+        if (NOT _type STREQUAL "INTERFACE_LIBRARY" AND NOT _t IN_LIST _pf_engine_images)
+            get_target_property(_links ${_t} LINK_LIBRARIES)
+            if (_links AND "luminary" IN_LIST _links)
+                message(FATAL_ERROR "The target ${_t} links luminary. Under the Microsoft toolchain luminary is an "
+                                    "object library, and a target that links it directly takes a copy of every "
+                                    "engine object. Link luminary_api instead. If ${_t} is an image that must "
+                                    "contain the engine, add it to _pf_engine_images in the root CMakeLists.txt.")
+            endif ()
+        endif ()
+    endforeach()
+    get_property(_subdirs DIRECTORY "${_dir}" PROPERTY SUBDIRECTORIES)
+    foreach(_s ${_subdirs})
+        preflight_check_engine_links("${_s}")
+    endforeach()
+endfunction()
+preflight_check_engine_links("${CMAKE_CURRENT_SOURCE_DIR}")
+
 set_property(DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR} PROPERTY VS_STARTUP_PROJECT preFlight_app_console)
 
 add_dependencies(gettext_make_pot hintsToPot)

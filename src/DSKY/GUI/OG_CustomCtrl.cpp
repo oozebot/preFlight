@@ -11,6 +11,7 @@
 #include "MsgDialog.hpp"
 #include "Widgets/UIColors.hpp"
 #include "luminary/presets/app_config/AppConfig.hpp"
+#include "luminary/core/diagnostics/DebugCounters.hpp"
 
 #include <wx/utils.h>
 #include <boost/algorithm/string/split.hpp>
@@ -650,7 +651,8 @@ void OG_CustomCtrl::CtrlLine::render(wxDC &dc, wxCoord v_pos)
     const bool suppress_hyperlinks = get_app_config()->get_bool("suppress_hyperlinks");
     if (draw_just_act_buttons)
     {
-        if (field)
+        // A field whose undo buttons are not made yet has no bitmaps to draw
+        if (field && field->has_undo_ui())
         {
             const wxPoint pos = draw_act_bmps(dc, wxPoint(h_pos, v_pos), field->undo_to_sys_bitmap(),
                                               field->undo_bitmap(), field->blink());
@@ -658,6 +660,8 @@ void OG_CustomCtrl::CtrlLine::render(wxDC &dc, wxCoord v_pos)
             if (field->has_edit_ui())
                 draw_edit_bmp(dc, pos, field->edit_bitmap());
         }
+        else if (field)
+            DBG_COUNT_LOAD("OG_LINE_UNDO_UI_MISSING");
         return;
     }
 

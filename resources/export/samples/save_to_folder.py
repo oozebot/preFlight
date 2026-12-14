@@ -1,3 +1,7 @@
+#/|/ Copyright (c) preFlight 2025+ oozeBot, LLC
+#/|/
+#/|/ Released under AGPLv3 or higher
+#/|/
 """
 Save to Folder - preFlight Export to Script sample
 
@@ -18,5 +22,6 @@ def export(gcode):
     os.makedirs(OUTPUT_FOLDER, exist_ok=True)
     path = os.path.join(OUTPUT_FOLDER, gcode.filename)
 
-    with open(path, 'w', encoding='utf-8') as f:
+    # newline='' writes the lines as they are; without it Windows turns every line end into CR LF
+    with open(path, 'w', encoding='utf-8', newline='') as f:
         f.writelines(gcode.data)

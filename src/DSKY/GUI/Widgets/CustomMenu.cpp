@@ -4,11 +4,14 @@
 ///|/
 #include "CustomMenu.hpp"
 #include "CustomMenuBar.hpp"
+#include "CustomMenuChain.hpp"
 #include "UIColors.hpp"
 #include "../GUI_App.hpp"
+#include "luminary/core/diagnostics/DebugCounters.hpp"
 
 #include <wx/dcbuffer.h>
 #include <wx/display.h>
+#include <wx/utils.h>
 
 #ifdef _WIN32
 #include <windows.h>
@@ -65,6 +68,22 @@ CustomMenuItem::CustomMenuItem(int id, const wxString &label, std::shared_ptr<Cu
     parseLabel(label);
 }
 
+wxString CustomMenuItem::SourceLabel(const wxMenuItem &item)
+{
+    if (!item.IsSubMenu())
+        return item.GetItemLabel();
+    // Stripping the menu codes turns && into one &, which the item would then take for an accelerator's mark and not
+    // draw. Each && is set aside as a character no label holds while the label is stripped, and then put back, so the
+    // item draws it as one &. A label with no && is stripped as it always was.
+    const wxString aside = wxString(wxUniChar(0x0001));
+    const wxString doubled = wxString(L"&&");
+    wxString label = item.GetItemLabel();
+    label.Replace(doubled, aside);
+    label = wxMenuItem::GetLabelText(label);
+    label.Replace(aside, doubled);
+    return label;
+}
+
 void CustomMenuItem::parseLabel(const wxString &labelText)
 {
     label = labelText;
@@ -74,6 +93,8 @@ void CustomMenuItem::parseLabel(const wxString &labelText)
     if (tabPos != wxNOT_FOUND)
     {
         shortcut = label.Mid(tabPos + 1);
+        // A non-breaking space after the tab keeps the text from becoming an accelerator and is not drawn
+        shortcut.Replace(wxString(L"\u00A0"), wxString());
         displayLabel = label.Left(tabPos);
     }
     else
@@ -81,15 +102,26 @@ void CustomMenuItem::parseLabel(const wxString &labelText)
         displayLabel = label;
     }
 
-    // Find accelerator key (character after &)
-    int ampPos = displayLabel.Find('&');
-    if (ampPos != wxNOT_FOUND && ampPos + 1 < (int) displayLabel.Length())
+    // A single & marks the next character as the accelerator (the first one counts) and is not drawn; && is one & of
+    // the text and no accelerator, as the native menus read it
+    wxString drawn;
+    for (size_t i = 0; i < displayLabel.Length(); ++i)
     {
-        accelerator = wxToupper(displayLabel[ampPos + 1]);
+        const wxUniChar c = displayLabel[i];
+        if (c != '&')
+        {
+            drawn += c;
+            continue;
+        }
+        if (i + 1 < displayLabel.Length() && displayLabel[i + 1] == '&')
+        {
+            drawn += c;
+            ++i;
+        }
+        else if (i + 1 < displayLabel.Length() && accelerator == 0)
+            accelerator = wxToupper(displayLabel[i + 1]);
     }
-
-    // Remove & from display label
-    displayLabel.Replace("&", "");
+    displayLabel = drawn;
 }
 
 // ============================================================================
@@ -113,9 +145,15 @@ static void HandleSubmenuTimerCallback(CustomMenu *menu, int itemIndex);
 
 namespace
 {
+// Whether the timer exists: false before its first use and again once it is destroyed at exit
+bool s_submenuTimerAlive = false;
+
 class SubmenuTimer : public wxTimer
 {
 public:
+    SubmenuTimer() { s_submenuTimerAlive = true; }
+    ~SubmenuTimer() override { s_submenuTimerAlive = false; }
+
     void SetTarget(CustomMenu *menu, int itemIndex)
     {
         m_menu = menu;
@@ -127,6 +165,9 @@ public:
         m_menu = nullptr;
         m_itemIndex = -1;
     }
+
+    // The menu the pending fire acts on, or null when nothing is pending
+    CustomMenu *Target() const { return m_menu; }
 
     void Notify() override
     {
@@ -163,6 +204,8 @@ SubmenuTimer *GetSubmenuTimer()
 
 CustomMenuMouseFilter *CustomMenuMouseFilter::s_instance = nullptr;
 int CustomMenuMouseFilter::s_refCount = 0;
+wxWindow *CustomMenuMouseFilter::s_escapePopup = nullptr;
+std::function<void()> CustomMenuMouseFilter::s_escapeClose;
 
 void CustomMenuMouseFilter::Install()
 {
@@ -188,9 +231,252 @@ void CustomMenuMouseFilter::Uninstall()
     }
 }
 
+void CustomMenuMouseFilter::RegisterEscapePopup(wxWindow *popup, std::function<void()> close)
+{
+    if (popup == nullptr)
+        return;
+    if (s_escapePopup == popup)
+    {
+        s_escapeClose = std::move(close);
+        return;
+    }
+    if (s_escapePopup != nullptr)
+        UnregisterEscapePopup(s_escapePopup);
+    s_escapePopup = popup;
+    s_escapeClose = std::move(close);
+    Install();
+}
+
+void CustomMenuMouseFilter::UnregisterEscapePopup(wxWindow *popup)
+{
+    if (popup == nullptr || popup != s_escapePopup)
+        return;
+    s_escapePopup = nullptr;
+    s_escapeClose = nullptr;
+    Uninstall();
+}
+
+bool CustomMenuMouseFilter::CloseShownPopupOnEscape()
+{
+    if (CustomMenu::CloseActiveMenuOnEscape())
+        return true;
+    if (s_escapePopup == nullptr || !s_escapePopup->IsShown() || !s_escapeClose)
+        return false;
+    // A copy: closing the popup unregisters it, which clears s_escapeClose
+    const std::function<void()> close = s_escapeClose;
+    close();
+    DBG_COUNT_LOAD("GUI_COMBO_LIST_CLOSED_BY_ESCAPE");
+    return true;
+}
+
+int CustomMenuMouseFilter::FilterMenuKeyPress(const wxKeyEvent &key)
+{
+    const int code = key.GetKeyCode();
+    const std::shared_ptr<CustomMenu> active = CustomMenu::s_activeContextMenu.lock();
+    if (active == nullptr || !active->IsShown() || active->m_keysPassThrough)
+    {
+        // A press the menu does not take: its release is not the menu's either
+        m_keysTaken.erase(code);
+        return Event_Skip;
+    }
+
+    const bool modifier_alone = code == WXK_SHIFT || code == WXK_CONTROL || code == WXK_RAW_CONTROL ||
+                                code == WXK_ALT || code == WXK_WINDOWS_LEFT || code == WXK_WINDOWS_RIGHT ||
+                                code == WXK_CAPITAL || code == WXK_NUMLOCK || code == WXK_SCROLL;
+#ifdef __WXOSX__
+    // Option alone leaves a menu open there, as it does a native one
+    const bool alt_alone = false;
+#else
+    const bool alt_alone = code == WXK_ALT;
+#endif
+    const bool menu_key = code == WXK_WINDOWS_MENU || code == WXK_MENU;
+    const bool shortcut = !modifier_alone && (key.GetModifiers() & ~wxMOD_SHIFT) != 0;
+    if (alt_alone || menu_key || shortcut)
+    {
+        // The menu closes as Escape closes it and the key goes on, as if no menu had been open: a shortcut, a close of
+        // the window, the menu key's own menu. Closing uninstalls this filter, which the event still goes on from, so
+        // it stays installed until the event is done.
+        m_keysTaken.erase(code);
+        Install();
+        active->CloseAllSubmenus();
+        active->DismissWithNotify();
+        DBG_COUNT_LOAD("GUI_MENU_CLOSED_BY_SHORTCUT");
+        wxTheApp->CallAfter([]() { CustomMenuMouseFilter::Uninstall(); });
+        return Event_Skip;
+    }
+
+    // The menu takes the press; an auto-repeat's release belongs to the first press
+    if (!key.IsAutoRepeat())
+        m_keysTaken.insert(code);
+
+    // The key acts in the deepest open submenu, as the pointer's last menu does
+    std::shared_ptr<CustomMenu> target = active;
+    while (target->m_openSubmenu && target->m_openSubmenu->IsShown())
+        target = target->m_openSubmenu;
+
+    bool accelerator = false;
+    if (code >= 'A' && code <= 'Z')
+    {
+        for (const CustomMenuItem &item : target->m_items)
+        {
+            if (item.accelerator == code && item.enabled && !item.isSeparator)
+            {
+                accelerator = true;
+                break;
+            }
+        }
+    }
+
+    // The numeric keypad's arrows (Num Lock off) navigate as the arrow keys do
+    int arrow = code;
+    if (code == WXK_NUMPAD_UP)
+        arrow = WXK_UP;
+    else if (code == WXK_NUMPAD_DOWN)
+        arrow = WXK_DOWN;
+    else if (code == WXK_NUMPAD_LEFT)
+        arrow = WXK_LEFT;
+    else if (code == WXK_NUMPAD_RIGHT)
+        arrow = WXK_RIGHT;
+    if (arrow == WXK_UP || arrow == WXK_DOWN || arrow == WXK_LEFT || arrow == WXK_RIGHT)
+    {
+        // Moves the mark or opens or closes a submenu. Closing or opening a submenu may close the hierarchy and
+        // uninstall this filter, so no member is touched after it.
+        wxKeyEvent routed(wxEVT_KEY_DOWN, key);
+        routed.m_keyCode = arrow;
+        routed.SetEventObject(target.get());
+        target->OnKeyDown(routed);
+        return Event_Processed;
+    }
+    if (code == WXK_RETURN || code == WXK_NUMPAD_ENTER || accelerator)
+    {
+        // An item's action runs once this key event is done: it may show a modal dialog, and on Windows the char
+        // hook runs inside the keyboard hook
+        const std::weak_ptr<CustomMenu> weak_target = target;
+        wxTheApp->CallAfter([weak_target, code]() { DeliverMenuKey(weak_target, code); });
+        return Event_Processed;
+    }
+
+    // Letters with no item of theirs, digits, Delete, Backspace, Space, Tab, function keys, Shift or Ctrl alone and the
+    // rest do nothing while the menu is open
+    DBG_COUNT_LOAD("GUI_MENU_KEY_SWALLOWED");
+    return Event_Processed;
+}
+
+void CustomMenuMouseFilter::DeliverMenuKey(const std::weak_ptr<CustomMenu> &target, int code)
+{
+    // The menu may have closed since the press
+    const std::shared_ptr<CustomMenu> menu = target.lock();
+    if (menu == nullptr || !menu->IsShown())
+        return;
+    wxKeyEvent routed(wxEVT_KEY_DOWN);
+    routed.m_keyCode = code;
+    routed.SetEventObject(menu.get());
+    menu->OnKeyDown(routed);
+}
+
+int CustomMenuMouseFilter::FilterMenuKeyFollowUp(const wxKeyEvent &key, wxEventType type)
+{
+    // The release of a press the menu took is consumed, wherever the menu is now, so nothing behind it sees a release
+    // without its press
+    if (type == wxEVT_KEY_UP)
+        return m_keysTaken.erase(key.GetKeyCode()) > 0 ? Event_Processed : Event_Skip;
+
+    // A character whose press reached the filter at no earlier stage (an input method's text) is consumed while the
+    // menu owns the keyboard
+    const std::shared_ptr<CustomMenu> active = CustomMenu::s_activeContextMenu.lock();
+    if (active == nullptr || !active->IsShown() || active->m_keysPassThrough ||
+        (key.GetModifiers() & ~wxMOD_SHIFT) != 0)
+        return Event_Skip;
+    DBG_COUNT_LOAD("GUI_MENU_KEY_SWALLOWED");
+    return Event_Processed;
+}
+
 int CustomMenuMouseFilter::FilterEvent(wxEvent &event)
 {
     wxEventType type = event.GetEventType();
+#ifdef __WXGTK__
+    // The shown menu's pointer grab hands a press on another window of the application to the menu, and wx then
+    // closes the menu with a focus loss before the press reaches this filter. The anchor's own press within its grace
+    // leaves the menu open, as on the other platforms. An open submenu holds the grab, so wx closes that submenu
+    // alone: a press outside the whole hierarchy closes the root with its submenus and its notification, as a press
+    // outside that reaches this filter does, while a press on a parent menu closes the submenu alone. Every other
+    // focus loss goes on.
+    if (type == wxEVT_KILL_FOCUS)
+    {
+        const std::shared_ptr<CustomMenu> activeMenu = CustomMenu::s_activeContextMenu.lock();
+        const CustomMenu *lost = dynamic_cast<const CustomMenu *>(event.GetEventObject());
+        bool in_hierarchy = false;
+        for (const CustomMenu *menu = lost; activeMenu != nullptr && menu != nullptr; menu = menu->m_parentMenu)
+        {
+            if (menu == activeMenu.get())
+            {
+                in_hierarchy = true;
+                break;
+            }
+        }
+        if (!in_hierarchy || !activeMenu->IsShown())
+            return Event_Skip;
+        const wxPoint screenPt = wxGetMousePosition();
+        if (wxGetMouseState().LeftIsDown() && activeMenu->IsAnchorPressInGrace(screenPt))
+        {
+            if (activeMenu->m_anchorPressIgnored)
+                activeMenu->m_anchorPressIgnored();
+            return Event_Processed;
+        }
+        if (lost != activeMenu.get() && !CustomMenu::ActiveMenuContainsPoint(screenPt))
+        {
+            // Closing uninstalls this filter, which the event still goes on from, so it stays installed until then.
+            // The root's dismissal records a left press on its anchor.
+            Install();
+            activeMenu->CloseAllSubmenus();
+            activeMenu->DismissWithNotify();
+            DBG_COUNT_LOAD("GUI_MENU_CLOSED_BY_OUTSIDE_PRESS");
+            wxTheApp->CallAfter([]() { CustomMenuMouseFilter::Uninstall(); });
+            return Event_Processed;
+        }
+        return Event_Skip;
+    }
+#endif
+#ifdef __WXOSX__
+    // A menu bar command, which is how a key equivalent such as Cmd+S arrives (no key event reaches this filter), closes
+    // the shown menu and goes on. A drawn menu's own item hides its menu before it sends a command, from no menu bar.
+    if (type == wxEVT_MENU)
+    {
+        const std::shared_ptr<CustomMenu> active = CustomMenu::s_activeContextMenu.lock();
+        const wxMenu *source = dynamic_cast<const wxMenu *>(event.GetEventObject());
+        if (active != nullptr && active->IsShown() && source != nullptr && source->GetMenuBar() != nullptr)
+        {
+            // Closing uninstalls this filter, which the event still goes on from, so it stays installed until then
+            Install();
+            active->CloseAllSubmenus();
+            active->DismissWithNotify();
+            DBG_COUNT_LOAD("GUI_MENU_CLOSED_BY_SHORTCUT");
+            wxTheApp->CallAfter([]() { CustomMenuMouseFilter::Uninstall(); });
+        }
+        return Event_Skip;
+    }
+#endif
+    // Escape with no modifier or with Shift only closes the shown menu, or else the shown combo list, and is consumed,
+    // so neither the focused control nor a dialog or page under the popup sees it (a dialog closes on Escape whatever
+    // the modifiers). Escape with Ctrl, Alt or Cmd is a shortcut. The filter sees the char hook first, before any
+    // handler; a consumed char hook is followed by no key down on any platform. A key down is acted on for a press
+    // that sent no char hook (Windows sends none while a window has the mouse capture) and for the key event the
+    // combo list passes on from GTK. Closing may uninstall this filter, so no member is touched after it.
+    // Any other press goes to the shown menu's keyboard handling at the same first stage, and so do the character and
+    // the release that follow a press it did not consume.
+    if (type == wxEVT_CHAR_HOOK || type == wxEVT_KEY_DOWN)
+    {
+        const wxKeyEvent *key = dynamic_cast<const wxKeyEvent *>(&event);
+        if (key != nullptr && key->GetKeyCode() == WXK_ESCAPE && (key->GetModifiers() & ~wxMOD_SHIFT) == wxMOD_NONE &&
+            CloseShownPopupOnEscape())
+            return Event_Processed;
+        return key != nullptr ? FilterMenuKeyPress(*key) : Event_Skip;
+    }
+    if (type == wxEVT_CHAR || type == wxEVT_KEY_UP)
+    {
+        const wxKeyEvent *key = dynamic_cast<const wxKeyEvent *>(&event);
+        return key != nullptr ? FilterMenuKeyFollowUp(*key, type) : Event_Skip;
+    }
     // A menu item acts on the release, as a native menu's does: the press only marks it, so the menu
     // never closes while the button is still held over whatever lies under it (a held button there
     // drags the 3D view's camera, and a release there clicks a sidebar section header)
@@ -208,11 +494,34 @@ int CustomMenuMouseFilter::FilterEvent(wxEvent &event)
         // The release of a press the menu took belongs to the menu, wherever it lands
         return pressed_in_menu ? Event_Processed : Event_Skip;
     }
-    // Only handle left mouse button down events for menu interaction
-    if (type != wxEVT_LEFT_DOWN && type != wxEVT_RIGHT_DOWN && type != wxEVT_MIDDLE_DOWN)
+    // Only presses act on a menu. The second press of a double-click arrives as a double-click event instead of a
+    // press and is a press like any other.
+    const bool double_click = type == wxEVT_LEFT_DCLICK || type == wxEVT_RIGHT_DCLICK || type == wxEVT_MIDDLE_DCLICK;
+    if (type != wxEVT_LEFT_DOWN && type != wxEVT_RIGHT_DOWN && type != wxEVT_MIDDLE_DOWN && !double_click)
     {
         return Event_Skip; // Let other handlers process
     }
+    const bool left_press = type == wxEVT_LEFT_DOWN || type == wxEVT_LEFT_DCLICK;
+
+    // Get mouse position in screen coordinates
+    wxMouseEvent *mouseEvt = dynamic_cast<wxMouseEvent *>(&event);
+    if (!mouseEvt)
+    {
+        return Event_Skip;
+    }
+
+    // wxGTK sends one physical press both as a press and as a double-click when it cannot see the double-click
+    // coming; both carry the press's time stamp, and the press was already acted on
+    const long press_stamp = mouseEvt->GetTimestamp();
+    const int press_button = mouseEvt->GetButton();
+    if (double_click && press_stamp != 0 && press_stamp == m_lastPressStamp && press_button == m_lastPressButton)
+    {
+        DBG_COUNT_LOAD("GUI_MENU_DUPLICATE_PRESS_IGNORED");
+        return Event_Skip;
+    }
+    m_lastPressStamp = press_stamp;
+    m_lastPressButton = press_button;
+
     // A new press: a release that never came (let go outside the application) is not waited for
     m_left_pressed_in_menu = false;
 
@@ -223,40 +532,59 @@ int CustomMenuMouseFilter::FilterEvent(wxEvent &event)
         return Event_Skip;
     }
 
-    // Get mouse position in screen coordinates
-    wxMouseEvent *mouseEvt = dynamic_cast<wxMouseEvent *>(&event);
-    if (!mouseEvt)
-    {
-        return Event_Skip;
-    }
-
     wxPoint screenPt = wxGetMousePosition();
 
     // Check if click is inside the menu hierarchy
     if (!CustomMenu::ActiveMenuContainsPoint(screenPt))
     {
+        // A left press on the menu's anchor within its grace leaves the menu open and goes on to the anchor.
+        // The filter acts on each press once, so the notification runs once per press.
+        if (left_press && activeMenu->IsAnchorPressInGrace(screenPt))
+        {
+            if (activeMenu->m_anchorPressIgnored)
+                activeMenu->m_anchorPressIgnored();
+            return Event_Skip;
+        }
         // Ignore an outside-click within the show grace window. Under seamless /
         // virtualized compositors the press that opened the menu (landing on the menu-bar item,
         // i.e. outside the popup) can reach this filter while the menu is already active and would
         // dismiss it instantly. A real click-outside arrives well after the grace window.
         if (activeMenu->is_in_show_grace())
             return Event_Skip;
-        // Click is outside - dismiss the menu
-        CustomMenu::DismissActiveContextMenu();
-        // Don't consume the event - let the canvas handle it
+        // A left press on the anchor tells it the press closed its menu, so it does not act on the press as well
+        if (left_press)
+            activeMenu->NoteAnchorPressClose(screenPt);
+        // The press outside closes the menu with its submenus and its notification, which the menu's owner and the
+        // menu bar wait for. Closing uninstalls this filter, which the event still goes on from, so it stays
+        // installed until the event is done. The press goes on to the window under it.
+        Install();
+        activeMenu->CloseAllSubmenus();
+        activeMenu->DismissWithNotify();
+        DBG_COUNT_LOAD("GUI_MENU_CLOSED_BY_OUTSIDE_PRESS");
+        wxTheApp->CallAfter([]() { CustomMenuMouseFilter::Uninstall(); });
         return Event_Skip;
     }
 
     // Click is inside menu hierarchy - handle it directly since popup doesn't receive mouse events
-    if (type == wxEVT_LEFT_DOWN)
+    if (left_press)
     {
         // The press marks the item under it (a submenu item opens its submenu at once); the release
         // acts on it
         CustomMenu::HandleClickInMenuHierarchy(screenPt, false);
         m_left_pressed_in_menu = true;
+#ifdef __WXOSX__
+        // A press makes the clicked panel the key window before it reaches this filter, and no view in it takes keys
+        if (activeMenu->IsShown())
+            activeMenu->RaiseRootOwner();
+#endif
         // Return Event_Processed to prevent wxPopupTransientWindow from dismissing submenus
         return Event_Processed;
     }
+#ifdef __WXOSX__
+    // A right or middle press inside the menu makes its panel the key window too
+    if (activeMenu->IsShown())
+        activeMenu->RaiseRootOwner();
+#endif
 
     return Event_Skip;
 }
@@ -281,6 +609,19 @@ void CustomMenu::DismissActiveContextMenu()
         activeMenu->Dismiss();
     }
     s_activeContextMenu.reset();
+}
+
+bool CustomMenu::CloseActiveMenuOnEscape()
+{
+    const std::shared_ptr<CustomMenu> active = s_activeContextMenu.lock();
+    if (active == nullptr || !active->IsShown())
+        return false;
+    // The whole hierarchy closes, submenus first. DismissAndNotify() runs OnDismiss(): the dismiss callback, the menu
+    // bar's notification, the mouse filter's release and the release of a menu kept alive by KeepAliveUntilDismissed()
+    active->CloseAllSubmenus();
+    active->DismissAndNotify();
+    DBG_COUNT_LOAD("GUI_MENU_CLOSED_BY_ESCAPE");
+    return true;
 }
 
 void CustomMenu::SetAsActiveContextMenu()
@@ -385,26 +726,21 @@ void CustomMenu::HandleClickInMenuHierarchy(const wxPoint &screenPt, bool releas
         return;
     }
 
-    // Find which menu in the hierarchy contains the point
-    CustomMenu *targetMenu = nullptr;
-    CustomMenu *current = activeMenu.get();
-
-    while (current)
+    // The open menus of the chain and their rectangles on the screen, outermost first
+    std::vector<CustomMenu *> chain;
+    std::vector<MenuRect> rects;
+    for (CustomMenu *current = activeMenu.get(); current != nullptr; current = current->m_openSubmenu.get())
     {
-        wxRect menuRect = current->GetScreenRect();
-        if (menuRect.Contains(screenPt))
-        {
-            targetMenu = current;
-            break;
-        }
-        // Check the open submenu
-        current = current->m_openSubmenu.get();
+        const wxRect menuRect = current->GetScreenRect();
+        chain.push_back(current);
+        rects.push_back({menuRect.x, menuRect.y, menuRect.width, menuRect.height});
     }
-
-    if (!targetMenu)
+    const int taker = menu_chain_at(rects, screenPt.x, screenPt.y);
+    if (taker < 0)
     {
         return;
     }
+    CustomMenu *targetMenu = chain[taker];
 
     // Convert screen point to local coordinates for hit testing
     wxPoint localPt = targetMenu->ScreenToClient(screenPt);
@@ -436,6 +772,45 @@ void CustomMenu::HandleClickInMenuHierarchy(const wxPoint &screenPt, bool releas
     }
 }
 
+#ifdef PREFLIGHT_TEST_HOOKS
+std::vector<CustomMenu::DrawnMenu> CustomMenu::DrawnChain() const
+{
+    std::vector<DrawnMenu> chain;
+    // A menu is created when it first opens, and wx reports a window not yet created as shown
+    for (const CustomMenu *menu = this; menu != nullptr && menu->GetHandle() != nullptr && menu->IsShown();
+         menu = menu->m_openSubmenu.get())
+    {
+        DrawnMenu drawn;
+        drawn.rect = menu->GetScreenRect();
+        for (int i = 0; i < (int) menu->m_items.size(); ++i)
+        {
+            const CustomMenuItem &item = menu->m_items[i];
+            if (item.isSeparator)
+                continue;
+            if (i == menu->m_hoverIndex)
+                drawn.marked = (int) drawn.items.size();
+            wxRect rect = menu->GetItemRect(i);
+            rect.SetPosition(menu->ClientToScreen(rect.GetPosition()));
+            drawn.items.push_back({item.displayLabel, rect, item.submenu != nullptr});
+        }
+        chain.push_back(std::move(drawn));
+    }
+    return chain;
+}
+#endif
+
+#ifdef __WXOSX__
+void CustomMenu::RaiseRootOwner()
+{
+    CustomMenu *root = this;
+    while (root->m_parentMenu)
+        root = root->m_parentMenu;
+    wxWindow *owner = root->GetParent() ? wxGetTopLevelParent(root->GetParent()) : nullptr;
+    if (owner != nullptr && dynamic_cast<wxPopupWindow *>(owner) == nullptr)
+        owner->Raise();
+}
+#endif
+
 CustomMenu::CustomMenu()
 {
     // Nothing to initialize - static timer is used
@@ -448,6 +823,18 @@ CustomMenu::CustomMenu(wxWindow *parent)
 
 CustomMenu::~CustomMenu()
 {
+#ifdef __WXGTK__
+    // The GLib callback holds this menu's address, so its source ends before the menu does
+    StopPointerPoll();
+#endif
+    // The submenu timer holds a menu's address too. Every menu, a submenu included, stops it here when it is the
+    // target. A menu freed before the timer is made or after it is gone leaves it alone.
+    if (s_submenuTimerAlive && GetSubmenuTimer()->Target() == this)
+    {
+        GetSubmenuTimer()->Stop();
+        GetSubmenuTimer()->ClearTarget();
+        DBG_COUNT_LOAD("GUI_MENU_TIMER_STOPPED_ON_DESTROY");
+    }
     // Do not call m_selfRef.reset() here.
     // If we're being deleted via wxWidgets (delete), calling reset() would cause
     // the shared_ptr to try to delete us again. Let the member be destroyed normally.
@@ -799,6 +1186,10 @@ void CustomMenu::ShowAt(const wxPoint &pos, wxWindow *parent)
             Create(parent);
     }
 
+    // A menu shown again starts with no mark: an item picked by its letter or by Enter leaves the menu without the
+    // dismissal that clears it
+    m_hoverIndex = -1;
+
     // Set the position before the size, to establish the DPI context
     // Under Per-Monitor v2 DPI awareness, the popup's DPI context is determined
     // by its position on screen. Calculating size before positioning can result
@@ -836,6 +1227,8 @@ void CustomMenu::ShowAt(const wxPoint &pos, wxWindow *parent)
     }
 
     SetPosition(finalPos);
+    // Each show is notified once on its dismissal; a menu bar menu and a submenu are shown again and again
+    m_dismissNotified = false;
 #ifdef __APPLE__
     // On macOS, wxPopupTransientWindow::Popup() installs Cocoa event
     // tracking that steals focus and doesn't release it on dismiss, blocking
@@ -843,11 +1236,42 @@ void CustomMenu::ShowAt(const wxPoint &pos, wxWindow *parent)
     // our CustomMenuMouseFilter handles click-outside-to-dismiss.
     Show(true);
     Raise();
+    // Showing makes the panel the key window, and no view in it takes keys: the window the menu was opened in takes
+    // the keyboard back, so its focused control keeps its typing and Escape reaches the key filter. The panel stays
+    // above it at its popup level. A submenu does the same for the window of its root menu.
+    if (IsShown())
+        RaiseRootOwner();
 #else
     Popup();
 #endif
 
 #ifdef __WXGTK__
+    // Popup() takes GTK's grab in the window group of the window the menu was opened in, and GTK then hands that
+    // window's keys to the menu, where no wx window receives them, and ignores a close of that window. In a window
+    // group of its own the menu keeps its grab for its own events, and the owner window's keys reach the owner's
+    // focused control and the key filter, and its close is delivered. A submenu gets a group of its own too.
+    if (IsShown())
+    {
+        GtkWidget *popup = static_cast<GtkWidget *>(GetHandle());
+        bool alone = false;
+        if (popup != nullptr && GTK_IS_WINDOW(popup) && gtk_window_has_group(GTK_WINDOW(popup)))
+        {
+            // A submenu joins its parent's group when it is created on it; only a group holding this menu alone is
+            // its own
+            GList *windows = gtk_window_group_list_windows(gtk_window_get_group(GTK_WINDOW(popup)));
+            alone = windows != nullptr && windows->next == nullptr && windows->data == popup;
+            g_list_free(windows);
+        }
+        if (popup != nullptr && GTK_IS_WINDOW(popup) && !alone)
+        {
+            gtk_grab_remove(popup);
+            GtkWindowGroup *group = gtk_window_group_new();
+            gtk_window_group_add_window(group, GTK_WINDOW(popup));
+            g_object_unref(group);
+            gtk_grab_add(popup);
+        }
+    }
+
     // On Linux/GTK3, clip the popup to a rounded rect using a cairo region.
     // Must be applied after Popup() because the GDK window isn't realized until then.
     // Skip when corner radius is 0 (labwc) since shape clipping won't work anyway.
@@ -889,6 +1313,13 @@ void CustomMenu::ShowAt(const wxPoint &pos, wxWindow *parent)
         SetAsActiveContextMenu();
         // Install mouse filter to catch clicks outside menu
         CustomMenuMouseFilter::Install();
+#ifdef __WXGTK__
+        // The pointer where the menu opened counts as seen, so the poll acts only once it moves
+        m_pointerPolledAt = wxGetMousePosition();
+        m_pointerPolledMenu = this;
+        StopPointerPoll();
+        m_pointerPollSource = g_timeout_add(POINTER_POLL_MS, &CustomMenu::PollPointerSource, this);
+#endif
     }
 
     // Mark the show time so spurious dismiss triggers fired by the act of opening (seamless /
@@ -896,6 +1327,62 @@ void CustomMenu::ShowAt(const wxPoint &pos, wxWindow *parent)
     // during a short grace window. See is_in_show_grace().
     m_shown_at = std::chrono::steady_clock::now();
 }
+
+void CustomMenu::SetAnchor(wxWindow *anchor, int grace_ms, std::function<void()> on_press_ignored)
+{
+    m_anchor = anchor;
+    m_anchorGraceMs = grace_ms;
+    m_anchorPressIgnored = std::move(on_press_ignored);
+}
+
+bool CustomMenu::IsAnchorPressInGrace(const wxPoint &screenPt) const
+{
+    wxWindow *anchor = m_anchor.get();
+    if (anchor == nullptr || m_anchorGraceMs <= 0 || !IsShown() || !anchor->IsShownOnScreen())
+        return false;
+    if (std::chrono::steady_clock::now() - m_shown_at >= std::chrono::milliseconds(m_anchorGraceMs))
+        return false;
+    // The anchor's rectangle at the time of the press
+    return anchor->GetScreenRect().Contains(screenPt);
+}
+
+const wxWindow *CustomMenu::s_anchorPressClosedAnchor = nullptr;
+std::chrono::steady_clock::time_point CustomMenu::s_anchorPressClosedAt{};
+
+void CustomMenu::NoteAnchorPressClose(const wxPoint &screenPt) const
+{
+    wxWindow *anchor = m_anchor.get();
+    if (anchor == nullptr || !anchor->IsShownOnScreen() || !anchor->GetScreenRect().Contains(screenPt))
+        return;
+    s_anchorPressClosedAnchor = anchor;
+    s_anchorPressClosedAt = std::chrono::steady_clock::now();
+}
+
+bool CustomMenu::TakeAnchorPressClose(const wxWindow *anchor)
+{
+    if (anchor == nullptr || anchor != s_anchorPressClosedAnchor)
+        return false;
+    s_anchorPressClosedAnchor = nullptr;
+    return std::chrono::steady_clock::now() - s_anchorPressClosedAt < std::chrono::milliseconds(ANCHOR_PRESS_CLOSE_MS);
+}
+
+#ifdef __WXMSW__
+void CustomMenu::MSWDismissUnfocusedPopup()
+{
+    // Called for a button press or a focus change in another window, before that window handles the message: a
+    // held left button over the anchor within the grace is the anchor's press (and any focus change it causes)
+    if (wxGetMouseState().LeftIsDown() && IsAnchorPressInGrace(wxGetMousePosition()))
+        return;
+    const bool was_shown = IsShown();
+    wxPopupTransientWindow::MSWDismissUnfocusedPopup();
+    // A press of the primary button on the anchor that closed the menu tells the anchor so. The key state of the
+    // message being handled holds the press even when the button is already up. With the buttons swapped the primary
+    // button is the right one.
+    const int primary = ::GetSystemMetrics(SM_SWAPBUTTON) ? VK_RBUTTON : VK_LBUTTON;
+    if (was_shown && !IsShown() && (::GetKeyState(primary) & 0x8000) != 0)
+        NoteAnchorPressClose(wxGetMousePosition());
+}
+#endif
 
 bool CustomMenu::is_in_show_grace() const
 {
@@ -958,7 +1445,7 @@ std::shared_ptr<CustomMenu> CustomMenu::FromWxMenu(wxMenu *menu, wxWindow *event
             else if (wxItem->GetBitmap().IsOk())
                 icon = wxBitmapBundle::FromBitmap(wxItem->GetBitmap());
 
-            customMenu->m_items.emplace_back(wxItem->GetId(), wxItem->GetItemLabelText(), submenu, icon);
+            customMenu->m_items.emplace_back(wxItem->GetId(), CustomMenuItem::SourceLabel(*wxItem), submenu, icon);
             customMenu->m_items.back().enabled = wxItem->IsEnabled();
         }
         else
@@ -976,9 +1463,9 @@ std::shared_ptr<CustomMenu> CustomMenu::FromWxMenu(wxMenu *menu, wxWindow *event
             else if (wxItem->GetBitmap().IsOk())
                 icon = wxBitmapBundle::FromBitmap(wxItem->GetBitmap());
 
-            // Use GetItemLabel() to preserve the full label with shortcut
-            customMenu->m_items.emplace_back(wxItem->GetId(), wxItem->GetItemLabel(), icon, wxItem->IsEnabled(),
-                                             wxItem->IsCheckable(), wxItem->IsChecked());
+            // The full label, with its shortcut
+            customMenu->m_items.emplace_back(wxItem->GetId(), CustomMenuItem::SourceLabel(*wxItem), icon,
+                                             wxItem->IsEnabled(), wxItem->IsCheckable(), wxItem->IsChecked());
 
             // Capture menu and menu item ID for callback
             // On Windows, callbacks may be bound to parent menu, not submenu, so try multiple dispatch methods
@@ -1041,6 +1528,11 @@ void CustomMenu::OnDismiss()
         m_parentMenu->m_openSubmenu.reset();
         m_parentMenu->m_submenuItemIndex = -1;
         m_parentMenu->m_submenuClickLock = false;
+#ifdef __WXGTK__
+        // wx closed this submenu alone on a press on its parent, and hiding it ended the pointer grab: the parent
+        // stays open and takes the grab again
+        m_parentMenu->RegrabPointer();
+#endif
     }
 
     CloseSubmenu();
@@ -1050,6 +1542,10 @@ void CustomMenu::OnDismiss()
     // Clear from active context menu if this is the root menu
     if (!m_parentMenu)
     {
+        // wx closes a menu here on a press outside it (on Windows and GTK before the press reaches its window): a
+        // left press on the anchor tells the anchor the press closed its menu
+        if (wxGetMouseState().LeftIsDown())
+            NoteAnchorPressClose(wxGetMousePosition());
         s_activeContextMenu.reset();
         // Uninstall mouse filter
         CustomMenuMouseFilter::Uninstall();
@@ -1100,6 +1596,22 @@ void CustomMenu::NotifyDismissed()
     // Notify parent CustomMenuBarItem that menu was dismissed
     if (wxWindow *parent = GetParent())
     {
+#ifdef __WXGTK__
+        // Hiding the menu ends its pointer grab, and GTK sends the window under the pointer an enter event before a
+        // deferred call runs: on the menu bar entry that opened the menu, that enter opens it again while the bar is
+        // still in menu mode. The bar is told at once; the deferred notification below then finds nothing to do.
+        if (!appShuttingDown)
+        {
+            for (wxWindow *win = parent; win != nullptr; win = win->GetParent())
+            {
+                if (auto *menuBar = dynamic_cast<CustomMenuBar *>(win))
+                {
+                    menuBar->OnMenuDismissed();
+                    break;
+                }
+            }
+        }
+#endif
         if (!appShuttingDown)
         {
             parent->CallAfter(
@@ -1339,6 +1851,111 @@ wxRect CustomMenu::GetItemRect(int index) const
     return wxRect(0, y, width, itemH);
 }
 
+#ifdef __WXGTK__
+int CustomMenu::PollPointerSource(void *menu)
+{
+    auto *self = static_cast<CustomMenu *>(menu);
+    if (self->PollPointer())
+        return G_SOURCE_CONTINUE;
+    // Returning G_SOURCE_REMOVE ends this source, so it is not removed a second time; a poll the menu started since
+    // keeps its own id
+    GSource *current = g_main_current_source();
+    if (current != nullptr && g_source_get_id(current) == self->m_pointerPollSource)
+        self->m_pointerPollSource = 0;
+    return G_SOURCE_REMOVE;
+}
+
+void CustomMenu::StopPointerPoll()
+{
+    if (m_pointerPollSource != 0)
+    {
+        g_source_remove(m_pointerPollSource);
+        m_pointerPollSource = 0;
+    }
+}
+
+void CustomMenu::RegrabPointer()
+{
+    if (!IsShown())
+        return;
+    GtkWidget *widget = static_cast<GtkWidget *>(GetHandle());
+    GdkWindow *window = widget != nullptr ? gtk_widget_get_window(widget) : nullptr;
+    if (window == nullptr)
+        return;
+    GdkDevice *pointer = gdk_seat_get_pointer(gdk_display_get_default_seat(gdk_window_get_display(window)));
+    if (pointer == nullptr)
+        return;
+    // The grab wxPopupTransientWindow::Show takes: events of the application's own windows go to them, every other
+    // press and motion to this menu
+    const GdkEventMask mask = GdkEventMask(GDK_BUTTON_PRESS_MASK | GDK_BUTTON_RELEASE_MASK |
+                                           GDK_POINTER_MOTION_HINT_MASK | GDK_POINTER_MOTION_MASK);
+    G_GNUC_BEGIN_IGNORE_DEPRECATIONS
+    gdk_device_grab(pointer, window, GDK_OWNERSHIP_NONE, TRUE, mask, nullptr, GDK_CURRENT_TIME);
+    G_GNUC_END_IGNORE_DEPRECATIONS
+}
+
+bool CustomMenu::PollPointer()
+{
+    // The poll ends with the menu; a hidden menu touches nothing
+    if (!IsShown())
+        return false;
+    // A held button, an inactive application or a pointer that has not moved since the last tick leaves everything
+    // as it is, so one move acts once
+    if (wxGetMouseState().ButtonIsDown(wxMOUSE_BTN_ANY) || !wxTheApp->IsActive())
+        return true;
+    const wxPoint screenPt = wxGetMousePosition();
+    CustomMenu *deepest = this;
+    while (deepest->m_openSubmenu && deepest->m_openSubmenu->IsShown())
+        deepest = deepest->m_openSubmenu.get();
+    const bool moved = screenPt != m_pointerPolledAt;
+    const bool deepestChanged = deepest != m_pointerPolledMenu;
+    if (!moved && !deepestChanged)
+        return true;
+    m_pointerPolledAt = screenPt;
+    m_pointerPolledMenu = deepest;
+
+    // The deepest open menu holds the grab and gets its own motion. When it has just become the deepest (its submenu
+    // closed), the end of the submenu's grab cleared its mark, so it gets one motion at the pointer.
+    if (deepest->GetScreenRect().Contains(screenPt))
+    {
+        if (deepestChanged)
+        {
+            wxMouseEvent motion(wxEVT_MOTION);
+            motion.SetPosition(deepest->ScreenToClient(screenPt));
+            motion.SetEventObject(deepest);
+            deepest->OnMouseMove(motion);
+        }
+        return true;
+    }
+
+    // Over an open parent menu: that menu gets the motion in its own coordinates, so it marks its item and opens or
+    // closes its submenu as its own motion does
+    for (CustomMenu *ancestor = deepest->m_parentMenu; ancestor != nullptr; ancestor = ancestor->m_parentMenu)
+    {
+        if (ancestor->IsShown() && ancestor->GetScreenRect().Contains(screenPt))
+        {
+            wxMouseEvent motion(wxEVT_MOTION);
+            motion.SetPosition(ancestor->ScreenToClient(screenPt));
+            motion.SetEventObject(ancestor);
+            ancestor->OnMouseMove(motion);
+            return true;
+        }
+    }
+
+    // Over the menu bar that opened this menu: the entry under the pointer opens as entering it does. A menu opened
+    // there replaces this one, whose poll then ends.
+    for (wxWindow *win = GetParent(); win != nullptr; win = win->GetParent())
+    {
+        if (auto *menuBar = dynamic_cast<CustomMenuBar *>(win))
+        {
+            menuBar->OpenMenuAt(screenPt);
+            return IsShown();
+        }
+    }
+    return true;
+}
+#endif
+
 void CustomMenu::OnMouseMove(wxMouseEvent &evt)
 {
     int index = HitTest(evt.GetPosition());
@@ -1464,6 +2081,11 @@ bool CustomMenu::ProcessLeftDown(wxMouseEvent &event)
         }
     }
 
+    // A press on the anchor within its grace keeps the popup open; returning true also keeps the popup's handler
+    // from reposting the press to the window beneath, so the anchor does not act on it either
+    if (IsAnchorPressInGrace(screenPt))
+        return true;
+
     // Click is outside - let the base class dismiss the popup
     return wxPopupTransientWindow::ProcessLeftDown(event);
 }
@@ -1480,6 +2102,13 @@ void CustomMenu::OnMouseLeave(wxMouseEvent & /*evt*/)
 
 void CustomMenu::OnKeyDown(wxKeyEvent &evt)
 {
+    // A hidden menu takes no key, and a key with Ctrl, Alt or Cmd is the application's
+    if (!IsShown() || (evt.GetModifiers() & ~wxMOD_SHIFT) != 0)
+    {
+        evt.Skip();
+        return;
+    }
+
     int keyCode = evt.GetKeyCode();
 
     switch (keyCode)
@@ -1495,7 +2124,8 @@ void CustomMenu::OnKeyDown(wxKeyEvent &evt)
     case WXK_LEFT:
         if (m_parentMenu)
         {
-            Dismiss();
+            // The parent closes this submenu, so it no longer counts it as open and Right opens it again
+            m_parentMenu->CloseSubmenu();
         }
         else if (m_openSubmenu)
         {
@@ -1551,59 +2181,41 @@ void CustomMenu::OnAppActivate(wxActivateEvent &evt)
         // the menu on the very click that opened it. Ignore deactivations within the show grace.
         if (is_in_show_grace())
             return;
-        // App is being deactivated (losing focus) - close this menu
-        Dismiss();
+        // App is being deactivated (losing focus) - close this menu. A root menu closes with its submenus and its
+        // notification, which its owner and the menu bar wait for. A close by wx itself (a focus loss) hides the menu
+        // first, so this runs only when nothing else closed it.
+        if (!m_parentMenu)
+        {
+            CloseAllSubmenus();
+            DismissAndNotify();
+        }
+        else
+        {
+            Dismiss();
+        }
     }
 }
 
 void CustomMenu::SelectItem(int index)
 {
-    // Skip separators
-    if (index < 0)
+    // The mark moves from `index` in the direction of travel to the next item that can be picked, wrapping at
+    // either end: a separator and a disabled item are passed over, as neither draws a mark. With no such item
+    // the mark stays where it is.
+    const int count = (int) m_items.size();
+    const int direction = (index > m_hoverIndex) ? 1 : -1;
+    for (int step = 0; step < count; ++step)
     {
-        // Wrap to last non-separator
-        for (int i = (int) m_items.size() - 1; i >= 0; --i)
+        if (index < 0)
+            index = count - 1;
+        else if (index >= count)
+            index = 0;
+        if (!m_items[index].isSeparator && m_items[index].enabled)
         {
-            if (!m_items[i].isSeparator)
-            {
-                index = i;
-                break;
-            }
-        }
-    }
-    else if (index >= (int) m_items.size())
-    {
-        // Wrap to first non-separator
-        for (int i = 0; i < (int) m_items.size(); ++i)
-        {
-            if (!m_items[i].isSeparator)
-            {
-                index = i;
-                break;
-            }
-        }
-    }
-    else
-    {
-        // Skip over separators
-        int direction = (index > m_hoverIndex) ? 1 : -1;
-        while (index >= 0 && index < (int) m_items.size() && m_items[index].isSeparator)
-        {
-            index += direction;
-        }
-
-        if (index < 0 || index >= (int) m_items.size())
-        {
-            // Wrapped around
-            SelectItem(direction > 0 ? 0 : (int) m_items.size() - 1);
+            m_hoverIndex = index;
+            Refresh();
             return;
         }
-    }
-
-    if (index >= 0 && index < (int) m_items.size())
-    {
-        m_hoverIndex = index;
-        Refresh();
+        index += direction;
     }
 }
 
@@ -1639,6 +2251,12 @@ void CustomMenu::ActivateItem(int index)
     // Keep the root alive across the action and the dismissal below, in case the action
     // spins a nested event loop (e.g. a modal dialog) that would otherwise destroy it mid-call.
     std::shared_ptr<CustomMenu> keepRoot = rootMenu->m_selfRef;
+
+    // A pending submenu open or close holds the address of a menu, and every menu of this chain is freed soon after
+    // the action returns, so the timer is stopped before the action runs
+    if (GetSubmenuTimer()->Target() != nullptr)
+        DBG_COUNT_LOAD("GUI_MENU_TIMER_STOPPED_ON_ACTIVATE");
+    StopSubmenuTimer();
 
     // Close all submenus
     CloseAllSubmenus();
@@ -1691,6 +2309,13 @@ void CustomMenu::OpenSubmenu(int itemIndex)
         return;
     }
 
+    // A greyed item never opens its submenu, whether a key, the pointer or the timer asks
+    if (!item.enabled)
+    {
+        DBG_COUNT_LOAD("GUI_MENU_DISABLED_SUBMENU_REFUSED");
+        return;
+    }
+
     // If same submenu already open, do nothing
     if (m_submenuItemIndex == itemIndex && m_openSubmenu)
     {
@@ -1733,23 +2358,46 @@ void CustomMenu::OpenSubmenu(int itemIndex)
     if (displayIndex == wxNOT_FOUND)
         displayIndex = 0;
 
+    bool openedLeft = false;
     if (displayIndex >= 0 && displayIndex < (int) wxDisplay::GetCount())
     {
         wxDisplay display(displayIndex);
         wxRect screenRect = display.GetClientArea();
 
-        if (screenPos.x + submenuWidth > screenRect.GetRight())
+        // The submenu stands right of the item, or left of this menu with a small gap (scaled), as submenu_place
+        // decides from the side this menu itself stands on. The item is as wide as this menu.
+        wxPoint leftPos = ClientToScreen(wxPoint(0, 0));
+        if (leftPos.x > -10000 && leftPos.x < 100000)
         {
-            // Open to the left instead with a small gap (scaled)
-            wxPoint leftPos = ClientToScreen(wxPoint(0, 0));
-            if (leftPos.x > -10000 && leftPos.x < 100000)
+            const SubmenuPlace place = submenu_place(leftPos.x, itemRect.GetWidth(), submenuWidth, m_scaledSubmenuGap,
+                                                     screenRect.GetLeft(), screenRect.GetRight(), m_openedLeft);
+            if (place.opened_left)
             {
-                screenPos.x = leftPos.x - submenuWidth - m_scaledSubmenuGap;
+                screenPos.x = place.left;
+                openedLeft = true;
             }
         }
     }
+    item.submenu->m_openedLeft = openedLeft;
 
     item.submenu->ShowAt(screenPos, this);
+
+    // A submenu shown over a menu of its own chain had no room on the side it opened on, and covers part of that menu
+    // while it is open
+    if (item.submenu->IsShown())
+    {
+        const wxRect shown = item.submenu->GetScreenRect();
+        const MenuRect shownRect{shown.x, shown.y, shown.width, shown.height};
+        for (const CustomMenu *outer = this; outer != nullptr; outer = outer->m_parentMenu)
+        {
+            const wxRect rect = outer->GetScreenRect();
+            if (menu_rects_meet(shownRect, {rect.x, rect.y, rect.width, rect.height}))
+            {
+                DBG_COUNT_LOAD("GUI_MENU_SUBMENU_OVER_MENU");
+                break;
+            }
+        }
+    }
 
     m_openSubmenu = item.submenu;
     m_submenuItemIndex = itemIndex;
@@ -1764,6 +2412,11 @@ void CustomMenu::CloseSubmenu()
         m_openSubmenu->m_parentMenu = nullptr;
         m_openSubmenu.reset();
         m_submenuItemIndex = -1;
+#ifdef __WXGTK__
+        // Hiding the submenu ended the pointer grab, which a shown menu holds so that a press outside the application
+        // reaches it
+        RegrabPointer();
+#endif
     }
 }
 

@@ -3,6 +3,7 @@
 ///|/ Released under AGPLv3 or higher
 ///|/
 #include "SealedBeads.hpp"
+#include "PoolThreads.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -609,25 +610,10 @@ unsigned parallel_for(size_t count, unsigned threads, std::atomic<bool> &failed,
     };
 
     const size_t helpers = std::min<size_t>(std::max(threads, 1u), count) - (count > 0 ? 1 : 0);
-    std::vector<std::thread> pool;
-    pool.reserve(helpers);
-    for (size_t t = 0; t < helpers; ++t)
-    {
-        try
-        {
-            pool.emplace_back(worker);
-        }
-        catch (...)
-        {
-            break;
-        }
-    }
-    worker();
-    for (std::thread &thread : pool)
-        thread.join();
+    const size_t started = run_on_pool(helpers, [&worker](bool) { worker(); });
     if (error)
         std::rethrow_exception(error);
-    return static_cast<unsigned>(pool.size()) + 1;
+    return static_cast<unsigned>(started) + 1;
 }
 
 // A contiguous range of layers one thread works through in order

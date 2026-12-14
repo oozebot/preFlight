@@ -56,7 +56,12 @@ bool should_fuzzify(const FuzzySkinConfig &config, int layer_id, size_t loop_idx
 bool should_fuzzify(const PrintRegionConfig &config, size_t layer_idx, size_t perimeter_idx, bool is_contour);
 
 // Helper to create FuzzySkinConfig from PrintRegionConfig
+// The type is None when the region's point distance or thickness is below the minimum
 FuzzySkinConfig make_fuzzy_config(const PrintRegionConfig &config);
+
+// True when a step function fuzzes a line with this point distance (scaled units). Called with any
+// other point distance, a step function returns its line unchanged.
+bool fuzzy_skin_step_is_taken(double scaled_point_distance);
 
 // Arachne version of apply_fuzzy_skin
 Arachne::ExtrusionLine apply_fuzzy_skin(const Arachne::ExtrusionLine &extrusion, const PrintRegionConfig &base_config,

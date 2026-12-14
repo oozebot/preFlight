@@ -105,9 +105,9 @@ static ClipperZUtils::ZPaths expolygons_to_zpaths_expanded_opened(const ExPolygo
     {
         for (size_t icontour = 0; icontour < expoly.num_contours(); ++icontour)
         {
-            // Execute reorients the contours so that the outer most contour has a positive area. Thus the output
-            // contours will be CCW oriented even though the input paths are CW oriented.
-            // Offset is applied after contour reorientation, thus the signum of the offset value is reversed.
+            // The offsetter keeps the orientation of the ring and grows it for a positive delta, whichever way it
+            // turns. The contour takes the expansion and grows; a hole takes the negative of it and shrinks, so the
+            // expolygon grows into its holes as well.
             offsetter.Clear();
             offsetter.AddPath(Points_to_ClipperPath(expoly.contour_or_hole(icontour).points), JoinType::Square,
                               EndType::Polygon);
@@ -306,7 +306,6 @@ std::vector<WaveSeed> wave_seeds(
     // Multiple pieces of a single src may intersect the same boundary.
     WaveSeeds out;
     out.reserve(segments.size());
-    int iseed = 0;
     for (const ClipperZUtils::ZPath &path : segments)
     {
         assert(path.size() >= 2);
@@ -381,7 +380,6 @@ std::vector<WaveSeed> wave_seeds(
                 out.push_back(
                     {uint32_t(front.z - idx_boundary_end), uint32_t(boundary_id), ClipperZUtils::from_zpath(path)});
         }
-        ++iseed;
     }
 
     if (sorted)
@@ -418,20 +416,13 @@ static Polygons wavefront_step(Clipper2Lib::ClipperOffset &co, const Polygons &p
     for (const Polygon &polygon : polygons)
     {
         co.Clear();
-        // Execute reorients the contours so that the outer most contour has a positive area. Thus the output
-        // contours will be CCW oriented even though the input paths are CW oriented.
-        // Offset is applied after contour reorientation, thus the signum of the offset value is reversed.
+        // A clockwise ring is a hole of the wave. The negative delta shrinks it, so the wave grows into the hole,
+        // and the offsetter keeps its orientation, so it is returned clockwise and stays a hole.
         Clipper2Lib::Path64 clipper_path = Points_to_ClipperPath(polygon.points);
         co.AddPath(clipper_path, JoinType::Round, EndType::Polygon);
         bool ccw = Clipper2Lib::IsPositive(clipper_path);
         Clipper2Lib::Paths64 out_this;
         co.Execute(ccw ? offset : -offset, out_this);
-        if (!ccw)
-        {
-            // Reverse the resulting contours.
-            for (Clipper2Lib::Path64 &path : out_this)
-                std::reverse(path.begin(), path.end());
-        }
         append(out, ClipperPaths_to_Polygons(out_this));
     }
     return out;

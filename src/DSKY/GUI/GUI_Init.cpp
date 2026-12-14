@@ -30,6 +30,10 @@
 
 #if __APPLE__
 #include <signal.h>
+namespace Luminary
+{
+void mac_disable_window_restoration(); // MacUtils.mm
+}
 #endif // __APPLE__
 
 namespace DSKY
@@ -49,6 +53,9 @@ int GUI_Run(GUI_InitParams &params)
     // https://jmmv.dev/2008/10/boostprocess-and-sigchld.html
     // The child instance of preFlight has to reset SIGCHLD to its default, so that posix waitpid() and similar continue to work.
     signal(SIGCHLD, SIG_DFL);
+    // Before the application starts: AppKit's window restoration stays off, so a launch after a crash never waits
+    // behind its "reopen the windows?" alert (preFlight recovers through its own crash report instead).
+    Luminary::mac_disable_window_restoration();
 #endif // __APPLE__
 
 #ifdef PREFLIGHT_LOG_TO_FILE

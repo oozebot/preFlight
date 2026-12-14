@@ -31,6 +31,7 @@
 #include <cstdlib>
 
 #include "luminary/geometry/index/AABBTreeLines.hpp"
+#include "luminary/calibration/Calibration.hpp"
 #include "luminary/geometry/contours/ExPolygon.hpp"
 #include "luminary/toolpath/flow/Flow.hpp"
 #include "luminary/analysis/extrusion_annotation/ExtrusionProcessor.hpp"
@@ -51,7 +52,10 @@
 #include "luminary/core/diagnostics/DebugOutput.hpp"
 #include "luminary/toolpath/diagnostics/DebugFingerprint.hpp"
 #include "luminary/supports/baobab/BaobabSupport.hpp"
+#include "luminary/supports/backend/SupportCommon.hpp"
+#include "luminary/supports/backend/SupportYield.hpp"
 #include "luminary/supports/classic/SupportMaterial.hpp"
+#include "luminary/supports/tree/TreeBaseMerge.hpp"
 #include "luminary/supports/tree/TreeSupport.hpp"
 #include "luminary/toolpath/extrusion/ExtrusionEntity.hpp"
 #include "luminary/geometry/surface/Surface.hpp"
@@ -76,6 +80,16 @@
 #include "tcbspan/span.hpp"
 #include "luminary/geometry/primitives/Point.hpp"
 #include "luminary/pipeline/bridging/InfillAboveBridges.hpp"
+#include "luminary/walls/fuzzy_skin/FuzzySkinValues.hpp"
+// The pattern a calibration test draws in the place of an object's fills.
+#include "luminary/calibration/CalibrationDrawn.hpp"
+// The cause a calibration test's slice is refused with.
+#include "luminary/calibration/CalibrationCodes.hpp"
+// The crash report's activity scopes, and its test points in a test-hook build.
+#include "luminary/platform/crash/CrashReport.hpp"
+#if defined(PREFLIGHT_CRASH_REPORT) && defined(PREFLIGHT_TEST_HOOKS)
+#include <thread>
+#endif
 
 using namespace std::literals;
 
@@ -208,10 +222,19 @@ std::vector<std::reference_wrapper<const PrintRegion>> PrintObject::all_regions(
 void PrintObject::make_perimeters()
 {
     // prerequisites
-    this->slice();
+    {
+        // The crash report's activity scope for the slice step, whose only caller is here.
+        CRASH_SCOPE("slice", m_print->bed_index(), this->model_object()->id().id);
+        this->slice();
+    }
 
     if (!this->set_started(posPerimeters))
         return;
+    // The crash report's activity scope for this step.
+    CRASH_SCOPE("make_perimeters", m_print->bed_index(), this->model_object()->id().id);
+#if defined(PREFLIGHT_CRASH_REPORT) && defined(PREFLIGHT_TEST_HOOKS)
+    crash::crash_test_point("slice");
+#endif
 
     m_serpentine_wall_fallbacks.store(0, std::memory_order_relaxed);
 
@@ -316,10 +339,19 @@ void PrintObject::make_perimeters()
     PF_TIMER_STAGE("make_perimeters: extra perimeters");
 
     BOOST_LOG_TRIVIAL(debug) << "Generating perimeters in parallel - start";
+#if defined(PREFLIGHT_CRASH_REPORT) && defined(PREFLIGHT_TEST_HOOKS)
+    // The worker crash test point fires only on a thread other than the one running this step.
+    const std::thread::id crash_test_caller = std::this_thread::get_id();
+#endif
+    // Captures by reference so a test-hook build reaches the caller's thread id; otherwise only this is used.
     tbb::parallel_for(tbb::blocked_range<size_t>(0, m_layers.size()),
-                      [this](const tbb::blocked_range<size_t> &range)
+                      [&](const tbb::blocked_range<size_t> &range)
                       {
                           PRINT_OBJECT_TIME_LIMIT_MILLIS(PRINT_OBJECT_TIME_LIMIT_DEFAULT);
+#if defined(PREFLIGHT_CRASH_REPORT) && defined(PREFLIGHT_TEST_HOOKS)
+                          if (std::this_thread::get_id() != crash_test_caller)
+                              crash::crash_test_point("worker");
+#endif
                           for (size_t layer_idx = range.begin(); layer_idx < range.end(); ++layer_idx)
                           {
                               m_print->throw_if_canceled();
@@ -375,6 +407,8 @@ void PrintObject::prepare_infill()
 {
     if (!this->set_started(posPrepareInfill))
         return;
+    // The crash report's activity scope for this step.
+    CRASH_SCOPE("prepare_infill", m_print->bed_index(), this->model_object()->id().id);
     PF_TIMER_RESET();
 
     const float total = g_progress_config.slicing.total_base();
@@ -382,7 +416,6 @@ void PrintObject::prepare_infill()
                               g_progress_config.slicing.process_sliced_regions +
                               g_progress_config.slicing.process_geometry + g_progress_config.slicing.build_layer_graph +
                               g_progress_config.slicing.perimeters;
-    const float accum_end = accum_start + g_progress_config.slicing.prepare_infill;
     const float weight_range = g_progress_config.slicing.prepare_infill;
 
     // Helper lambda to report incremental progress within this phase
@@ -525,6 +558,8 @@ void PrintObject::prepare_bridge_over_infill()
 {
     if (!this->set_started(posBridgeOverInfill))
         return;
+    // The crash report's activity scope for this step.
+    CRASH_SCOPE("bridge_over_infill", m_print->bed_index(), this->model_object()->id().id);
     PF_TIMER_RESET();
 
     const float total = g_progress_config.slicing.total_base();
@@ -633,6 +668,48 @@ bool PrintObject::has_fill_surfaces() const
     return false;
 }
 
+namespace
+{
+
+// True when a path of the pattern lies on a layer the pattern does not have, or has fewer than two points. This is the
+// "paths" guard, which then applies to every layer of the object.
+bool drawn_paths_fault(const DrawnPattern &pattern)
+{
+    return std::any_of(
+        pattern.paths.begin(), pattern.paths.end(), [&pattern](const DrawnPath &path)
+        { return path.layer < 0 || size_t(path.layer) >= pattern.heights.size() || path.points.size() < 2; });
+}
+
+// The first guard of the drawn install that applies to one layer of the object, or null when the pattern can be
+// installed on that layer. paths_fault: what drawn_paths_fault returns for the pattern. centre: the centre of the
+// bounding box of the first layer's slices.
+const char *drawn_layer_guard(const PrintObject &object, size_t layer_idx, const DrawnPattern &pattern,
+                              bool paths_fault, const std::optional<Point> &centre)
+{
+    const Layer &layer = *object.get_layer(int(layer_idx));
+    if (pattern.refused != DrawnRefusal::None)
+        return "refused";
+    if (paths_fault)
+        return "paths";
+    if (object.layer_count() != pattern.heights.size())
+        return "layers";
+    if (std::abs(layer.height - pattern.heights[layer_idx]) > 1e-6)
+        return "height";
+    if (layer.lslices_ex.empty() || layer.lslices_ex.front().islands.empty() || !centre)
+        return "no_island";
+    if (layer.region_count() != 1)
+        return "regions";
+    const LayerRegion &layerm = *layer.get_region(0);
+    if (!layerm.perimeters().empty() || !layerm.thin_fills().empty())
+        return "walls";
+    // The drawn fill is printed with the wall tool and planned with the infill tool.
+    if (layerm.region().config().perimeter_extruder.value != layerm.region().config().infill_extruder.value)
+        return "tools";
+    return nullptr;
+}
+
+} // namespace
+
 void PrintObject::infill()
 {
     // prerequisites
@@ -641,6 +718,8 @@ void PrintObject::infill()
 
     if (this->set_started(posInfill))
     {
+        // The crash report's activity scope for this step.
+        CRASH_SCOPE("infill", m_print->bed_index(), this->model_object()->id().id);
         // TRN Status for the Print calculation
         const float total = g_progress_config.slicing.total_base();
         const float accum_start = g_progress_config.slicing.prepare_layers + g_progress_config.slicing.slice_volumes +
@@ -701,14 +780,133 @@ void PrintObject::infill()
         /*  we could free memory now, but this would make this step not idempotent
         ### $_->fill_surfaces->clear for map @{$_->regions}, @{$object->layers};
         */
+        // A calibration test's drawn body prints in place of the object's fills, whether or not the object had a fill
+        // surface. If the install leaves a layer without fill, the slice stops with the test's own cause before the
+        // step is marked done. The reason is the guard of the lowest such layer, or "unnamed" when checking the guards
+        // again finds none.
+        if (std::optional<DrawnPattern> pattern = calibration_drawn_pattern(*m_print, *this);
+            pattern.has_value() && install_drawn_paths(*pattern) < m_layers.size())
+        {
+            const bool paths_fault = drawn_paths_fault(*pattern);
+            const std::optional<Point> centre = calibration_drawn_centre(*this);
+            const char *reason = "unnamed";
+            for (size_t layer_idx = 0; layer_idx < m_layers.size(); ++layer_idx)
+                if (const char *guard = drawn_layer_guard(*this, layer_idx, *pattern, paths_fault, centre))
+                {
+                    reason = guard;
+                    break;
+                }
+            CalibrationCause cause{CalibrationCode::drawn_not_installed, {reason}};
+            const std::string sentence = calibration_reason_text(cause);
+            throw CalibrationRefused(std::move(cause), sentence);
+        }
         this->set_done(posInfill);
     }
+}
+
+size_t PrintObject::install_drawn_paths(const DrawnPattern &pattern)
+{
+    const std::optional<Point> centre = calibration_drawn_centre(*this);
+    const std::string &object_name = this->model_object()->name;
+
+    // The pattern's paths sorted by layer, each layer's paths in the pattern's order. A path on a layer the pattern
+    // does not have is in no layer's list.
+    std::vector<std::vector<const DrawnPath *>> layer_paths(pattern.heights.size());
+    const bool paths_fault = drawn_paths_fault(pattern);
+    for (const DrawnPath &path : pattern.paths)
+    {
+        if (path.layer >= 0 && size_t(path.layer) < layer_paths.size())
+            layer_paths[size_t(path.layer)].push_back(&path);
+    }
+
+    size_t filled = 0;
+    for (size_t layer_idx = 0; layer_idx < m_layers.size(); ++layer_idx)
+    {
+        Layer *layer = m_layers[layer_idx];
+        // Cleared first, so a second call leaves the same fills and a guarded layer keeps none.
+        layer->clear_fills();
+
+        // If any guard applies, the layer is left without fill.
+        if (const char *guard = drawn_layer_guard(*this, layer_idx, pattern, paths_fault, centre))
+        {
+            DBG_COUNT("CAL_DRAWN_GUARD");
+            if (debug_enabled(DBG_PERIMETERS))
+                dbg_log(DBG_PERIMETERS, layer->print_z, "CALDRAWN",
+                        "object=%s layer=%d paths=0 lines=0 cells=0 reason=%s", object_name.c_str(), int(layer_idx),
+                        guard);
+            continue;
+        }
+
+        // One bead as a wall path: its points placed around the centre, with the flow of its width at this layer's
+        // height.
+        const float height = float(layer->height);
+        auto make_path = [&](const DrawnPath &path)
+        {
+            Polyline polyline;
+            polyline.points.reserve(path.points.size());
+            for (const DrawnPoint &point : path.points)
+                polyline.points.push_back(
+                    Point(centre->x() + scaled<coord_t>(point.x), centre->y() + scaled<coord_t>(point.y)));
+            const bool external = path.role == DrawnRole::ExternalPerimeter;
+            const float width = float(path.width);
+            const ExtrusionRole role = external ? ExtrusionRole::ExternalPerimeter : ExtrusionRole::Perimeter;
+            const ExtrusionFlow flow{Flow(width, height, float(pattern.nozzle)).mm3_per_mm(), width, height};
+            ExtrusionAttributes attributes{role, flow, uint16_t(external ? 0 : 1)};
+            attributes.drawn_cell = int16_t(path.cell);
+            return ExtrusionPath(std::move(polyline), attributes);
+        };
+
+        // The layer's paths in the pattern's order. A path and the paths after it that continue it print as one line.
+        // The first path of a layer always starts a line, even if it is marked to continue.
+        const std::vector<const DrawnPath *> &paths = layer_paths[layer_idx];
+        ExtrusionEntityCollection collection;
+        collection.no_sort = true;
+        std::unordered_set<int> cells;
+        for (size_t first = 0; first < paths.size();)
+        {
+            size_t end = first + 1;
+            while (end < paths.size() && paths[end]->continues)
+                ++end;
+            if (end - first == 1)
+                collection.append(make_path(*paths[first]));
+            else
+            {
+                ExtrusionMultiPath line;
+                line.paths.reserve(end - first);
+                for (size_t i = first; i < end; ++i)
+                    line.paths.push_back(make_path(*paths[i]));
+                collection.append(std::move(line));
+            }
+            for (size_t i = first; i < end; ++i)
+                if (paths[i]->cell >= 0)
+                    cells.insert(paths[i]->cell);
+            first = end;
+        }
+
+        // Stored in region 0's fills and assigned to the layer's first island, the way make_fills stores a fill.
+        LayerRegion *layerm = layer->get_region(0);
+        const uint32_t stored = uint32_t(layerm->m_fills.entities.size());
+        const size_t lines = collection.entities.size();
+        layerm->m_fills.append(std::move(collection));
+        layer->lslices_ex.front().islands.front().add_fill_range(LayerExtrusionRange{0, {stored, stored + 1}});
+
+        ++filled;
+        DBG_COUNT("CAL_DRAWN_LAYERS");
+        DBG_COUNT_ADD("CAL_DRAWN_PATHS", paths.size());
+        if (debug_enabled(DBG_PERIMETERS))
+            dbg_log(DBG_PERIMETERS, layer->print_z, "CALDRAWN",
+                    "object=%s layer=%d paths=%d lines=%d cells=%d reason=ok", object_name.c_str(), int(layer_idx),
+                    int(paths.size()), int(lines), int(cells.size()));
+    }
+    return filled;
 }
 
 void PrintObject::ironing()
 {
     if (this->set_started(posIroning))
     {
+        // The crash report's activity scope for this step.
+        CRASH_SCOPE("ironing", m_print->bed_index(), this->model_object()->id().id);
         BOOST_LOG_TRIVIAL(debug) << "Ironing in parallel - start";
         PF_TIMER_RESET();
         tbb::parallel_for(
@@ -734,6 +932,8 @@ void PrintObject::generate_support_spots()
 {
     if (this->set_started(posSupportSpotsSearch))
     {
+        // The crash report's activity scope for this step.
+        CRASH_SCOPE("generate_support_spots", m_print->bed_index(), this->model_object()->id().id);
         // Objects covered by automatic supports skip the search. Everything else is analyzed,
         // including manually painted objects: the alert step filters out the trouble spots the
         // enforcers already cover and alerts on the rest.
@@ -792,6 +992,8 @@ void PrintObject::generate_support_material()
 {
     if (this->set_started(posSupportMaterial))
     {
+        // The crash report's activity scope for this step.
+        CRASH_SCOPE("generate_support_material", m_print->bed_index(), this->model_object()->id().id);
         this->clear_support_layers();
         if ((this->has_support() && m_layers.size() > 1) || (this->has_raft() && !m_layers.empty()))
         {
@@ -840,6 +1042,13 @@ bool PrintObject::width_overrun_tripped() const
     return m_print->width_overrun_tripped();
 }
 
+bool PrintObject::calibration_owns_wall_width() const
+{
+    const CalibrationPtr &calibration = m_print->model().calibration();
+    return calibration != nullptr && calibration->resolved().flow_test && this->model_object() != nullptr &&
+           calibration->owns(this->model_object()->id());
+}
+
 void PrintObject::warn_on_width_overrun(float width_mm, double nozzle_diameter, double warn_max_pct, double print_z)
 {
     if (!m_print->trip_width_overrun())
@@ -862,6 +1071,8 @@ void PrintObject::estimate_curled_extrusions()
 {
     if (this->set_started(posEstimateCurledExtrusions))
     {
+        // The crash report's activity scope for this step.
+        CRASH_SCOPE("estimate_curled_extrusions", m_print->bed_index(), this->model_object()->id().id);
         if (this->config().avoid_crossing_curled_overhangs ||
             std::any_of(this->print()->m_print_regions.begin(), this->print()->m_print_regions.end(),
                         [](const PrintRegion *region)
@@ -921,6 +1132,8 @@ void PrintObject::calculate_overhanging_perimeters()
 {
     if (this->set_started(posCalculateOverhangingPerimeters))
     {
+        // The crash report's activity scope for this step.
+        CRASH_SCOPE("calculate_overhanging_perimeters", m_print->bed_index(), this->model_object()->id().id);
         BOOST_LOG_TRIVIAL(debug) << "Calculating overhanging perimeters - start";
         const float total = g_progress_config.slicing.total_with_conditionals(false, false, false, true, false);
         const float accum = g_progress_config.slicing.prepare_layers + g_progress_config.slicing.slice_volumes +
@@ -1137,8 +1350,10 @@ enum class InvalidationRule : uint8_t
     OverBridgeSpeed,
     // "fill_density": crossing 0% or 100% changes what the perimeters produce.
     FillDensity,
-    // "bridge_flow_ratio": read only while bridging is enabled.
-    BridgeFlowRatio,
+    // A wall setting read by the export: the perimeter step also compares it between the regions
+    // of a layer to decide which share their walls, so it re-runs where the object has more than
+    // one region.
+    WallGrouping,
 };
 
 struct ObjectKeyInvalidation
@@ -1298,20 +1513,25 @@ const std::unordered_map<std::string, ObjectKeyInvalidation> &object_key_invalid
         // Every flow can fall back to the generic width and the bridging flow is read by the
         // perimeters, the surface typing, the fill grouping and the support generator.
         add({"external_perimeter_extrusion_width", "perimeter_extruder", "fuzzy_skin", "fuzzy_skin_thickness",
-             "fuzzy_skin_point_dist", "overhangs", "bridge_extrusion_width", "extrusion_width",
+             "fuzzy_skin_point_dist", "overhangs", "bridge_extrusion_width", "bridge_flow_ratio", "extrusion_width",
              "extrusion_width_percent_of_nozzle"},
             {posPerimeters, posSupportMaterial});
-        add({"bridge_flow_ratio"}, {}, {}, InvalidationRule::BridgeFlowRatio);
-        add({"seam_position", "scarf_seam_placement", "scarf_seam_only_on_smooth", "scarf_seam_start_height",
-             "scarf_seam_entire_loop", "scarf_seam_length", "scarf_seam_max_segment_length",
-             "scarf_seam_on_inner_perimeters", "support_material_speed", "support_material_interface_speed",
-             "bridge_speed", "external_perimeter_speed", "small_perimeter_diameter", "small_perimeter_speed",
-             "solid_infill_speed", "top_solid_infill_speed",
-             // Seam placement, the seam notch and the interlock flow sampling run inside the export.
-             "seam_type", "seam_notch_angle", "seam_notch_width", "staggered_inner_seams", "interlock_flow_detection",
+        add({"seam_position", "support_material_speed", "support_material_interface_speed", "bridge_speed",
+             "external_perimeter_speed", "solid_infill_speed", "top_solid_infill_speed",
+             // Seam placement runs inside the export.
+             "staggered_inner_seams",
              // Read by the extrusion emitter.
              "first_layer_acceleration_over_raft", "first_layer_speed_over_raft", "first_layer_infill_speed"},
             {}, {psGCodeExport});
+        // Read by the export. The perimeter step compares them between the regions of a layer to
+        // decide which regions share their walls; Flow ratio also keeps the fill and ironing of
+        // regions apart, which the perimeter step's dependents regroup.
+        add({"scarf_seam_placement", "scarf_seam_only_on_smooth", "scarf_seam_start_height", "scarf_seam_entire_loop",
+             "scarf_seam_length", "scarf_seam_max_segment_length", "scarf_seam_on_inner_perimeters",
+             "small_perimeter_diameter", "small_perimeter_speed", "seam_type", "seam_notch_angle", "seam_notch_width",
+             "interlock_flow_detection", "print_flow_ratio", "overhang_perimeter_speed",
+             "overhang_external_perimeter_speed"},
+            {}, {psGCodeExport}, InvalidationRule::WallGrouping);
         // The first-layer ceiling is read per path by the emitter; the wipe tower builds its first
         // layer at the project value.
         add({"first_layer_speed"}, {}, {psWipeTower, psSkirtBrim});
@@ -1319,9 +1539,9 @@ const std::unordered_map<std::string, ObjectKeyInvalidation> &object_key_invalid
         // speed limits from the project's flow cap when it is generated.
         add({"auto_speed", "max_print_speed", "max_volumetric_speed"}, {}, {psGCodeExport});
         add({"max_volumetric_flow"}, {}, {psWipeTower, psGCodeExport});
-        // The seam gap clips each loop when its smooth path is generated, from the owning object's
+        // The seam gaps clip each loop when its smooth path is generated, from the owning object's
         // config; skirt, brim, support and tower loops take the project value.
-        add({"seam_gap_distance"}, {}, {psGCodeExport});
+        add({"external_seam_gap_distance", "seam_gap_distance"}, {}, {psGCodeExport});
         // The island order is decided per island from the owning object's config; the wipe-into
         // planning of the tool ordering reads each object's value where it iterates the objects.
         add({"infill_first"}, {}, {psWipeTower, psSkirtBrim});
@@ -1345,7 +1565,8 @@ const std::unordered_map<std::string, ObjectKeyInvalidation> &object_key_invalid
         // project value.
         add({"default_acceleration", "first_layer_acceleration", "perimeter_acceleration",
              "external_perimeter_acceleration", "infill_acceleration", "solid_infill_acceleration",
-             "top_solid_infill_acceleration", "bridge_acceleration"},
+             "top_solid_infill_acceleration", "bridge_acceleration", "overhang_perimeter_acceleration",
+             "overhang_external_perimeter_acceleration"},
             {}, {psGCodeExport});
         add({"wipe_into_infill", "wipe_into_objects", "infill_speed", "perimeter_speed"}, {},
             {psWipeTower, psGCodeExport});
@@ -1359,6 +1580,10 @@ const std::unordered_map<std::string, ObjectKeyInvalidation> &object_key_invalid
              "overhang_speed_1",
              "overhang_speed_2",
              "overhang_speed_3",
+             "external_overhang_speed_0",
+             "external_overhang_speed_1",
+             "external_overhang_speed_2",
+             "external_overhang_speed_3",
              "fuzzy_skin_first_layer",
              "fuzzy_skin_mode",
              "fuzzy_skin_noise_type",
@@ -1400,6 +1625,16 @@ std::vector<std::string> object_key_invalidation_keys()
     for (const auto &[key, row] : object_key_invalidation_table())
         keys.push_back(key);
     return keys;
+}
+
+std::optional<ObjectKeyInvalidationRow> object_key_invalidation_row(const std::string &key)
+{
+    const auto &table = object_key_invalidation_table();
+    auto it = table.find(key);
+    if (it == table.end())
+        return std::nullopt;
+    return ObjectKeyInvalidationRow{it->second.object_steps, it->second.print_steps,
+                                    it->second.rule != InvalidationRule::None};
 }
 
 // The steps a changed key invalidates according to the table; false when the key has no row.
@@ -1466,9 +1701,9 @@ bool PrintObject::table_invalidation_steps_for_key(const ConfigOptionResolver &o
             steps.emplace_back(posPerimeters);
         break;
     }
-    case InvalidationRule::BridgeFlowRatio:
-        if (m_config.support_material_contact_distance != stcgNoGap || m_config.support_material_bridge_no_gap)
-            steps.insert(steps.end(), {posPerimeters, posInfill, posSupportMaterial});
+    case InvalidationRule::WallGrouping:
+        if (this->shared_regions() != nullptr && this->num_printing_regions() > 1)
+            steps.emplace_back(posPerimeters);
         break;
     }
     return true;
@@ -1573,8 +1808,10 @@ bool PrintObject::invalidate_step(PrintObjectStep step)
 
 bool PrintObject::invalidate_all_steps()
 {
-    // First call the "invalidate" functions, which may cancel background processing.
-    bool result = Inherited::invalidate_all_steps() | m_print->invalidate_all_steps();
+    // First call the "invalidate" functions, which may cancel background processing. Both always run, in this order.
+    const bool own_invalidated = Inherited::invalidate_all_steps();
+    const bool print_invalidated = m_print->invalidate_all_steps();
+    bool result = own_invalidated || print_invalidated;
     // Then reset some of the depending values.
     m_slicing_params.valid = false;
     return result;
@@ -1939,6 +2176,83 @@ void PrintObject::process_external_surfaces()
     }
 } // void PrintObject::process_external_surfaces()
 
+namespace
+{
+
+// A layer's islands, sorted by the number of pieces their walls were generated in
+struct IslandsByWallPieces
+{
+    // The islands whose walls were generated in two or more pieces
+    ExPolygons apart;
+    // The other islands, collected only when asked for
+    ExPolygons skipped;
+    // How many islands have their walls in one piece
+    size_t together = 0;
+    // How many slices filed no island (no wall and no fill)
+    size_t none = 0;
+};
+
+IslandsByWallPieces islands_by_wall_pieces(const Layer &layer, bool collect_skipped)
+{
+    IslandsByWallPieces out;
+    for (size_t i = 0; i < layer.lslices.size(); ++i)
+    {
+        // lslices_ex is built from lslices one for one; a slice without an entry counts as one that filed no island
+        const size_t pieces = i < layer.lslices_ex.size() ? layer.lslices_ex[i].islands.size() : 0;
+        if (pieces >= 2)
+        {
+            out.apart.push_back(layer.lslices[i]);
+            continue;
+        }
+        if (pieces == 1)
+            ++out.together;
+        else
+            ++out.none;
+        if (collect_skipped)
+            out.skipped.push_back(layer.lslices[i]);
+    }
+    return out;
+}
+
+// The polygons' areas summed as if each were an outline, so a hole adds to the total instead of subtracting
+double absolute_area_total(const Polygons &polygons)
+{
+    double total = 0.;
+    for (const Polygon &p : polygons)
+        total += std::abs(p.area());
+    return total;
+}
+
+} // namespace
+
+// A region's ring is the part of its internal areas that the holes do not cover. The holes are where the layer may
+// stay sparse, so the ring is made solid as part of the vertical shell. Returns whether the ring is added to the shell;
+// ring receives it when it is. Where the internal polygons and the holes are the same area, Clipper2's rounding can
+// leave them 1 nm apart and the ring as slivers along their edges. So where their summed areas agree within 0.01%, a
+// hole adding to its total as an outline does, the ring is measured as the region's area less the part of it the holes
+// cover, and it is left out when that is under small_limit, the area under which the small-piece filter drops a piece
+// as very small. Equal totals alone do not make an empty ring: a ring at the outline can cancel one at a hole, and
+// holes over another region can make up for the part of this region they miss. ring_area receives the measured area,
+// or -1 where the totals differ and the ring is not measured. Areas are in scaled units squared. External linkage so
+// the unit tests can call it.
+bool vertical_shell_ring(const Polygons &internal, const Polygons &holes, double small_limit, Polygons &ring,
+                         double &ring_area)
+{
+    ring.clear();
+    ring_area = -1.;
+    const double internal_total = absolute_area_total(internal);
+    const double holes_total = absolute_area_total(holes);
+    if (holes_total != 0 && std::abs(internal_total - holes_total) <= internal_total * 0.0001)
+    {
+        // The intersection lies inside the region, so an area below zero is rounding
+        ring_area = std::max(0., area(internal) - area(intersection(internal, holes)));
+        if (ring_area < small_limit)
+            return false;
+    }
+    ring = diff(internal, holes);
+    return true;
+}
+
 void PrintObject::discover_vertical_shells()
 {
     BOOST_LOG_TRIVIAL(info) << "Discovering vertical shells..." << log_memory_info();
@@ -2040,12 +2354,37 @@ void PrintObject::discover_vertical_shells()
                     // Save some computing time by reducing the number of polygons.
                     cache.top_surfaces = union_(cache.top_surfaces);
                     cache.bottom_surfaces = union_(cache.bottom_surfaces);
-                    // For a multi-material print, simulate perimeter / infill split as if only a single extruder has been used for the whole print.
+                    // An island whose walls were generated in two or more pieces has walls along the lines where the
+                    // pieces meet. They are not infill, so its real fill areas have a gap along each such line, and
+                    // its infill is simulated as if one set of walls had been generated over all its regions. An
+                    // island whose walls are one piece keeps its real fill areas, as on an object with one region.
+                    const bool fill_debug = debug_enabled(DBG_FILL);
+                    const IslandsByWallPieces islands = islands_by_wall_pieces(layer, fill_debug);
+                    DBG_COUNT_ADD("VSHELL_SIM_APART", islands.apart.size());
+                    DBG_COUNT_ADD("VSHELL_SIM_SKIPPED", islands.together + islands.none);
+                    dbg_log(DBG_FILL, layer.print_z, "FILL",
+                            "VSHELL_SIM layer=%zu islands=%zu apart=%zu together=%zu none=%zu", layer.id(),
+                            layer.lslices.size(), islands.apart.size(), islands.together, islands.none);
                     if (perimeter_offset > 0.)
                     {
-                        // The layer.lslices are forced to merge by expanding them first.
-                        polygons_append(cache.holes, offset2(layer.lslices, 0.3f * perimeter_min_spacing,
-                                                             -perimeter_offset - 0.3f * perimeter_min_spacing));
+                        const float expansion = 0.3f * perimeter_min_spacing;
+                        if (fill_debug && !islands.skipped.empty())
+                        {
+                            // The infill the skipped islands would have been given beyond their real fill areas, which
+                            // cache.holes holds alone at this point
+                            const double withheld = area(diff(offset2(islands.skipped, expansion,
+                                                                      -perimeter_offset - expansion),
+                                                              cache.holes)) *
+                                                    SCALING_FACTOR * SCALING_FACTOR;
+                            // Shown only when it is above zero at four decimals
+                            if (withheld >= 0.00005)
+                                dbg_log(DBG_FILL, layer.print_z, "FILL", "VSHELL_SIM_WITHHELD layer=%zu area=%.4fmm2",
+                                        layer.id(), withheld);
+                        }
+                        // The islands are forced to merge by expanding them first.
+                        if (!islands.apart.empty())
+                            polygons_append(cache.holes,
+                                            offset2(islands.apart, expansion, -perimeter_offset - expansion));
 #ifdef PREFLIGHT_DEBUG_SLICE_PROCESSING
                         {
                             Luminary::SVG svg(debug_out_path("discover_vertical_shells-extra-holes-%d.svg", debug_idx),
@@ -2328,21 +2667,41 @@ void PrintObject::discover_vertical_shells()
                     if (!region_config.interlock_perimeters_enabled || layerm->num_interlocking_shells() == 0 ||
                         layer_has_bridges)
                     {
-                        // Clipper2's nearbyint() rounding in intersection operations can cause 1-unit (1nm) coordinate
-                        // drift between polygonsInternal and holes, even when they represent the same geometric region.
-                        // This drift causes diff() to return spurious full-area polygons instead of empty.
-                        // Fix: If areas match within tolerance, the diff should be empty - skip it entirely.
-                        double internal_area = 0, holes_area = 0;
-                        for (const Polygon &p : polygonsInternal)
-                            internal_area += std::abs(p.area());
-                        for (const Polygon &p : holes)
-                            holes_area += std::abs(p.area());
-                        // Tolerance: 0.01% of area - still 1,000,000x larger than observed Clipper2 drift,
-                        // yet tight enough to catch any real geometric difference.
-                        if (holes_area == 0 || std::abs(internal_area - holes_area) > internal_area * 0.0001)
+                        // The small-piece filter's limit for a very small piece, as the filter below works it out
+                        const double small_limit = min_perimeter_infill_spacing * scaled(1.5);
+                        Polygons ring;
+                        double ring_area = -1.;
+                        const bool ring_added = vertical_shell_ring(polygonsInternal, holes, small_limit, ring,
+                                                                    ring_area);
+                        // The ring is measured only where the two totals agree, and counted there whether it is kept
+                        // or left out
+                        if (ring_area >= 0.)
                         {
-                            polygons_append(shell, diff(polygonsInternal, holes));
+                            if (ring_added)
+                                DBG_COUNT("VSHELL_RING_KEPT");
+                            else
+                                DBG_COUNT("VSHELL_RING_SKIPPED");
+                            if (debug_enabled(DBG_FILL) && z_window_ok(layer->print_z))
+                            {
+                                const double internal_mm2 = absolute_area_total(polygonsInternal) * SCALING_FACTOR *
+                                                            SCALING_FACTOR;
+                                const double holes_mm2 = absolute_area_total(holes) * SCALING_FACTOR * SCALING_FACTOR;
+                                const double ring_mm2 = ring_area * SCALING_FACTOR * SCALING_FACTOR;
+                                const double limit_mm2 = small_limit * SCALING_FACTOR * SCALING_FACTOR;
+                                if (ring_added)
+                                    dbg_log(DBG_FILL, layer->print_z, "FILL",
+                                            "VSHELL_RING_KEPT layer=%zu region=%zu internal=%.4fmm2 holes=%.4fmm2 "
+                                            "ring=%.4fmm2 limit=%.4fmm2",
+                                            layer->id(), region_id, internal_mm2, holes_mm2, ring_mm2, limit_mm2);
+                                else
+                                    dbg_log(DBG_FILL, layer->print_z, "FILL",
+                                            "VSHELL_RING_SKIPPED layer=%zu region=%zu internal=%.4fmm2 holes=%.4fmm2 "
+                                            "ring=%.4fmm2 limit=%.4fmm2",
+                                            layer->id(), region_id, internal_mm2, holes_mm2, ring_mm2, limit_mm2);
+                            }
                         }
+                        if (ring_added)
+                            polygons_append(shell, std::move(ring));
                     }
                     if (shell.empty())
                         continue;
@@ -2352,7 +2711,8 @@ void PrintObject::discover_vertical_shells()
                     // The 6-layer top solid structure (bridge + 5 solid + 1 top) requires these surfaces to propagate correctly.
                     // Previously this was skipped when interlocking was enabled to prevent a "feedback loop", but that broke
                     // the top solid layer detection, causing top surfaces to appear one layer too late.
-                    polygons_append(shell, to_polygons(layerm->fill_surfaces().filter_by_type(stInternalSolid)));
+                    const Polygons entry_solid = to_polygons(layerm->fill_surfaces().filter_by_type(stInternalSolid));
+                    polygons_append(shell, entry_solid);
 
                 // These regions will be filled by a rectilinear full infill. Currently this type of infill
                 // only fills regions, which fit at least a single line. To avoid gaps in the sparse infill,
@@ -2408,17 +2768,41 @@ void PrintObject::discover_vertical_shells()
                         //   2. the area does not fully cover an internal polygon
                         //         This is there mainly for a very thin parts, where the solid layers would be missing if the part area is quite small
                         regularized_shell.erase(
-                            std::remove_if(regularized_shell.begin(), regularized_shell.end(),
-                                           [&internal_volume, &min_perimeter_infill_spacing,
-                                            &object_volume](const ExPolygon &p)
-                                           {
-                                               return (p.area() < min_perimeter_infill_spacing * scaled(1.5) ||
-                                                       (p.area() < min_perimeter_infill_spacing * scaled(8.0) &&
-                                                        diff(to_polygons(p), object_volume).empty())) &&
-                                                      diff(internal_volume,
-                                                           expand(to_polygons(p), min_perimeter_infill_spacing))
-                                                              .size() >= internal_volume.size();
-                                           }),
+                            std::remove_if(
+                                regularized_shell.begin(), regularized_shell.end(),
+                                [&internal_volume, &min_perimeter_infill_spacing, &object_volume, layer,
+                                 region_id](const ExPolygon &p)
+                                {
+                                    const bool very_small = p.area() < min_perimeter_infill_spacing * scaled(1.5);
+                                    if (!very_small && !(p.area() < min_perimeter_infill_spacing * scaled(8.0) &&
+                                                         diff(to_polygons(p), object_volume).empty()))
+                                        return false;
+                                    // Condition 2 counts the internal polygons left once the piece is taken
+                                    // away: fewer than before means the piece covered one of them whole.
+                                    const size_t polys_left = diff(internal_volume,
+                                                                   expand(to_polygons(p), min_perimeter_infill_spacing))
+                                                                  .size();
+                                    if (polys_left < internal_volume.size())
+                                        return false;
+                                    DBG_COUNT("VSHELL_PIECE_DROPPED");
+                                    if (debug_enabled(DBG_FILL) && z_window_ok(layer->print_z))
+                                    {
+                                        const double limit = very_small ? min_perimeter_infill_spacing * scaled(1.5)
+                                                                        : min_perimeter_infill_spacing * scaled(8.0);
+                                        const BoundingBox bb = get_extents(p);
+                                        dbg_log(DBG_FILL, layer->print_z, "FILL",
+                                                "VSHELL_PIECE_DROPPED layer=%zu region=%zu clause=%s area=%.4fmm2 "
+                                                "limit=%.4fmm2 holes=%zu internal_polys=%zu left_polys=%zu "
+                                                "bbox=(%.2f,%.2f)-(%.2f,%.2f)",
+                                                layer->id(), region_id, very_small ? "small" : "wrapped",
+                                                p.area() * SCALING_FACTOR * SCALING_FACTOR,
+                                                limit * SCALING_FACTOR * SCALING_FACTOR, p.holes.size(),
+                                                internal_volume.size(), polys_left, unscaled<double>(bb.min.x()),
+                                                unscaled<double>(bb.min.y()), unscaled<double>(bb.max.x()),
+                                                unscaled<double>(bb.max.y()));
+                                    }
+                                    return true;
+                                }),
                             regularized_shell.end());
                     }
                     if (regularized_shell.empty())
@@ -2458,6 +2842,30 @@ void PrintObject::discover_vertical_shells()
                                                get_extents(shell), new_internal_solid, "black", "blue", scale_(0.05));
                     }
 #endif /* PREFLIGHT_DEBUG_SLICE_PROCESSING */
+
+                    // The internal solid the region held on entry that is not solid on exit: the opening or the
+                    // small-piece filter took it out of the shell, and the sparse and void surfaces, cut from the
+                    // region's old ones, do not take it in, so it is left with no fill at all
+                    if (!entry_solid.empty())
+                    {
+                        const Polygons removed = diff(entry_solid, new_internal_solid);
+                        const double removed_mm2 = area(removed) * SCALING_FACTOR * SCALING_FACTOR;
+                        // Counted and shown only when it is above zero at four decimals
+                        if (removed_mm2 >= 0.00005)
+                        {
+                            DBG_COUNT("VSHELL_SOLID_REMOVED");
+                            if (debug_enabled(DBG_FILL) && z_window_ok(layer->print_z))
+                            {
+                                const BoundingBox bb = get_extents(removed);
+                                dbg_log(DBG_FILL, layer->print_z, "FILL",
+                                        "VSHELL_SOLID_REMOVED layer=%zu region=%zu area=%.4fmm2 "
+                                        "bbox=(%.2f,%.2f)-(%.2f,%.2f)",
+                                        layer->id(), region_id, removed_mm2, unscaled<double>(bb.min.x()),
+                                        unscaled<double>(bb.min.y()), unscaled<double>(bb.max.x()),
+                                        unscaled<double>(bb.max.y()));
+                            }
+                        }
+                    }
 
                     // Assign resulting internal surfaces to layer.
                     // stInternalBridge surfaces are created by process_external_surfaces() and discover_horizontal_shells()
@@ -2649,7 +3057,25 @@ void PrintObject::bridge_over_infill()
                             {
                                 double shallow_coverage = area(intersection(unsupported, grandparent_solids));
                                 if (shallow_coverage > area(unsupported) * 0.5)
+                                {
+                                    DBG_COUNT("BRIDGE_SHALLOW_GAP_SKIPPED");
+                                    if (debug_enabled(DBG_FILL) && z_window_ok(layer->print_z))
+                                    {
+                                        const BoundingBox bb = get_extents(unsupported);
+                                        dbg_log(DBG_FILL, layer->print_z, "FILL",
+                                                "BRIDGE_SHALLOW_GAP_SKIPPED layer=%zu region=%d surface=%.4fmm2 "
+                                                "unsupported=%.4fmm2 solid_below_gap=%.4fmm2 gap_z=%.3f "
+                                                "depth=%.3fmm bbox=(%.2f,%.2f)-(%.2f,%.2f)",
+                                                layer->id(), region->region().print_object_region_id(),
+                                                s->expolygon.area() * SCALING_FACTOR * SCALING_FACTOR,
+                                                area(unsupported) * SCALING_FACTOR * SCALING_FACTOR,
+                                                shallow_coverage * SCALING_FACTOR * SCALING_FACTOR,
+                                                layer->lower_layer->print_z, layer->lower_layer->height,
+                                                unscaled<double>(bb.min.x()), unscaled<double>(bb.min.y()),
+                                                unscaled<double>(bb.max.x()), unscaled<double>(bb.max.y()));
+                                    }
                                     continue;
+                                }
                             }
 
                             // The following flag marks those surfaces, which overlap with unuspported area, but at least part of them is supported.
@@ -2761,13 +3187,6 @@ void PrintObject::bridge_over_infill()
 
             for (LayerRegion *region : layer->regions())
             {
-                // Bridge anchor solids (3mm expansion into sparse) create overlaps with interlocking perimeters.
-                // When interlocking is enabled, convert these anchor areas to stInternal (sparse) instead of stInternalSolid,
-                // so they get extracted for interlocking perimeter generation.
-                const PrintRegionConfig &region_config = region->region().config();
-                const bool use_interlocking = region_config.interlock_perimeters_enabled &&
-                                              region->num_interlocking_shells() > 0;
-
                 ExPolygons sparse_infill = to_expolygons(region->fill_surfaces().filter_by_type(stInternal));
                 ExPolygons solid_infill = to_expolygons(
                     region->fill_surfaces().filter_by_types({stInternalSolid, stBridgeAnchor}));
@@ -2787,16 +3206,12 @@ void PrintObject::bridge_over_infill()
 
                 solid_infill = union_safety_offset_ex(solid_infill);
 
-                // This modification prevented subtracting bridge anchor areas from sparse infill, which
-                // contributed to the fragmentation issue in layer 55. Now we always process anchor areas
-                // the same way to maintain proper solid infill structure.
+                // The bridge anchors (a 3 mm expansion into the sparse infill) leave the sparse infill and print as
+                // solid infill, with interlocking perimeters or without
                 sparse_infill = diff_ex(sparse_infill, solid_infill);
 
                 region->m_fill_surfaces.remove_types({stInternalSolid, stBridgeAnchor, stInternal});
 
-                // This modification prevented bridge anchor areas from being added as stInternalSolid when
-                // interlocking was enabled. Now we always add them as solid to preserve the proper
-                // 6-layer top solid structure.
                 for (const ExPolygon &ep : solid_infill)
                 {
                     region->m_fill_surfaces.surfaces.emplace_back(stInternalSolid, ep);
@@ -3850,6 +4265,7 @@ static void apply_to_print_region_config(PrintRegionConfig &out, const DynamicPr
     // 1) Copy the "extruder key to infill_extruder and perimeter_extruder.
     auto *opt_extruder = in.opt<ConfigOptionInt>(key_extruder);
     if (opt_extruder)
+    {
         if (int extruder = opt_extruder->value; extruder > int(num_extruders))
             DBG_COUNT_LOAD("EXTRUDER_ABOVE_COUNT_AS_DEFAULT");
         else if (extruder != 0)
@@ -3859,6 +4275,7 @@ static void apply_to_print_region_config(PrintRegionConfig &out, const DynamicPr
             out.solid_infill_extruder.value = extruder;
             out.perimeter_extruder.value = extruder;
         }
+    }
     // 2) Copy the rest of the values.
     for (auto it = in.cbegin(); it != in.cend(); ++it)
         if (it->first != key_extruder)
@@ -3912,7 +4329,8 @@ PrintRegionConfig region_config_from_model_volume(const PrintRegionConfig &defau
     else
         config.fill_density.value = std::min(config.fill_density.value, 100.);
     if (config.fuzzy_skin.value != FuzzySkinType::None &&
-        (config.fuzzy_skin_point_dist.value < 0.01 || config.fuzzy_skin_thickness.value < 0.001))
+        !Feature::FuzzySkin::fuzzy_skin_values_reach_minimum(config.fuzzy_skin_point_dist.value,
+                                                             config.fuzzy_skin_thickness.value))
         config.fuzzy_skin.value = FuzzySkinType::None;
     return config;
 }
@@ -4002,10 +4420,12 @@ bool PrintObject::update_layer_height_profile(const ModelObject &model_object,
         ((layer_height_profile.size() & 1) != 0 ||
          // Last entry must be at the top of the object.
          std::abs(layer_height_profile[layer_height_profile.size() - 2] -
-                  slicing_parameters.object_print_z_uncompensated_max + slicing_parameters.object_print_z_min) > 1e-3))
+                  slicing_parameters.object_print_z_uncompensated_max + slicing_parameters.object_print_z_min) > 1e-3 ||
+         // A height that is not finite or too small to advance the layers would never reach the top.
+         !layer_height_profile_heights_usable(layer_height_profile)))
     {
-        // A painted or imported profile that no longer matches the object is replaced by the
-        // one derived from the layer ranges.
+        // A painted or imported profile that no longer matches the object, or holds a height no layer
+        // can print, is replaced by the one derived from the layer ranges.
         DBG_COUNT("LAYER_PROFILE_DISCARDED");
         BOOST_LOG_TRIVIAL(warning) << "Layer height profile of object \"" << model_object.name
                                    << "\" does not match the object and was regenerated from the layer ranges";
@@ -4388,120 +4808,262 @@ void PrintObject::combine_infill()
     }
 } // void PrintObject::combine_infill()
 
-// This is used by both merge_duplicate_support_layers() and _generate_support_material()
-static void clip_extrusion_entities(ExtrusionEntitiesPtr &entities, const ExPolygons &clip_regions)
+// Centerlines of the extrusions, nested collections included. A multi-path gives one polyline per
+// sub-path: after a clip its sub-paths may not continue each other.
+static void collect_extrusion_lines(const ExtrusionEntitiesPtr &entities, Polylines &out)
 {
-    if (clip_regions.empty())
-        return;
-
-    // Forward declaration for recursion
-    std::function<void(ExtrusionEntitiesPtr &)> clip_recursive;
-    clip_recursive = [&clip_regions, &clip_recursive](ExtrusionEntitiesPtr &entities)
+    for (const ExtrusionEntity *entity : entities)
     {
-        ExtrusionEntitiesPtr new_entities;
-        new_entities.reserve(entities.size());
-
-        for (ExtrusionEntity *entity : entities)
+        if (entity->is_collection())
         {
-            if (ExtrusionPath *path = dynamic_cast<ExtrusionPath *>(entity))
-            {
-                // Clip this path - subtract_expolygons returns parts OUTSIDE the clip region
-                ExtrusionEntityCollection clipped;
-                path->subtract_expolygons(clip_regions, &clipped);
+            collect_extrusion_lines(static_cast<const ExtrusionEntityCollection *>(entity)->entities, out);
+        }
+        else if (const ExtrusionMultiPath *multipath = dynamic_cast<const ExtrusionMultiPath *>(entity))
+        {
+            for (const ExtrusionPath &path : multipath->paths)
+                path.collect_polylines(out);
+        }
+        else
+        {
+            entity->collect_polylines(out);
+        }
+    }
+}
 
-                if (!clipped.empty())
-                {
-                    for (ExtrusionEntity *clipped_entity : clipped.entities)
-                    {
-                        new_entities.push_back(clipped_entity);
-                    }
-                    clipped.entities.clear();
-                }
-                delete path;
-            }
-            else if (ExtrusionMultiPath *multipath = dynamic_cast<ExtrusionMultiPath *>(entity))
+// Run after the last pass of an object with more than one support pass, while the support layers
+// are still in the order the passes installed them. Settles the sparse base of an earlier pass
+// against what the later passes print in the same place, in two steps.
+// First, a layer of an earlier pass that recorded a sparse base gives way to what the later passes
+// print over its z span other than base: their contacts and interfaces there are claimed, except
+// where the earlier layer prints something other than sparse base. The earlier layer's extrusions
+// are clipped by the claimed region, and its islands, its sparse base and the region its lines
+// were drawn in lose it.
+// Then every layer of a later pass is welded to one layer of an earlier pass that has a sparse
+// base: its base paths are cut where they enter what that layer prints, and each cut end runs on
+// to the first line of that layer. The sparse base keeps its lines, and the later base prints
+// outside it and ends on them. The later layer's islands stay as they are.
+// Where the two layers share a print z, the pieces kept of cut wall loops are then spliced into
+// the earlier layer's base paths: a base path runs to the joint, round the piece and on as one
+// extrusion, and the piece leaves the later layer. A piece that cannot be spliced stays in the
+// later layer and prints as an extrusion of its own. A third pass's layer is welded to the earlier
+// layer as the splice left it.
+// pass_begins[i] is the index of the first layer pass i installed; a pass that installed nothing
+// has the same begin as the next pass.
+void PrintObject::settle_sparse_support_bases(const std::vector<size_t> &pass_begins)
+{
+    const coord_t fuse = FFFTreeSupport::tree_base_fuse;
+    const size_t num_layers = m_support_layers.size();
+    const bool dbg = debug_enabled(DBG_SUPPORT);
+    // Serial, in installation order: deterministic. The last pass has no later pass to give way to.
+    for (size_t pass = 0; pass + 1 < pass_begins.size(); ++pass)
+    {
+        const size_t later_begin = std::min(pass_begins[pass + 1], num_layers);
+        for (size_t idx = pass_begins[pass]; idx < later_begin; ++idx)
+        {
+            // Between two layers no entity list is half rebuilt.
+            m_print->throw_if_canceled();
+            SupportLayer *earlier = m_support_layers[idx];
+            if (earlier == nullptr || earlier->sparse_base_islands.empty())
+                continue;
+
+            // What every later pass's layer whose z span intersects this layer's prints other than
+            // base. The same print z is the common case; a layer off the grid on either side
+            // counts too.
+            Polygons later;
+            size_t later_layers = 0;
+            bool same_z = false;
+            for (size_t k = later_begin; k < num_layers; ++k)
             {
-                ExtrusionPaths clipped_paths;
-                for (ExtrusionPath &subpath : multipath->paths)
-                {
-                    ExtrusionEntityCollection clipped;
-                    subpath.subtract_expolygons(clip_regions, &clipped);
-                    for (ExtrusionEntity *clipped_entity : clipped.entities)
-                    {
-                        if (ExtrusionPath *clipped_path = dynamic_cast<ExtrusionPath *>(clipped_entity))
-                        {
-                            clipped_paths.push_back(std::move(*clipped_path));
-                            delete clipped_path;
-                        }
-                        else
-                        {
-                            new_entities.push_back(clipped_entity);
-                        }
-                    }
-                    clipped.entities.clear();
-                }
-                if (!clipped_paths.empty())
-                {
-                    new_entities.push_back(new ExtrusionMultiPath(std::move(clipped_paths)));
-                }
-                delete multipath;
+                const SupportLayer *l = m_support_layers[k];
+                if (l == nullptr || l->interface_islands.empty() || l->print_z <= earlier->bottom_z() + EPSILON ||
+                    l->bottom_z() >= earlier->print_z - EPSILON)
+                    continue;
+                polygons_append(later, l->interface_islands);
+                ++later_layers;
+                same_z = same_z || std::abs(l->print_z - earlier->print_z) < EPSILON;
             }
-            else if (ExtrusionEntityCollection *collection = dynamic_cast<ExtrusionEntityCollection *>(entity))
+            if (later.empty())
+                continue;
+
+            // Only what the later passes print over this layer's footprint can take from it: its
+            // islands and the region its sparse base was drawn in, grown by the fuse distance. A
+            // layer the later passes print nothing over keeps its extrusions as they are.
+            const Polygons footprint = offset(union_ex(earlier->support_islands, earlier->sparse_base_filled),
+                                              float(fuse));
+            later = intersection(later, footprint);
+            if (later.empty())
+                continue;
+
+            const ExPolygons claimed = FFFSupport::sparse_base_claim(earlier->support_islands,
+                                                                     earlier->sparse_base_islands, later, fuse);
+            if (claimed.empty())
+                continue;
+
+            const double len_before = FFFSupport::extrusion_entities_length_mm(earlier->support_fills.entities);
+            const double area_before = dbg ? area(earlier->support_islands) : 0.;
+            FFFSupport::clip_extrusion_entities(earlier->support_fills.entities, claimed);
+            earlier->support_islands = diff_ex(earlier->support_islands, claimed);
+            earlier->support_islands_bboxes.clear();
+            earlier->support_islands_bboxes.reserve(earlier->support_islands.size());
+            for (const ExPolygon &expoly : earlier->support_islands)
+                earlier->support_islands_bboxes.emplace_back(get_extents(expoly).inflated(SCALED_EPSILON));
+            earlier->sparse_base_islands = diff_ex(earlier->sparse_base_islands, claimed);
+            earlier->sparse_base_filled = diff_ex(earlier->sparse_base_filled, claimed);
+
+            // A layer that lost extrusion to a contact or interface of a later pass. Off the grid:
+            // no claiming layer shares its print z, so the layer merge would not have paired the
+            // two.
+            const double yielded_len = len_before -
+                                       FFFSupport::extrusion_entities_length_mm(earlier->support_fills.entities);
+            if (yielded_len > 0.01)
             {
-                clip_recursive(collection->entities);
-                if (!collection->empty())
+                DBG_COUNT("SUPPORT_BASE_YIELDED");
+                if (!same_z)
+                    DBG_COUNT("SUPPORT_BASE_YIELDED_OFF_GRID");
+                if (dbg)
+                    dbg_log(DBG_SUPPORT, earlier->print_z, "SUPPORT-YIELD",
+                            "later_layers=%zu same_z=%d area=%.2f yielded_len=%.1f", later_layers, int(same_z),
+                            (area_before - area(earlier->support_islands)) * SCALING_FACTOR * SCALING_FACTOR,
+                            yielded_len);
+            }
+        }
+    }
+
+    // Serial, in installation order: deterministic. The first pass has no earlier pass to be
+    // welded to.
+    for (size_t pass = 1; pass < pass_begins.size(); ++pass)
+    {
+        const size_t pass_begin = std::min(pass_begins[pass], num_layers);
+        const size_t pass_end = pass + 1 < pass_begins.size() ? std::min(pass_begins[pass + 1], num_layers)
+                                                              : num_layers;
+        for (size_t idx = pass_begin; idx < pass_end; ++idx)
+        {
+            // Between two layers no entity list is half rebuilt.
+            m_print->throw_if_canceled();
+            SupportLayer *later = m_support_layers[idx];
+            if (later == nullptr || later->support_fills.empty())
+                continue;
+
+            // The one earlier layer this layer is welded to: among the earlier passes' layers with
+            // a sparse base whose z span intersects this layer's, the one that overlaps it the
+            // most in z. A tie goes to the layer that shares this layer's print z, then to the
+            // one installed first.
+            SupportLayer *block = nullptr;
+            double block_overlap = 0.;
+            bool same_z = false;
+            for (size_t k = 0; k < pass_begin; ++k)
+            {
+                SupportLayer *e = m_support_layers[k];
+                if (e == nullptr || e->sparse_base_islands.empty() || later->print_z <= e->bottom_z() + EPSILON ||
+                    later->bottom_z() >= e->print_z - EPSILON)
+                    continue;
+                const double overlap = std::min(later->print_z, e->print_z) -
+                                       std::max(later->bottom_z(), e->bottom_z());
+                const bool e_same_z = std::abs(e->print_z - later->print_z) < EPSILON;
+                if (block == nullptr || overlap > block_overlap + EPSILON ||
+                    (overlap > block_overlap - EPSILON && e_same_z && !same_z))
                 {
-                    new_entities.push_back(collection);
-                }
-                else
-                {
-                    delete collection;
+                    block = e;
+                    block_overlap = overlap;
+                    same_z = e_same_z;
                 }
             }
-            else if (ExtrusionLoop *loop = dynamic_cast<ExtrusionLoop *>(entity))
+            if (block == nullptr)
+                continue;
+
+            // The block is everything the earlier layer prints, so a base path that leaves the
+            // sparse base into a contact or interface of that layer is still inside. Its lines are
+            // all of that layer's extrusions. The guard is the sparse base shrunk by the fuse
+            // distance, so an interface that only touches its outline is not counted.
+            const ExPolygons region = union_ex(block->sparse_base_filled, block->support_islands);
+            Polylines lines;
+            collect_extrusion_lines(block->support_fills.entities, lines);
+            FFFSupport::BlockWeldTotals totals;
+            // The kept pieces of this layer's cut wall loops.
+            std::vector<FFFSupport::WeldPiece> loop_pieces;
+            FFFSupport::weld_extrusion_entities(later->support_fills.entities, region, lines,
+                                                offset_ex(block->sparse_base_islands, -float(fuse)),
+                                                FFFSupport::support_weld_reach, totals, &loop_pieces);
+
+            if (totals.paths_cut > 0)
+                DBG_COUNT_ADD("SUPPORT_WELD_CUT", totals.paths_cut);
+            if (totals.paths_dropped > 0)
+                DBG_COUNT_ADD("SUPPORT_WELD_DROPPED", totals.paths_dropped);
+            // Cut base paths that were not wall loops: their pieces print as extrusions of their own.
+            if (totals.open_cut > 0)
+                DBG_COUNT_ADD("SUPPORT_WELD_OPEN_CUT", totals.open_cut);
+            // Cut ends left at the block's outline with no line of the block in reach.
+            if (totals.no_line > 0)
+                DBG_COUNT_ADD("SUPPORT_WELD_NO_LINE", totals.no_line);
+            // Kept pieces left out for being shorter than their path is wide.
+            if (totals.slivers > 0)
+                DBG_COUNT_ADD("SUPPORT_WELD_SLIVERS", totals.slivers);
+            // An interface inside the block's sparse base: the first step did not clear it.
+            if (totals.interface_in_block > 0)
+                DBG_COUNT_ADD("SUPPORT_WELD_INTERFACE_IN_BLOCK", totals.interface_in_block);
+            // Off the grid: the two layers share a z span and no print z.
+            const bool changed = totals.paths_cut + totals.paths_dropped > 0;
+            if (changed && !same_z)
+                DBG_COUNT("SUPPORT_WELD_OFF_GRID");
+            if (dbg && (changed || totals.interface_in_block > 0))
+                dbg_log(DBG_SUPPORT, later->print_z, "SUPPORT-WELD",
+                        "block_z=%.3f cut=%zu dropped=%zu ends=%zu joined=%zu through=%zu no_line=%zu slivers=%zu "
+                        "interface_in_block=%zu len_before=%.1f len_after=%.1f open_cut=%zu",
+                        block->print_z, totals.paths_cut, totals.paths_dropped, totals.cut_ends, totals.joined,
+                        totals.through, totals.no_line, totals.slivers, totals.interface_in_block,
+                        totals.length_before_mm, totals.length_after_mm, totals.open_cut);
+
+            if (loop_pieces.empty())
+                continue;
+
+            // The pieces move into the earlier layer's paths only when the two layers share a print
+            // z: a piece moved into a layer at another z would print at that z. They stay out of
+            // what the layer merge clips this layer by, the earlier layer's islands other than its
+            // sparse base.
+            FFFSupport::BlockSpliceTotals splice;
+            if (same_z)
             {
-                ExtrusionPaths clipped_paths;
-                for (ExtrusionPath &subpath : loop->paths)
-                {
-                    ExtrusionEntityCollection clipped;
-                    subpath.subtract_expolygons(clip_regions, &clipped);
-                    for (ExtrusionEntity *clipped_entity : clipped.entities)
-                    {
-                        if (ExtrusionPath *clipped_path = dynamic_cast<ExtrusionPath *>(clipped_entity))
-                        {
-                            clipped_paths.push_back(std::move(*clipped_path));
-                            delete clipped_path;
-                        }
-                        else
-                        {
-                            new_entities.push_back(clipped_entity);
-                        }
-                    }
-                    clipped.entities.clear();
-                }
-                if (!clipped_paths.empty())
-                {
-                    if (clipped_paths.size() == 1)
-                    {
-                        new_entities.push_back(new ExtrusionPath(std::move(clipped_paths.front())));
-                    }
-                    else
-                    {
-                        new_entities.push_back(new ExtrusionMultiPath(std::move(clipped_paths)));
-                    }
-                }
-                delete loop;
+                FFFSupport::splice_extrusion_entities(
+                    block->support_fills.entities, later->support_fills.entities, loop_pieces,
+                    block->sparse_base_filled,
+                    union_ex(FFFSupport::support_exclusion(block->support_islands, block->sparse_base_islands, fuse)),
+                    fuse, splice);
             }
             else
             {
-                new_entities.push_back(entity);
+                splice.pieces = loop_pieces.size();
+                splice.left = loop_pieces.size();
+                DBG_COUNT_ADD("SUPPORT_SPLICE_OFF_GRID", loop_pieces.size());
             }
+
+            if (splice.spliced > 0)
+                DBG_COUNT_ADD("SUPPORT_SPLICE_SPLICED", splice.spliced);
+            if (splice.nested > 0)
+                DBG_COUNT_ADD("SUPPORT_SPLICE_NESTED", splice.nested);
+            if (splice.bridged > 0)
+                DBG_COUNT_ADD("SUPPORT_SPLICE_BRIDGED", splice.bridged);
+            if (splice.tailed > 0)
+                DBG_COUNT_ADD("SUPPORT_SPLICE_TAILED", splice.tailed);
+            if (splice.kept_apart > 0)
+                DBG_COUNT_ADD("SUPPORT_SPLICE_KEPT_APART", splice.kept_apart);
+            // Block path the splice left unprinted on this layer, to the nearest whole mm.
+            const long long edge_dropped = std::llround(splice.edge_dropped_mm);
+            if (edge_dropped > 0)
+                DBG_COUNT_ADD("SUPPORT_SPLICE_EDGE_DROPPED_MM", edge_dropped);
+            // Pieces of cut wall loops that print as extrusions of their own, whatever the reason.
+            if (splice.left > 0)
+                DBG_COUNT_ADD("SUPPORT_SPLICE_LEFT", splice.left);
+            // Strokes that were not built because their parts did not meet.
+            if (splice.broken > 0)
+                DBG_COUNT_ADD("SUPPORT_SPLICE_BROKEN", splice.broken);
+            if (dbg)
+                dbg_log(DBG_SUPPORT, later->print_z, "SUPPORT-SPLICE",
+                        "block_z=%.3f pieces=%zu spliced=%zu nested=%zu bridged=%zu tailed=%zu kept_apart=%zu "
+                        "left=%zu broken=%zu edge_dropped=%.1f",
+                        block->print_z, splice.pieces, splice.spliced, splice.nested, splice.bridged, splice.tailed,
+                        splice.kept_apart, splice.left, splice.broken, splice.edge_dropped_mm);
         }
-
-        entities = std::move(new_entities);
-    };
-
-    clip_recursive(entities);
+    }
 }
 
 // After running both Snug/Grid and Organic generators, support layers may exist at the same
@@ -4511,10 +5073,20 @@ void PrintObject::merge_duplicate_support_layers()
     if (m_support_layers.size() < 2)
         return;
 
-    // Sort support layers by print_z using stable_sort to preserve original order
-    // (Snug/Grid layers are generated first, so they should remain "base" when merging)
-    std::stable_sort(m_support_layers.begin(), m_support_layers.end(),
-                     [](const SupportLayer *a, const SupportLayer *b) { return a->print_z < b->print_z; });
+    // Sort the support layers by print_z. Layers whose print_z lie within EPSILON of each other keep
+    // the order they were installed in: the earliest pass's layer comes first and is the "base" when
+    // merging.
+    {
+        std::vector<coordf_t> print_zs;
+        print_zs.reserve(m_support_layers.size());
+        for (const SupportLayer *layer : m_support_layers)
+            print_zs.emplace_back(layer->print_z);
+        SupportLayerPtrs sorted;
+        sorted.reserve(m_support_layers.size());
+        for (const size_t idx : FFFSupport::support_layer_merge_order(print_zs))
+            sorted.emplace_back(m_support_layers[idx]);
+        m_support_layers = std::move(sorted);
+    }
 
     // Find and merge layers with same print_z (within EPSILON)
     SupportLayerPtrs merged_layers;
@@ -4525,6 +5097,8 @@ void PrintObject::merge_duplicate_support_layers()
     {
         SupportLayer *base_layer = m_support_layers[i];
         size_t j = i + 1;
+        // Extrusion length the clip removed from the layers merged into base_layer, mm.
+        double clipped_len = 0.;
 
         // Find all layers with the same print_z
         while (j < m_support_layers.size() && std::abs(m_support_layers[j]->print_z - base_layer->print_z) < EPSILON)
@@ -4537,8 +5111,22 @@ void PrintObject::merge_duplicate_support_layers()
             {
                 if (!base_layer->support_islands.empty())
                 {
-                    // Clip dup_layer fills by base_layer islands to remove overlapping extrusions
-                    clip_extrusion_entities(dup_layer->support_fills.entities, base_layer->support_islands);
+                    // Clip dup_layer fills by base_layer islands to remove overlapping extrusions.
+                    // The sparse base of base_layer is left out of them: the base paths of a later
+                    // pass are cut at it before the merge and end on its lines.
+                    const double len_before = FFFSupport::extrusion_entities_length_mm(
+                        dup_layer->support_fills.entities);
+                    if (base_layer->sparse_base_islands.empty())
+                        FFFSupport::clip_extrusion_entities(dup_layer->support_fills.entities,
+                                                            base_layer->support_islands);
+                    else
+                        FFFSupport::clip_extrusion_entities(
+                            dup_layer->support_fills.entities,
+                            union_ex(FFFSupport::support_exclusion(base_layer->support_islands,
+                                                                   base_layer->sparse_base_islands,
+                                                                   FFFTreeSupport::tree_base_fuse)));
+                    clipped_len += len_before -
+                                   FFFSupport::extrusion_entities_length_mm(dup_layer->support_fills.entities);
                 }
                 // Only append if there's anything left after clipping
                 if (!dup_layer->support_fills.empty())
@@ -4553,6 +5141,11 @@ void PrintObject::merge_duplicate_support_layers()
                 base_layer->support_islands = union_ex(base_layer->support_islands);
                 dup_layer->support_islands.clear();
             }
+            // The merged layer keeps the sparse base both layers recorded, the regions its lines
+            // were drawn in, and what both layers print other than base.
+            append(base_layer->sparse_base_islands, dup_layer->sparse_base_islands);
+            append(base_layer->sparse_base_filled, dup_layer->sparse_base_filled);
+            append(base_layer->interface_islands, dup_layer->interface_islands);
 
             // Recalculate bounding boxes for the unioned islands
             base_layer->support_islands_bboxes.clear();
@@ -4567,6 +5160,13 @@ void PrintObject::merge_duplicate_support_layers()
             m_support_layers[j] = nullptr;
 
             j++;
+        }
+
+        // A layer where a later pass's extrusions ran over an earlier pass's islands.
+        if (clipped_len > 0.01)
+        {
+            DBG_COUNT("SUPPORT_MERGE_CLIPPED");
+            dbg_log(DBG_SUPPORT, base_layer->print_z, "SUPPORT-MERGE", "clipped_len=%.1f", clipped_len);
         }
 
         merged_layers.push_back(base_layer);
@@ -4594,14 +5194,64 @@ void PrintObject::_generate_support_material()
     bool has_organic_paint = this->has_organic_enforcers();
     bool has_baobab_paint = this->has_baobab_enforcers();
 
+    // An edit compared while this step runs reads the object's own style and automatic supports from
+    // here, not the values the passes below write over them. Declared before every guard that puts
+    // them back, so it outlives them.
+    const FFFSupport::SupportOwnSettingsScope own_settings_scope(*this);
+
     // Each enforcer type is processed with its native style in fill_contact_layer(). The style is
     // forced only when a single type is painted, for the non-enforcer regions, and the override has
     // to happen before global_organic is calculated.
     SupportMaterialStyle original_style = m_config.support_material_style.value;
 
+    // Restores the original style on every exit, including a cancel or error thrown mid-pass.
+    struct StyleRestore
+    {
+        SupportMaterialStyle &style;
+        const SupportMaterialStyle original;
+        ~StyleRestore() { style = original; }
+    } style_restore{const_cast<PrintObjectConfig &>(m_config).support_material_style.value, original_style};
+
+    // The regions the passes record on the support layers are read only while the passes of this
+    // object run. They are cleared on every exit, including a cancel or error thrown mid-pass.
+    struct RecordedRegionsClear
+    {
+        SupportLayerPtrs &layers;
+        ~RecordedRegionsClear()
+        {
+            for (SupportLayer *layer : layers)
+                if (layer != nullptr)
+                {
+                    layer->tree_base_islands.clear();
+                    layer->sparse_base_islands.clear();
+                    layer->sparse_base_filled.clear();
+                    layer->interface_islands.clear();
+                    layer->raft_filled.clear();
+                }
+        }
+    } recorded_regions_clear{m_support_layers};
+
     // Baobab work exists when painted or when it is the auto style. On a multi-type object
     // it runs as the last engine pass, avoiding every support built before it.
     const bool wants_baobab = has_baobab_paint || original_style == smsBaobab;
+
+    // An object with a raft leaves here with at least one support layer below its first layer that
+    // prints something; when it does not, the pass that ran is logged and counted.
+    auto count_missing_raft = [this](const char *pass)
+    {
+        if (!this->has_raft())
+            return;
+        size_t raft_layers_printed = 0;
+        for (const SupportLayer *sl : m_support_layers)
+            if (sl != nullptr && sl->print_z < m_slicing_params.object_print_z_min + EPSILON && sl->has_extrusions())
+                ++raft_layers_printed;
+        if (raft_layers_printed == 0)
+        {
+            DBG_COUNT("SUPPORT_RAFT_MISSING");
+            dbg_log(DBG_SUPPORT, 0., "SUPPORT-RAFT", "missing pass=%s raft_layers=%zu support_layers=%zu", pass,
+                    m_slicing_params.raft_layers(), m_support_layers.size());
+        }
+    };
 
     // Pure Baobab (no foreign support paint): a single tree pass. The style reads Baobab for
     // the duration of the run - the tree pipeline treats it as organic-like wherever it
@@ -4610,16 +5260,17 @@ void PrintObject::_generate_support_material()
     if (this->has_support() && wants_baobab && !has_snug_paint && !has_grid_paint && !has_organic_paint)
     {
         const_cast<PrintObjectConfig &>(m_config).support_material_style.value = smsBaobab;
-        fff_tree_support_generate(*this, std::function<void()>([this]() { this->throw_if_canceled(); }));
+        fff_tree_support_generate(*this, std::function<void()>([this]() { this->throw_if_canceled(); }), {},
+                                  /* record_regions */ false);
         PF_TIMER_STAGE("support: baobab generate (total)");
-        const_cast<PrintObjectConfig &>(m_config).support_material_style.value = original_style;
+        count_missing_raft("baobab");
         return;
     }
 
     // Foreign support paint is present (or a raft-only object): the classic branches below
-    // know the Baobab style only as organic-like. wants_baobab remembers the intent; the
-    // Baobab pass re-pins smsBaobab when its turn comes. The tail of this function restores
-    // the original style.
+    // know the Baobab style only as organic-like, and a raft-only Baobab object gets the raft
+    // of an Organic one. wants_baobab remembers the intent; the Baobab pass re-pins smsBaobab
+    // when its turn comes. style_restore restores the original style on exit.
     if (m_config.support_material_style.value == smsBaobab)
         const_cast<PrintObjectConfig &>(m_config).support_material_style.value = smsOrganic;
 
@@ -4656,7 +5307,9 @@ void PrintObject::_generate_support_material()
     // indexes these with raft-inclusive support layer indices, so each support layer lands
     // in every grid slot its z span covers instead of being matched to an object layer it may
     // not share a height with. A later tree pass subtracts these from the layers it assembles
-    // so nothing extrudes twice.
+    // so nothing extrudes twice. The sparse base of an earlier layer is left out: a later pass
+    // draws its base whole over it, and that base is cut at the earlier layer's lines before the
+    // layers are merged.
     auto collect_prior_supports = [this]()
     {
         const std::vector<coordf_t> grid = generate_support_layer_zs(m_slicing_params);
@@ -4674,12 +5327,14 @@ void PrintObject::_generate_support_material()
                 continue;
             }
             ++dbg_layers;
+            const Polygons exclusion = FFFSupport::support_exclusion(sl->support_islands, sl->sparse_base_islands,
+                                                                     FFFTreeSupport::tree_base_fuse);
             // Every grid slot whose span intersects (bottom_z, print_z]; conservative in both
             // directions so the exclusion never lands short of the printed material.
             size_t i = std::upper_bound(grid.begin(), grid.end(), sl->bottom_z() + EPSILON) - grid.begin();
             for (; i < grid.size() && (i == 0 || grid[i - 1] < sl->print_z - EPSILON); ++i)
             {
-                append(out[i + num_raft], to_polygons(sl->support_islands));
+                append(out[i + num_raft], exclusion);
                 ++dbg_slots;
             }
         }
@@ -4688,13 +5343,72 @@ void PrintObject::_generate_support_material()
         return out;
     };
 
+    // On an object with more than one support pass, one pass supports the automatic overhangs and
+    // every other pass supports its own paint only. The owner is the pass of the object's own
+    // style when that pass runs, otherwise the first pass that runs. The passes run in the order
+    // classic (Snug and Grid), Organic, Baobab.
+    enum class SupportPass
+    {
+        Classic,
+        Organic,
+        Baobab
+    };
+    auto auto_overhang_owner = [original_style](bool classic, bool organic, bool baobab)
+    {
+        if (classic && (original_style == smsSnug || original_style == smsGrid))
+            return SupportPass::Classic;
+        if (organic && original_style == smsOrganic)
+            return SupportPass::Organic;
+        if (baobab && original_style == smsBaobab)
+            return SupportPass::Baobab;
+        return classic ? SupportPass::Classic : organic ? SupportPass::Organic : SupportPass::Baobab;
+    };
+    // To be called before the first pass, while the object's own setting is still in place.
+    auto log_support_passes = [this](bool classic, bool organic, bool baobab, SupportPass owner)
+    {
+        dbg_log(DBG_SUPPORT, 0., "SUPPORT-PASSES", "classic=%d organic=%d baobab=%d owner=%s auto=%d", int(classic),
+                int(organic), int(baobab),
+                owner == SupportPass::Classic   ? "classic"
+                : owner == SupportPass::Organic ? "organic"
+                                                : "baobab",
+                int(m_config.support_material_auto.value));
+    };
+    // Switches automatic supports off for a pass that does not own the automatic overhangs. The
+    // object's own setting is put back when the pass ends, by return, cancel or error.
+    struct AutoSupportsOff
+    {
+        bool &setting;
+        const bool original;
+        AutoSupportsOff(bool &setting_in, bool off) : setting(setting_in), original(setting_in)
+        {
+            if (off)
+                setting = false;
+        }
+        ~AutoSupportsOff() { setting = original; }
+        AutoSupportsOff(const AutoSupportsOff &) = delete;
+        AutoSupportsOff &operator=(const AutoSupportsOff &) = delete;
+    };
+    bool &support_auto_setting = const_cast<PrintObjectConfig &>(m_config).support_material_auto.value;
+
     // Case 1: Snug/Grid paint mixed with tree-engine work (Organic paint and/or Baobab) -
     // run Snug/Grid first, then each tree engine with the earlier supports as collision
     if ((has_snug_paint || has_grid_paint) && (has_organic_paint || wants_baobab))
     {
+        const SupportPass auto_owner = auto_overhang_owner(true, has_organic_paint, wants_baobab);
+        log_support_passes(true, has_organic_paint, wants_baobab, auto_owner);
+        // Where the support layers of each pass begin, in the order the passes install them.
+        std::vector<size_t> pass_begins;
+
         // Step 1: Generate Snug/Grid supports
-        PrintObjectSupportMaterial support_material(this, m_slicing_params);
-        support_material.generate(*this);
+        pass_begins.emplace_back(m_support_layers.size());
+        {
+            // With automatic supports on and a tree pass supporting the automatic overhangs, this
+            // pass's paint is still projected as it is with automatic supports on.
+            const bool auto_supports_elsewhere = support_auto_setting && auto_owner != SupportPass::Classic;
+            AutoSupportsOff auto_off(support_auto_setting, auto_owner != SupportPass::Classic);
+            PrintObjectSupportMaterial support_material(this, m_slicing_params);
+            support_material.generate(*this, /* record_regions */ true, auto_supports_elsewhere);
+        }
         PF_TIMER_STAGE("support: mixed snug/grid generate");
 
         // Step 2: Extract the generated support polygons for clipping the tree passes
@@ -4709,6 +5423,8 @@ void PrintObject::_generate_support_material()
 
             // Step 3: Run Organic with Snug/Grid supports as collision
             // Note: This will ADD to existing support layers, not replace them
+            pass_begins.emplace_back(m_support_layers.size());
+            AutoSupportsOff auto_off(support_auto_setting, auto_owner != SupportPass::Organic);
             fff_tree_support_generate(*this, std::function<void()>([this]() { this->throw_if_canceled(); }),
                                       prior_support_polygons);
             PF_TIMER_STAGE("support: mixed organic generate");
@@ -4721,51 +5437,78 @@ void PrintObject::_generate_support_material()
             if (has_organic_paint)
                 prior_support_polygons = collect_prior_supports();
             const_cast<PrintObjectConfig &>(m_config).support_material_style.value = smsBaobab;
+            pass_begins.emplace_back(m_support_layers.size());
+            AutoSupportsOff auto_off(support_auto_setting, auto_owner != SupportPass::Baobab);
             fff_tree_support_generate(*this, std::function<void()>([this]() { this->throw_if_canceled(); }),
                                       prior_support_polygons);
             PF_TIMER_STAGE("support: mixed baobab generate");
         }
 
         // Step 4: Merge support layers at same print_z to avoid duplicate Z heights
-        // Note: First layer base merging is handled in TreeSupport.cpp (MULTI-TYPE-SUPPORT-BASE-CLIP)
+        // Note: the first layers are already combined. Each tree pass unions the first layer islands
+        // of the earlier passes into its own first layer before it generates toolpaths, and empties
+        // those earlier first layers. Before the merge, the sparse base of an earlier pass and the
+        // later passes are settled against each other.
+        this->settle_sparse_support_bases(pass_begins);
         this->merge_duplicate_support_layers();
         PF_TIMER_STAGE("support: mixed merge layers");
+        count_missing_raft("mixed");
     }
-    // Case 2: Only organic paint OR global style is Organic with no snug/grid paint
+    // Case 2: Only organic paint OR global style is Organic with no snug/grid paint, supports on.
     // Note: has_grid_paint check is technically redundant since global_organic is calculated
     // AFTER style override, but added for clarity and defense-in-depth
-    else if (has_organic_paint || (global_organic && !has_snug_paint && !has_grid_paint))
+    else if (this->has_support() && (has_organic_paint || (global_organic && !has_snug_paint && !has_grid_paint)))
     {
-        if (this->has_support())
+        if (!wants_baobab)
         {
-            fff_tree_support_generate(*this, std::function<void()>([this]() { this->throw_if_canceled(); }));
+            // The Organic pass draws tree loops whatever the object's own style is.
+            const_cast<PrintObjectConfig &>(m_config).support_material_style.value = smsOrganic;
+            fff_tree_support_generate(*this, std::function<void()>([this]() { this->throw_if_canceled(); }), {},
+                                      /* record_regions */ false);
+            PF_TIMER_STAGE("support: organic generate (total)");
+        }
+        else
+        {
+            // Organic and Baobab share the object: the organic pass runs first, Baobab runs
+            // second with the organic supports as collision.
+            const SupportPass auto_owner = auto_overhang_owner(false, true, true);
+            log_support_passes(false, true, true, auto_owner);
+            // Where the support layers of each pass begin, in the order the passes install them.
+            std::vector<size_t> pass_begins;
+
+            // The Organic pass draws tree loops whatever the object's own style is.
+            const_cast<PrintObjectConfig &>(m_config).support_material_style.value = smsOrganic;
+            pass_begins.emplace_back(m_support_layers.size());
+            {
+                AutoSupportsOff auto_off(support_auto_setting, auto_owner != SupportPass::Organic);
+                fff_tree_support_generate(*this, std::function<void()>([this]() { this->throw_if_canceled(); }));
+            }
             PF_TIMER_STAGE("support: organic generate (total)");
 
-            if (wants_baobab)
+            std::vector<Polygons> prior_support_polygons = collect_prior_supports();
+            const_cast<PrintObjectConfig &>(m_config).support_material_style.value = smsBaobab;
+            pass_begins.emplace_back(m_support_layers.size());
             {
-                // Organic and Baobab share the object: the organic pass just ran, Baobab runs
-                // second with the organic supports as collision.
-                std::vector<Polygons> prior_support_polygons = collect_prior_supports();
-                const_cast<PrintObjectConfig &>(m_config).support_material_style.value = smsBaobab;
+                AutoSupportsOff auto_off(support_auto_setting, auto_owner != SupportPass::Baobab);
                 fff_tree_support_generate(*this, std::function<void()>([this]() { this->throw_if_canceled(); }),
                                           prior_support_polygons);
-                PF_TIMER_STAGE("support: mixed baobab generate");
-                this->merge_duplicate_support_layers();
             }
+            PF_TIMER_STAGE("support: mixed baobab generate");
+            this->settle_sparse_support_bases(pass_begins);
+            this->merge_duplicate_support_layers();
         }
+        count_missing_raft("tree");
     }
-    // Case 3: Only snug paint OR global style is Snug/Grid
+    // Case 3: Only snug paint OR global style is Snug/Grid, or an object with a raft and supports off.
     else
     {
-        // If support style is set to Organic however only raft will be built but no support,
-        // build snug raft instead.
+        // With supports off the generator builds the raft alone and leaves painted enforcers unprinted,
+        // under the style in place here (an Organic or Baobab object reads Organic).
         PrintObjectSupportMaterial support_material(this, m_slicing_params);
-        support_material.generate(*this);
+        support_material.generate(*this, /* record_regions */ false);
         PF_TIMER_STAGE("support: snug/grid generate (total)");
+        count_missing_raft("classic");
     }
-
-    // Restore the original style setting in case it was modified for mixed mode processing
-    const_cast<PrintObjectConfig &>(m_config).support_material_style.value = original_style;
 }
 
 static void project_triangles_to_slabs(SpanOfConstPtrs<Layer> layers, const indexed_triangle_set &custom_facets,

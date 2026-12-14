@@ -2846,7 +2846,8 @@ void cut_mesh(const indexed_triangle_set &mesh, float z, indexed_triangle_set *u
                                                                                            const Vec3f &b, const int ib,
                                                                                            const Vec3f &c)
             {
-                int iupper, ilower;
+                // Stays -1 only for a side that is not built, whose faces new_face skips.
+                int iupper = -1, ilower = -1;
                 if (c == a)
                     iupper = ilower = ia;
                 else if (c == b)

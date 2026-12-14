@@ -12,6 +12,7 @@
 #include "luminary/core/Exception.hpp"
 #include "luminary/core/diagnostics/DebugCounters.hpp"
 #include "Preset.hpp"
+#include "ProfileIntake.hpp"
 #include "luminary/presets/app_config/AppConfig.hpp"
 #include "luminary/core/I18N.hpp"
 
@@ -23,10 +24,26 @@
 #include <Windows.h>
 #endif /* _MSC_VER */
 
+// The flush of a new profile file to the disk before it is closed
+#ifdef _WIN32
+#include <io.h>
+#else
+#include <unistd.h>
+#endif
+
 #include <algorithm>
+#include <cerrno>
+#include <chrono>
 #include <cmath>
+#include <cstdio>
+#include <cstdlib>
 #include <fstream>
+#include <iterator>
+#include <memory>
+#include <sstream>
 #include <stdexcept>
+#include <system_error>
+#include <thread>
 #include <unordered_map>
 #include <boost/range/join.hpp>
 #include <boost/format.hpp>
@@ -48,6 +65,9 @@
 #include "luminary/platform/files/FileIO.hpp"
 #include "luminary/macro/placeholder/PlaceholderParser.hpp"
 #include "luminary/config/thumbnails/Thumbnails.hpp"
+#include "luminary/config/bed_types/BedTypes.hpp"
+#include "luminary/config/nozzles/Nozzles.hpp"
+#include "luminary/config/nozzles/TunedNozzles.hpp"
 
 #include "luminary/presets/bundle/PresetBundle.hpp"
 
@@ -249,14 +269,12 @@ VendorProfile VendorProfile::from_ini(const ptree &tree, const boost::filesystem
 std::vector<std::string> VendorProfile::families() const
 {
     std::vector<std::string> res;
-    unsigned num_familiies = 0;
 
     for (auto &model : models)
     {
         if (std::find(res.begin(), res.end(), model.family) == res.end())
         {
             res.push_back(model.family);
-            num_familiies++;
         }
     }
 
@@ -342,6 +360,66 @@ size_t Preset::normalize(DynamicPrintConfig &config)
     if (nozzle_diameter != nullptr)
         // Loaded the FFF Printer settings. Verify, that all extruder dependent values have enough values.
         config.set_num_extruders((unsigned int) nozzle_diameter->values.size());
+    // Beside a build plate list, z_offset is the copy a file holds for versions without lists. It is never added to a
+    // plate: one that is not 0 here is set to 0 and counted.
+    const bool has_list = has_bed_type_list(config);
+    if (has_list)
+    {
+        const auto *installed = config.option<ConfigOptionString>("bed_type", false);
+        const std::string_view installed_name = installed != nullptr ? std::string_view(installed->value)
+                                                                     : std::string_view();
+        if (zero_z_offset_beside_list(config, installed_name).zeroed)
+            DBG_COUNT_LOAD("Z_OFFSET_BESIDE_LIST_DROPPED");
+    }
+    // The installed bed type as the name it resolves to, so a preset saved before it had a list (an
+    // empty or missing name) and a project saved with the resolved name compare equal
+    if (auto *bed_type = config.option<ConfigOptionString>("bed_type", false); bed_type != nullptr)
+    {
+        const auto *records = config.option<ConfigOptionStrings>("bed_types", false);
+        BedTypeList list = parse_bed_types(records != nullptr ? records->values : std::vector<std::string>());
+        // The printer-wide Z offset of a printer with no list moves into the first bed type, which is
+        // what applies by default, so the file slices as it did and the offset is edited in one place.
+        // A sum that is not finite cannot be written into the record, so the old key keeps its value.
+        if (auto *z_offset = config.option<ConfigOptionFloat>("z_offset", false);
+            !has_list && z_offset != nullptr && z_offset->value != 0. &&
+            std::isfinite(list.types.front().z_offset + z_offset->value))
+        {
+            list.types.front().z_offset += z_offset->value;
+            z_offset->value = 0.;
+            config.option<ConfigOptionStrings>("bed_types", true)->values = serialize_bed_types(list.types);
+            DBG_COUNT_LOAD("Z_OFFSET_MIGRATED_TO_BED_TYPE");
+        }
+        bed_type->value = resolve_bed_type(list.types, bed_type->value, nullptr).name;
+    }
+    // A print profile's tuned nozzles in their one form, so the pin reads the same whatever order it was ticked in.
+    // A record that does not read, repeats an earlier identity or comes past the limit is dropped and counted; the
+    // records are written only when the form changes them.
+    if (auto *tuned = config.option<ConfigOptionStrings>("print_nozzles", false); tuned != nullptr)
+    {
+        const TunedNozzles pin = read_tuned_nozzles(config);
+        for (size_t i = 0; i < pin.rejected; ++i)
+            DBG_COUNT_LOAD("TUNED_NOZZLE_RECORD_REJECTED");
+        if (std::vector<std::string> records = serialize_nozzles(canonical_tuned_nozzles(pin.nozzles));
+            records != tuned->values)
+            tuned->values = std::move(records);
+    }
+    // The nozzle list and each extruder's installed nozzle agree: a printer without a list is seeded
+    // from its extruders, an identity the list lacks gets an entry, a list of the earlier form is
+    // rewritten in the current one, and nozzle and nozzle_hardened are sized to the extruders. The
+    // facts nozzle_diameter and nozzle_high_flow are never written.
+    {
+        const NozzleResolution nozzles = normalize_nozzles_into(config);
+        for (size_t i = 0; i < nozzles.added; ++i)
+            DBG_COUNT_LOAD("NOZZLE_ADDED_FOR_FACTS");
+        for (size_t i = 0; i < nozzles.full; ++i)
+            DBG_COUNT_LOAD("NOZZLE_LIST_FULL");
+        for (size_t i = 0; i < nozzles.rejected; ++i)
+            DBG_COUNT_LOAD("NOZZLES_RECORD_REJECTED");
+        for (size_t i = 0; i < nozzles.out_of_range; ++i)
+            DBG_COUNT_LOAD("NOZZLE_FACT_OUT_OF_RANGE");
+        for (size_t i = 0; i < nozzles.current_kept; ++i)
+            DBG_COUNT_LOAD("NOZZLE_CURRENT_IDENTIFIER_KEPT");
+    }
     if (config.option("filament_diameter") != nullptr)
     {
         // This config contains single or multiple filament presets.
@@ -360,7 +438,7 @@ size_t Preset::normalize(DynamicPrintConfig &config)
                 static_cast<ConfigOptionVectorBase *>(opt)->resize(n, defaults.option(key));
         }
         // The following keys are mandatory for the UI, but they are not part of FullPrintConfig, therefore they are handled separately.
-        for (const std::string &key : {"filament_settings_id"})
+        for (const std::string key : {"filament_settings_id"})
         {
             auto *opt = config.option(key, false);
             assert(opt == nullptr || opt->type() == coStrings);
@@ -627,6 +705,32 @@ void PresetCollection::add_default_preset(const std::vector<std::string> &keys,
     ++m_num_default_presets;
 }
 
+std::string PresetCollection::profile_config_from_loaded(DynamicPrintConfig &&loaded, const std::string &name,
+                                                         DynamicPrintConfig &profile_config)
+{
+    // Find a default preset for the config. The PrintPresetCollection provides different default preset based on the
+    // "printer_technology" field.
+    const Preset &default_preset = this->default_preset_for(loaded);
+    profile_config = default_preset.config;
+    profile_config.apply(std::move(loaded));
+    if (Preset::normalize(profile_config) > 0)
+        this->note_capped_on_load(name);
+    return Preset::remove_invalid_keys(profile_config, default_preset.config);
+}
+
+bool PresetCollection::config_as_loaded(DynamicPrintConfig &config, const std::string &name,
+                                        ConfigSubstitutions &listed)
+{
+    config.repair_for_saving(listed);
+    if (!config.reload_from_saved_text(listed))
+        return false;
+    // Built apart, so a step that throws leaves the config as it was read back
+    DynamicPrintConfig profile_config;
+    this->profile_config_from_loaded(std::move(config), name, profile_config);
+    config = std::move(profile_config);
+    return true;
+}
+
 // Load all presets found in dir_path.
 // Throws an exception on error.
 void PresetCollection::load_presets(const std::string &dir_path, const std::string &subdir,
@@ -638,6 +742,8 @@ void PresetCollection::load_presets(const std::string &dir_path, const std::stri
     boost::filesystem::path dir =
         boost::filesystem::absolute(boost::filesystem::path(dir_path) / subdir).make_preferred();
     m_dir_path = dir.string();
+    // The files this load switches are noted afresh
+    m_limits_usage_switched.clear();
     std::string errors_cummulative;
     // Store the loaded presets into a new vector, otherwise the binary search for already existing presets would be broken.
     // (see the "Preset already present, not loading" message).
@@ -677,23 +783,30 @@ void PresetCollection::load_presets(const std::string &dir_path, const std::stri
                 try
                 {
                     DynamicPrintConfig config;
-                    ConfigSubstitutions config_substitutions = config.load_from_ini(preset.file, substitution_rule);
-                    if (!config_substitutions.empty())
+                    ConfigSubstitutionContext context(substitution_rule);
+                    config.load_from_ini(preset.file, context);
+                    if (!context.substitutions.empty())
                         substitutions.push_back({preset.name, m_type, PresetConfigSubstitutions::Source::UserFile,
-                                                 preset.file, std::move(config_substitutions)});
-                    // Find a default preset for the config. The PrintPresetCollection provides different default preset based on the "printer_technology" field.
-                    const Preset &default_preset = this->default_preset_for(config);
-                    preset.config = default_preset.config;
-                    preset.config.apply(std::move(config));
-                    if (Preset::normalize(preset.config) > 0)
-                        this->note_capped_on_load(preset.name);
+                                                 preset.file, std::move(context.substitutions)});
+                    // A printer profile whose load switched How to apply limits is saved with the new mode later
+                    const bool limits_usage_switched = m_type == Preset::TYPE_PRINTER &&
+                                                       std::any_of(context.quiet.begin(), context.quiet.end(),
+                                                                   [](const ConfigSubstitution &record)
+                                                                   {
+                                                                       return record.opt_def != nullptr &&
+                                                                              record.opt_def->opt_key ==
+                                                                                  "machine_limits_usage";
+                                                                   });
                     // Report configuration fields, which are misplaced into a wrong group.
-                    std::string incorrect_keys = Preset::remove_invalid_keys(preset.config, default_preset.config);
+                    const std::string incorrect_keys = this->profile_config_from_loaded(std::move(config), preset.name,
+                                                                                        preset.config);
                     if (!incorrect_keys.empty())
                         BOOST_LOG_TRIVIAL(error)
                             << "Error in a preset file: The preset \"" << preset.file
                             << "\" contains the following incorrect keys: " << incorrect_keys << ", which were removed";
                     preset.loaded = true;
+                    if (limits_usage_switched)
+                        this->note_limits_usage_switched(preset.file);
                 }
                 catch (const std::ifstream::failure &err)
                 {
@@ -740,7 +853,11 @@ static bool profile_print_params_same(const DynamicPrintConfig &cfg_old, const D
          {"compatible_prints", "compatible_prints_condition", "compatible_printers", "compatible_printers_condition",
           "inherits", "print_settings_id", "filament_settings_id", "printer_settings_id", "filament_vendor",
           "printer_model", "printer_variant", "default_print_profile", "default_filament_profile", "print_host",
-          "printhost_apikey", "printhost_cafile"})
+          "printhost_apikey", "printhost_cafile",
+          // A project's nozzle list is unioned into its printer's when it loads, and its build plate list
+          // is merged into its printer's, so a list that differs only by entries one of them gained still
+          // matches
+          "nozzles", "bed_types"})
         diff.erase(std::remove(diff.begin(), diff.end(), key), diff.end());
     // Preset with the same name as stored inside the config exists.
     return diff.empty();
@@ -776,36 +893,22 @@ ExternalPreset PresetCollection::load_external_preset(
             // Just point to that already selected and edited profile.
             return ExternalPreset(&(*this->find_preset_internal(edited.name)), false);
     }
-    // Is there a preset already loaded with the name stored inside the config?
-    std::deque<Preset>::iterator it = this->find_preset_internal(original_name);
-    bool found = it != m_presets.end() && it->name == original_name;
-    if (!found)
+    // The preset of the name stored inside the config, or of a name it was renamed from, or, when the loaded preset may
+    // be selected, the one it inherits, whose settings the loaded ones then override. keep_bed_types_of_named_preset
+    // looks the preset up by the same function.
+    bool by_inherits = false;
+    const size_t target = this->find_external_target(original_name,
+                                                     select != LoadAndSelect::Never ? inherits : std::string(),
+                                                     by_inherits);
+    const bool found = target != size_t(-1);
+    std::deque<Preset>::iterator it = found ? m_presets.begin() + target : m_presets.end();
+    if (found && profile_print_params_same(it->config, cfg) && (by_inherits || it->is_visible))
     {
-        // Try to match the original_name against the "renamed_from" profile names of loaded system profiles.
-        it = this->find_preset_renamed(original_name);
-        found = it != m_presets.end();
-    }
-    if (found && profile_print_params_same(it->config, cfg) && it->is_visible)
-    {
-        // The preset exists and is visible and it matches the values stored inside config.
+        // The preset exists and it matches the values stored inside config. One found by its own name must also be
+        // visible.
         if (select == LoadAndSelect::Always)
-            this->select_preset(it - m_presets.begin());
+            this->select_preset(target);
         return ExternalPreset(&(*it), false);
-    }
-    if (!found && select != LoadAndSelect::Never && !inherits.empty())
-    {
-        // Try to use a system profile as a base to select the system profile
-        // and override its settings with the loaded ones.
-        assert(it == m_presets.end());
-        it = this->find_preset_internal(inherits);
-        found = it != m_presets.end() && it->name == inherits;
-        if (found && profile_print_params_same(it->config, cfg))
-        {
-            // The system preset exists and it matches the values stored inside config.
-            if (select == LoadAndSelect::Always)
-                this->select_preset(it - m_presets.begin());
-            return ExternalPreset(&(*it), false);
-        }
     }
     if (found)
     {
@@ -887,6 +990,83 @@ ExternalPreset PresetCollection::load_external_preset(
     return ExternalPreset(&preset, false);
 }
 
+size_t PresetCollection::find_external_target(const std::string &original_name, const std::string &inherits,
+                                              bool &by_inherits) const
+{
+    by_inherits = false;
+    if (const auto it = this->find_preset_internal(original_name); it != m_presets.end() && it->name == original_name)
+        return size_t(it - m_presets.begin());
+    // A name the loaded system profiles were renamed from
+    if (const auto it = this->find_preset_renamed(original_name); it != m_presets.end())
+        return size_t(it - m_presets.begin());
+    if (!inherits.empty())
+        if (const auto it = this->find_preset_internal(inherits); it != m_presets.end() && it->name == inherits)
+        {
+            by_inherits = true;
+            return size_t(it - m_presets.begin());
+        }
+    return size_t(-1);
+}
+
+// The printer's entry of a loaded file's inherits_cummulative, read before Preset::normalize, at the place
+// load_config_file_config reads it after the normalization. inherits_cummulative holds the print's entry, one for each
+// extruder, then the printer's. The normalization cuts the nozzles to MAX_EXTRUDERS and sizes the filament diameters to
+// them, so the load reads at the nozzle count plus 1, whatever the file's filament diameters are. In a file with more
+// nozzles than that, the cap keeps the printer's entry last in a list of MAX_EXTRUDERS + 2 entries or more. Empty when
+// the file has no such entry.
+static std::string inherited_printer_name(const DynamicPrintConfig &file_config)
+{
+    const auto *nozzles = file_config.option<ConfigOptionFloats>("nozzle_diameter");
+    const auto *inherited = file_config.option<ConfigOptionStrings>("inherits_cummulative");
+    if (nozzles == nullptr || inherited == nullptr)
+        return {};
+    const size_t count = nozzles->values.size();
+    if (count <= MAX_EXTRUDERS)
+        return count + 1 < inherited->values.size() ? inherited->values[count + 1] : std::string();
+    return inherited->values.size() >= MAX_EXTRUDERS + 2 ? inherited->values.back() : std::string();
+}
+
+bool PresetCollection::keep_bed_types_of_named_preset(DynamicPrintConfig &file_config) const
+{
+    if (has_bed_type_list(file_config))
+        return false;
+    // The names load_config_file_config hands load_external_preset: the file's printer name and the name its printer
+    // inherits
+    const ConfigOptionString *printer_name = file_config.option<ConfigOptionString>("printer_settings_id");
+    bool by_inherits = false;
+    const size_t target = this->find_external_target(printer_name != nullptr ? printer_name->value : std::string(),
+                                                     inherited_printer_name(file_config), by_inherits);
+    if (target == size_t(-1))
+        return false;
+
+    // The selected preset may hold an installed plate the user picked since it was saved
+    const DynamicPrintConfig &printer = target == m_idx_selected ? m_edited_preset.config : m_presets[target].config;
+    const ConfigOptionFloat *file_z_offset = file_config.option<ConfigOptionFloat>("z_offset");
+    const double asked = file_z_offset != nullptr ? file_z_offset->value : 0.;
+    for (const char *key : {"bed_types", "bed_type", "z_offset"})
+        if (const ConfigOption *option = printer.option(key); option != nullptr)
+            file_config.set_key_value(key, option->clone());
+    DBG_COUNT_LOAD("BED_TYPES_KEPT_FOR_FILE_WITHOUT_LIST");
+
+    // What the printer prints at: its own z_offset and its installed plate's offset, as the engine adds them
+    const ConfigOptionStrings *records = printer.option<ConfigOptionStrings>("bed_types");
+    const ConfigOptionString *installed = printer.option<ConfigOptionString>("bed_type");
+    const BedType plate =
+        resolve_bed_type(parse_bed_types(records != nullptr ? records->values : std::vector<std::string>()).types,
+                         installed != nullptr ? std::string_view(installed->value) : std::string_view(), nullptr);
+    const ConfigOptionFloat *printer_z_offset = printer.option<ConfigOptionFloat>("z_offset");
+    const double prints_at = (printer_z_offset != nullptr ? printer_z_offset->value : 0.) + plate.z_offset;
+    if (!(std::abs(asked - prints_at) <= kZOffsetCopyTolerance))
+    {
+        DBG_COUNT_LOAD("Z_OFFSET_OF_FILE_NOT_USED");
+        BOOST_LOG_TRIVIAL(warning) << "A file with no build plate list was opened on printer \""
+                                   << m_presets[target].name << "\", which keeps its installed build plate \""
+                                   << plate.name << "\": the file's Z offset of " << asked
+                                   << " mm is not used, and the printer prints at " << prints_at << " mm";
+    }
+    return true;
+}
+
 Preset &PresetCollection::load_preset(const std::string &path, const std::string &name, DynamicPrintConfig &&config,
                                       bool select)
 {
@@ -894,7 +1074,11 @@ Preset &PresetCollection::load_preset(const std::string &path, const std::string
     if (it == m_presets.end() || it->name != name)
     {
         // The preset was not found. Create a new preset.
+        const size_t idx = size_t(it - m_presets.begin());
         it = m_presets.emplace(it, Preset(m_type, name, false));
+        // An insert at or ahead of the selected preset moves it one place on, so it stays the selected one
+        if (m_idx_selected != size_t(-1) && idx <= m_idx_selected)
+            ++m_idx_selected;
     }
     Preset &preset = *it;
     preset.file = path;
@@ -1100,6 +1284,112 @@ bool PresetCollection::delete_preset(const std::string &name)
     this->select_preset_by_name(selected_preset_name, true);
 
     return true;
+}
+
+std::string PresetCollection::renamed_file_path(const std::string &new_name) const
+{
+    if (m_idx_selected >= m_presets.size())
+        return std::string();
+    return (boost::filesystem::path(this->get_selected_preset().file).parent_path() / (new_name + ".ini"))
+        .make_preferred()
+        .string();
+}
+
+PresetRenameRefusal PresetCollection::name_or_file_taken(const std::string &name, const std::string &file,
+                                                         const std::string &own_file, size_t excluded_idx) const
+{
+    if (index_of_name_case_ignored(name, excluded_idx) != size_t(-1))
+        return PresetRenameRefusal::NameInUse;
+
+    // The file exists and is not the preset's own (another preset's, or no loaded preset's); an error of either
+    // call reads as false
+    boost::system::error_code exists_error;
+    const bool file_exists = boost::filesystem::exists(file, exists_error) && !exists_error;
+    boost::system::error_code own_error;
+    const bool is_own_file = file_exists && boost::filesystem::equivalent(file, own_file, own_error) && !own_error;
+    if (file_exists && !is_own_file)
+        return PresetRenameRefusal::FileExists;
+
+    return PresetRenameRefusal::None;
+}
+
+PresetRenameRefusal PresetCollection::rename_refusal(const std::string &new_name) const
+{
+    if (m_idx_selected >= m_presets.size())
+        return PresetRenameRefusal::NotRenamable;
+    const Preset &selected = this->get_selected_preset();
+    if (!selected.is_renamable())
+        return PresetRenameRefusal::NotRenamable;
+
+    // A plain file name, with no folder part
+    const std::string file_name = new_name + ".ini";
+    if (new_name.empty() || boost::filesystem::path(file_name).filename().string() != file_name)
+        return PresetRenameRefusal::InvalidName;
+
+    return name_or_file_taken(new_name, renamed_file_path(new_name), selected.file, m_idx_selected);
+}
+
+size_t PresetCollection::index_of_name_case_ignored(const std::string &name, size_t excluded_idx) const
+{
+    // The rename dialog's comparison: letter case ignored, the default presets included
+    const std::string lower_name = boost::to_lower_copy(name);
+    for (size_t idx = 0; idx < m_presets.size(); ++idx)
+        if (idx != excluded_idx && boost::to_lower_copy(m_presets[idx].name) == lower_name)
+            return idx;
+    return size_t(-1);
+}
+
+ProfileNameVerdict PresetCollection::import_name_verdict(const std::string &name) const
+{
+    auto verdict_of = [](const Preset &preset)
+    {
+        ProfileNameVerdict verdict;
+        verdict.taken_by = preset.name;
+        if (preset.is_default || preset.is_system)
+            verdict.state = ProfileNameState::Protected;
+        else if (preset.is_external)
+            verdict.state = ProfileNameState::Occupied;
+        else
+            verdict.state = ProfileNameState::Replaces;
+        return verdict;
+    };
+
+    for (const Preset &preset : m_presets)
+        if (preset.name == name)
+            return verdict_of(preset);
+    if (const size_t idx = index_of_name_case_ignored(name, size_t(-1)); idx != size_t(-1))
+        return verdict_of(m_presets[idx]);
+
+    ProfileNameVerdict verdict;
+    // A name that is not its own cleaned form never reaches the disk
+    if (clean_profile_name(name).name != name)
+    {
+        verdict.state = ProfileNameState::Unusable;
+        return verdict;
+    }
+    if (m_dir_path.empty())
+        return verdict;
+
+    // ".ini" is added whatever the name ends in; an error of the test reads as "does not exist"
+    const boost::filesystem::path file = (boost::filesystem::path(m_dir_path) / (name + ".ini")).make_preferred();
+    boost::system::error_code exists_error;
+    if (!boost::filesystem::exists(file, exists_error) || exists_error)
+        return verdict;
+
+    // The file is a preset's when the file system calls it that preset's own file: a name that differs in the case
+    // of a letter outside A to Z, or the file's short name, is that preset where the file system says so. An error
+    // or an empty file reads as "not the same".
+    for (const Preset &preset : m_presets)
+    {
+        if (preset.file.empty())
+            continue;
+        boost::system::error_code same_error;
+        if (boost::filesystem::equivalent(file, boost::filesystem::path(preset.file), same_error) && !same_error)
+            return verdict_of(preset);
+    }
+    verdict.state = ProfileNameState::Occupied;
+    verdict.taken_by = file.string();
+    return verdict;
 }
 
 const Preset *PresetCollection::get_selected_preset_parent() const
@@ -1328,8 +1618,8 @@ void add_correct_opts_to_diff(const std::string &opt_key, t_config_option_keys &
         return;
     }
 
-    // Special handling for print_nozzle_diameters which might have empty values
-    if (opt_key == "print_nozzle_diameters")
+    // Special handling for print_nozzles which might have empty values
+    if (opt_key == "print_nozzles")
     {
         if (opt_init->values.empty() && opt_cur->values.empty())
         {
@@ -1356,17 +1646,20 @@ void add_correct_opts_to_diff(const std::string &opt_key, t_config_option_keys &
 // list of options with vector variable, which is independent from number of extruders
 static const std::set<std::string> independent_from_extruder_number_options = {
     "bed_shape",
+    // One record per bed type, not per extruder
+    "bed_types",
     "compatible_printers",
     "compatible_prints",
     "filament_ramming_parameters",
     "gcode_substitutions",
+    // One record per nozzle, not per extruder
+    "nozzles",
     "post_process",
     "preprocessing_scripts_filament",
     "preprocessing_scripts_print",
     "preprocessing_scripts_printer",
-    // These are print preset options that should be treated as single values, not indexed by extruder
-    "print_nozzle_diameters",
-    "print_high_flow_nozzle",
+    // One record per tuned nozzle of the print preset, not per extruder
+    "print_nozzles",
 };
 
 bool PresetCollection::is_independent_from_extruder_number_option(const std::string &opt_key)
@@ -1456,12 +1749,12 @@ bool PresetCollection::is_dirty(const Preset *edited, const Preset *reference)
 {
     if (edited != nullptr && reference != nullptr)
     {
-        // Special handling for print presets with print_nozzle_diameters
+        // Special handling for print presets with print_nozzles
         if (edited->type == Preset::TYPE_PRINT)
         {
-            // Ensure both configs have print_nozzle_diameters before comparison
-            bool edited_has = edited->config.has("print_nozzle_diameters");
-            bool ref_has = reference->config.has("print_nozzle_diameters");
+            // Ensure both configs have print_nozzles before comparison
+            bool edited_has = edited->config.has("print_nozzles");
+            bool ref_has = reference->config.has("print_nozzles");
 
             if (edited_has != ref_has)
             {
@@ -1487,7 +1780,7 @@ bool PresetCollection::is_dirty(const Preset *edited, const Preset *reference)
             if (is_dirty)
                 return true;
         }
-        catch (const std::exception &ex)
+        catch (const std::exception &)
         {
             return true; // Consider it dirty if comparison fails
         }
@@ -1519,15 +1812,89 @@ std::vector<std::string> PresetCollection::dirty_options(const Preset *edited, c
         for (auto &opt_key : optional_keys)
             if (reference->config.has(opt_key) != edited->config.has(opt_key))
                 changed.emplace_back(opt_key);
-
-        // For printer presets, exclude nozzle_diameter from the dirty list since it's controlled by print presets
-        if (edited != nullptr && edited->type == Preset::TYPE_PRINTER)
-        {
-            changed.erase(std::remove(changed.begin(), changed.end(), "nozzle_diameter"), changed.end());
-            changed.erase(std::remove(changed.begin(), changed.end(), "nozzle_high_flow"), changed.end());
-        }
     }
     return changed;
+}
+
+std::vector<std::string> PresetCollection::edited_dirty_options(const Preset *edited, const Preset *reference,
+                                                                const bool deep_compare /*= false*/)
+{
+    std::vector<std::string> changed = dirty_options(edited, reference, deep_compare);
+    // For printer presets, the installed nozzle's four keys get no per-key mark: they are set in the
+    // nozzle editor, not edited as settings. The deep compare lists them per extruder ("nozzle_diameter#1"),
+    // so the match is on the base key. The installed build plate and the plate list get none either: the
+    // build plates editor writes them into both copies, so they are never a per-key edit. Two named presets
+    // compared with dirty_options still list them
+    if (edited != nullptr && reference != nullptr && edited->type == Preset::TYPE_PRINTER)
+        changed.erase(std::remove_if(changed.begin(), changed.end(),
+                                     [](const std::string &key)
+                                     {
+                                         const std::string base = key.substr(0, key.find('#'));
+                                         return base == "nozzle_diameter" || base == "nozzle_high_flow" ||
+                                                base == "nozzle" || base == "nozzle_hardened" || base == "bed_type" ||
+                                                base == "bed_types";
+                                     }),
+                      changed.end());
+    return changed;
+}
+
+std::string PresetCollection::option_of_key(const std::string &key)
+{
+    return key.substr(0, key.find('#'));
+}
+
+size_t PresetCollection::apply_listed_options(DynamicPrintConfig &to, const DynamicPrintConfig &from,
+                                              const std::vector<std::string> &keys)
+{
+    const std::vector<std::string> &extruder_keys = print_config_def.extruder_option_keys();
+    size_t left_out = 0;
+    for (const std::string &key : keys)
+    {
+        const std::string name = option_of_key(key);
+        if (to.def()->get(name) == nullptr)
+        {
+            DBG_COUNT_LOAD("PRESET_OPTION_ELEMENT_UNUSABLE");
+            ++left_out;
+            continue;
+        }
+
+        const size_t hash = key.find('#');
+        if (hash == std::string::npos)
+        {
+            to.apply_only(from, {key});
+            continue;
+        }
+
+        // One element: an index of one to four digits, and a non-empty source vector of the target's type
+        const std::string index_text = key.substr(hash + 1);
+        const bool index_ok = !index_text.empty() && index_text.size() <= 4 &&
+                              std::all_of(index_text.begin(), index_text.end(),
+                                          [](char c) { return c >= '0' && c <= '9'; });
+        ConfigOption *target_option = to.option(name);
+        const ConfigOption *source_option = from.option(name);
+        if (!index_ok || target_option == nullptr || source_option == nullptr || !target_option->is_vector() ||
+            !source_option->is_vector() || target_option->type() != source_option->type() ||
+            static_cast<const ConfigOptionVectorBase *>(source_option)->empty())
+        {
+            DBG_COUNT_LOAD("PRESET_OPTION_ELEMENT_UNUSABLE");
+            ++left_out;
+            continue;
+        }
+
+        auto *target = static_cast<ConfigOptionVectorBase *>(target_option);
+        const size_t i = size_t(std::stoul(index_text));
+        // An extruder the target does not have stays out, so the vector keeps one value per extruder; set_at
+        // would grow it. Any other vector grows by its first value, which is what is read for a missing element.
+        if (i >= target->size() && std::find(extruder_keys.begin(), extruder_keys.end(), name) != extruder_keys.end())
+        {
+            DBG_COUNT_LOAD("PRESET_OPTION_ELEMENT_BEYOND_TARGET");
+            ++left_out;
+            continue;
+        }
+        // Element i of the source, or its first element when it is shorter (the element the comparison held)
+        target->set_at(source_option, i, i);
+    }
+    return left_out;
 }
 
 // Select a new preset. This resets all the edits done to the currently selected preset.
@@ -2543,6 +2910,1077 @@ size_t ExtruderFilaments::update_compatible_internal(const PresetWithVendorProfi
     }
 
     return m_idx_selected;
+}
+
+std::vector<const PresetConfigSubstitutions *> substituted_profile_files(const PresetsConfigSubstitutions &substitutions)
+{
+    std::vector<const PresetConfigSubstitutions *> files;
+    for (const PresetConfigSubstitutions &entry : substitutions)
+    {
+        if (entry.preset_source != PresetConfigSubstitutions::Source::UserFile || entry.preset_file.empty())
+            continue;
+        // A file named twice is taken at its first entry
+        const bool taken = std::any_of(files.begin(), files.end(), [&entry](const PresetConfigSubstitutions *file)
+                                       { return file->preset_file == entry.preset_file; });
+        if (!taken)
+            files.push_back(&entry);
+    }
+    return files;
+}
+
+namespace
+{
+
+// A refused replace is tried again 20 ms later, 25 tries at most: about 0.75 s on the default timer, on which a wait
+// of 20 ms lasts two ticks
+constexpr int profile_replace_tries = 25;
+constexpr std::chrono::milliseconds profile_replace_wait{20};
+
+// The new file's name beside the profile file is drawn this many times at most
+constexpr int profile_new_name_draws = 8;
+
+// A text read on Windows ends at this byte
+constexpr char text_end_byte = '\x1A';
+
+struct FileCloser
+{
+    void operator()(FILE *file) const { std::fclose(file); }
+};
+using FileHandle = std::unique_ptr<FILE, FileCloser>;
+
+const char *profile_rewrite_name(ProfileRewrite outcome)
+{
+    switch (outcome)
+    {
+    case ProfileRewrite::Written:
+        return "Written";
+    case ProfileRewrite::Clean:
+        return "Clean";
+    case ProfileRewrite::Unreadable:
+        return "Unreadable";
+    case ProfileRewrite::Changed:
+        return "Changed";
+    case ProfileRewrite::NotWritten:
+        return "NotWritten";
+    case ProfileRewrite::Unstable:
+        return "Unstable";
+    case ProfileRewrite::NotReplaced:
+        return "NotReplaced";
+    }
+    return "unknown";
+}
+
+const char *profile_store_name(ProfileStore outcome)
+{
+    switch (outcome)
+    {
+    case ProfileStore::Stored:
+        return "Stored";
+    case ProfileStore::NameRefused:
+        return "NameRefused";
+    case ProfileStore::NotWritten:
+        return "NotWritten";
+    case ProfileStore::NotReplaced:
+        return "NotReplaced";
+    }
+    return "unknown";
+}
+
+// A reason from an error: its number, and the system's message after it when that is plain ASCII. A Windows that holds
+// no US English messages gives them in its own code page, which is not UTF-8, so the number stands alone there.
+std::string error_reason(const std::error_code &error)
+{
+    std::string reason = "error " + std::to_string(error.value());
+    const std::string message = error.message();
+    const bool plain =
+        std::all_of(message.begin(), message.end(), [](char c)
+                    { return static_cast<unsigned char>(c) >= 0x20 && static_cast<unsigned char>(c) <= 0x7E; });
+    if (!message.empty() && plain)
+        reason += ": " + message;
+    return reason;
+}
+
+// Reads a file's bytes through the C runtime in binary. The read is whole when the stream ends with its end flag set
+// and its error flag clear, and as many bytes were read as the file holds. A stream of the C++ library never reports
+// a failed read on Windows, and a text read there ends at a byte 0x1A without an error.
+bool read_whole_file(const std::string &path, std::string &bytes, std::string &reason)
+{
+    bytes.clear();
+    FileHandle file(boost::nowide::fopen(path.c_str(), "rb"));
+    if (!file)
+    {
+        const int error = errno;
+        reason = error_reason(std::error_code(error, std::generic_category()));
+        return false;
+    }
+    std::vector<char> buffer(65536);
+    while (true)
+    {
+        const size_t read = std::fread(buffer.data(), 1, buffer.size(), file.get());
+        if (read == 0)
+            break;
+        bytes.append(buffer.data(), read);
+    }
+    const bool at_end = std::feof(file.get()) != 0;
+    const bool failed = std::ferror(file.get()) != 0;
+    file.reset();
+    boost::system::error_code ec;
+    const boost::uintmax_t size = boost::filesystem::file_size(path, ec);
+    if (!at_end || failed || ec || size != bytes.size())
+    {
+        reason = "the file was not read whole";
+        return false;
+    }
+    return true;
+}
+
+// Moves the new file over the old one with one rename, which replaces the old file whole or leaves it as it was and
+// never moves it aside. Every refusal of the class "permission denied" is tried again, whatever its cause; another
+// handle on either file, a scanner's among them, is one cause.
+std::error_code replace_profile_file(const std::string &from, const std::string &to)
+{
+    boost::system::error_code ec;
+    for (int tries = 1;; ++tries)
+    {
+        boost::filesystem::rename(from, to, ec);
+        if (!ec || ec != boost::system::errc::permission_denied || tries == profile_replace_tries)
+            break;
+        DBG_COUNT_LOAD("PROFILE_FILE_REPLACE_WAITED");
+        std::this_thread::sleep_for(profile_replace_wait);
+    }
+    // The system's error is passed on in the system category, so its sentence is the system's own
+    if (ec && ec.category() == boost::system::system_category())
+        return std::error_code(ec.value(), std::system_category());
+    // Read as const, the error code has one conversion to std::error_code
+    const boost::system::error_code &last = ec;
+    return last;
+}
+
+bool substitution_is_complete(const ConfigSubstitution &substitution)
+{
+    return substitution.opt_def != nullptr && substitution.new_value != nullptr;
+}
+
+// The same key, the same loaded text and the same substitute as serialized
+bool same_substitution(const ConfigSubstitution &a, const ConfigSubstitution &b)
+{
+    return a.opt_def->opt_key == b.opt_def->opt_key && a.old_value == b.old_value &&
+           a.new_value->serialize() == b.new_value->serialize();
+}
+
+// Whether the configuration holds every listed key with the text that the key's last listed substitute serializes to
+bool holds_listed_substitutes(const DynamicPrintConfig &config, const ConfigSubstitutions &listed)
+{
+    for (const ConfigSubstitution &substitution : listed)
+    {
+        const std::string &key = substitution.opt_def->opt_key;
+        const auto last = std::find_if(listed.rbegin(), listed.rend(), [&key](const ConfigSubstitution &other)
+                                       { return other.opt_def->opt_key == key; });
+        const ConfigOption *option = config.option(key);
+        if (option == nullptr || option->serialize() != last->new_value->serialize())
+            return false;
+    }
+    return true;
+}
+
+bool configs_alike(const DynamicPrintConfig &config, const DynamicPrintConfig &again, std::string &first_key);
+
+// Whether the new file's text loads to the configuration it was saved from, key for key; otherwise the first key that
+// does not, or none when the text does not load
+bool loads_back_alike(const std::string &text, const DynamicPrintConfig &config, std::string &first_key)
+{
+    first_key.clear();
+    DynamicPrintConfig again;
+    ConfigSubstitutions substituted;
+    try
+    {
+        ptree tree;
+        std::istringstream in(text);
+        boost::property_tree::read_ini(in, tree);
+        substituted = again.load(tree, ForwardCompatibilitySubstitutionRule::Enable);
+    }
+    catch (...)
+    {
+        return false;
+    }
+    if (!substituted.empty())
+    {
+        if (substituted.front().opt_def != nullptr)
+            first_key = substituted.front().opt_def->opt_key;
+        return false;
+    }
+    return configs_alike(config, again, first_key);
+}
+
+// Whether the two configurations hold the same keys, each with the same text; otherwise the first key that differs
+bool configs_alike(const DynamicPrintConfig &config, const DynamicPrintConfig &again, std::string &first_key)
+{
+    first_key.clear();
+    t_config_option_keys keys = config.keys();
+    t_config_option_keys again_keys = again.keys();
+    std::sort(keys.begin(), keys.end());
+    std::sort(again_keys.begin(), again_keys.end());
+    if (keys != again_keys)
+    {
+        t_config_option_keys differing;
+        std::set_symmetric_difference(keys.begin(), keys.end(), again_keys.begin(), again_keys.end(),
+                                      std::back_inserter(differing));
+        if (!differing.empty())
+            first_key = differing.front();
+        return false;
+    }
+    for (const std::string &key : keys)
+        if (config.opt_serialize(key) != again.opt_serialize(key))
+        {
+            first_key = key;
+            return false;
+        }
+    return true;
+}
+
+// Writes `bytes` to a new file beside `path`: under a name of its own that no load reads, through the C runtime in
+// `open_mode`, flushed to the disk before it is closed, then on Linux and macOS given the old file's mode when there
+// is an old file, then read back whole into `written`. new_file is set when the name is drawn. On a failure the reason
+// is a fixed phrase, and the error is that of the C runtime call that failed; a failure that is no call's carries none.
+bool write_new_file_beside(const std::string &path, const std::string &bytes, const char *open_mode,
+                           std::string &new_file, std::string &written, std::string &reason, std::error_code &error)
+{
+    namespace fs = boost::filesystem;
+    boost::system::error_code ec;
+
+    std::string name;
+    for (int draw = 0; draw < profile_new_name_draws && name.empty(); ++draw)
+    {
+        std::string candidate = path + "." + fs::unique_path("%%%%%%%%%%%%").string() + ".rewrite";
+        if (fs::symlink_status(candidate, ec).type() == fs::file_not_found)
+            name = std::move(candidate);
+    }
+    if (name.empty())
+    {
+        reason = "no free name for the new file";
+        return false;
+    }
+    new_file = name;
+
+    // With the error of the first call that fails
+    clear_c_runtime_error();
+    FILE *file = boost::nowide::fopen(new_file.c_str(), open_mode);
+    if (file == nullptr)
+    {
+        error = c_runtime_error();
+        reason = "the new file could not be written";
+        return false;
+    }
+    clear_c_runtime_error();
+    const bool all_written = std::fwrite(bytes.data(), 1, bytes.size(), file) == bytes.size();
+    if (!all_written)
+        error = c_runtime_error();
+    // On the disk before the file takes the profile's name, so a power loss never leaves the name on unwritten data
+    bool flushed = false;
+    if (all_written)
+    {
+        clear_c_runtime_error();
+#ifdef _WIN32
+        flushed = std::fflush(file) == 0 && _commit(_fileno(file)) == 0;
+#else
+        flushed = std::fflush(file) == 0 && fsync(fileno(file)) == 0;
+#endif
+        if (!flushed)
+            error = c_runtime_error();
+    }
+    clear_c_runtime_error();
+    const bool closed = std::fclose(file) == 0;
+    if (!closed && all_written && flushed)
+        error = c_runtime_error();
+    if (!all_written || !flushed || !closed)
+    {
+        reason = "the new file could not be written";
+        return false;
+    }
+
+#ifndef _WIN32
+    // The old file's mode, set straight after the write; until it is set the new file has the creation mask's mode,
+    // for the length of the write
+    const fs::file_status old_status = fs::status(path, ec);
+    if (old_status.type() != fs::file_not_found)
+    {
+        const fs::perms old_mode = old_status.permissions() & fs::perms_mask;
+        bool kept = !ec;
+        if (kept)
+        {
+            fs::permissions(new_file, old_mode, ec);
+            kept = !ec;
+        }
+        if (kept)
+        {
+            const fs::perms new_mode = fs::status(new_file, ec).permissions() & fs::perms_mask;
+            kept = !ec && new_mode == old_mode;
+        }
+        if (!kept)
+        {
+            reason = "the file's permissions could not be kept";
+            return false;
+        }
+    }
+#endif
+
+    std::string read_reason;
+    if (!read_whole_file(new_file, written, read_reason))
+    {
+        reason = "the new file could not be read back";
+        return false;
+    }
+    return true;
+}
+
+// Writes the new file of a profile file beside `path`, for the rewrite and for the import's store: the text save
+// writes, in text mode, as write_new_file_beside writes a file
+bool write_new_profile_file(const std::string &path, const DynamicPrintConfig &config, std::string &new_file,
+                            std::string &written, std::string &reason, std::error_code &error)
+{
+    std::ostringstream text;
+    config.write_ini(text);
+    if (!write_new_file_beside(path, text.str(), "w", new_file, written, reason, error))
+        return false;
+
+    // A save writes one header line and one line per key, and no value holds a line end, so a file with fewer line
+    // ends or without one at its end was cut short. A byte 0x1A would end the next start's read of it.
+    const size_t line_ends = size_t(std::count(written.begin(), written.end(), '\n'));
+    if (written.empty() || written.back() != '\n' || line_ends != config.keys().size() + 1)
+    {
+        reason = "the new file was not written whole";
+        return false;
+    }
+    if (written.find(text_end_byte) != std::string::npos)
+    {
+        reason = "the new file holds a byte that ends a text file";
+        return false;
+    }
+    return true;
+}
+
+// The steps of the rewrite. new_file is set when the new file's name is drawn, just before the file is written.
+ProfileRewriteResult rewrite_profile_file_steps(const PresetConfigSubstitutions &listed, ProfileReplace replace,
+                                                std::string &new_file)
+{
+    namespace fs = boost::filesystem;
+    const std::string &path = listed.preset_file;
+
+    // The name: a replace would put a plain file where a link was
+    boost::system::error_code ec;
+    const fs::file_status name_status = fs::symlink_status(path, ec);
+    if (ec || name_status.type() == fs::file_not_found || name_status.type() == fs::status_error)
+        return {ProfileRewrite::Unreadable, "there is no such file"};
+    if (name_status.type() == fs::symlink_file)
+        return {ProfileRewrite::NotWritten, "the file is a link"};
+    if (name_status.type() != fs::regular_file)
+        return {ProfileRewrite::Unreadable, "not a regular file"};
+
+    // Read, whole. The start on Windows reads a file only up to a byte 0x1A, so such a file is never rewritten.
+    std::string bytes;
+    std::string reason;
+    if (!read_whole_file(path, bytes, reason))
+        return {ProfileRewrite::Unreadable, reason};
+    if (bytes.find(text_end_byte) != std::string::npos)
+        return {ProfileRewrite::Unreadable, "the file holds a byte that ends a text file"};
+
+    // Parse and load, as a load of the file does after its open. An exception's own text is never passed on: the
+    // loader's message can hold a setting's whole text.
+    ptree tree;
+    try
+    {
+        std::istringstream in(bytes);
+        boost::property_tree::read_ini(in, tree);
+    }
+    catch (const boost::property_tree::ini_parser_error &err)
+    {
+        return {ProfileRewrite::Unreadable, "line " + std::to_string(err.line()) + " is not a setting"};
+    }
+    // Every load ignores the lines under a section header, and a rewrite would delete them
+    for (const ptree::value_type &child : tree)
+        if (!child.second.empty())
+            return {ProfileRewrite::Unreadable, "the file holds a section"};
+    DynamicPrintConfig config;
+    ConfigSubstitutions loaded;
+    try
+    {
+        loaded = config.load(tree, ForwardCompatibilitySubstitutionRule::Enable);
+    }
+    catch (...)
+    {
+        return {ProfileRewrite::Unreadable, "a setting of the file does not load"};
+    }
+
+    // The listing is the consent: nothing is written unless the load substitutes exactly what was listed
+    if (!std::all_of(loaded.begin(), loaded.end(), substitution_is_complete) ||
+        !std::all_of(listed.substitutions.begin(), listed.substitutions.end(), substitution_is_complete))
+        return {ProfileRewrite::Changed, {}};
+    if (loaded.empty())
+    {
+        // Clean only when the file holds the listed substitutes; an emptied file or another value is a change
+        if (!holds_listed_substitutes(config, listed.substitutions))
+            return {ProfileRewrite::Changed, {}};
+        DBG_COUNT_LOAD("PROFILE_FILE_REWRITE_CLEAN");
+        return {ProfileRewrite::Clean, {}};
+    }
+    if (loaded.size() != listed.substitutions.size() ||
+        !std::equal(loaded.begin(), loaded.end(), listed.substitutions.begin(), same_substitution))
+        return {ProfileRewrite::Changed, {}};
+
+    // Writable: this mode neither creates nor truncates, and nothing is written through it
+    if (!FileHandle(boost::nowide::fopen(path.c_str(), "r+b")))
+        return {ProfileRewrite::NotWritten, "the file cannot be opened for writing"};
+
+    // The new file, beside the old one under a name of its own that no load reads
+    std::string written;
+    std::error_code write_error;
+    if (!write_new_profile_file(path, config, new_file, written, reason, write_error))
+        return {ProfileRewrite::NotWritten, reason};
+    std::string unstable_key;
+    if (!loads_back_alike(written, config, unstable_key))
+    {
+        DBG_COUNT_LOAD("PROFILE_FILE_REWRITE_UNSTABLE");
+        return {ProfileRewrite::Unstable, unstable_key};
+    }
+
+    // Replace
+    if (replace == nullptr)
+        return {ProfileRewrite::NotReplaced, "an error inside the rewrite"};
+    if (const std::error_code error = replace(new_file, path))
+        return {ProfileRewrite::NotReplaced, error_reason(error)};
+    return {ProfileRewrite::Written, {}};
+}
+
+// Removes the new file on every outcome but Written, then counts and logs the outcome. A reason never holds a value.
+void finish_profile_rewrite(const std::string &path, const std::string &new_file, const ProfileRewriteResult &result)
+{
+    if (result.outcome != ProfileRewrite::Written && !new_file.empty())
+    {
+        boost::system::error_code ec;
+        boost::filesystem::remove(new_file, ec);
+        // A new file that could not be removed stays beside the profile: counted and named
+        if (ec)
+        {
+            DBG_COUNT_LOAD("PROFILE_FILE_REWRITE_STRAY");
+            BOOST_LOG_TRIVIAL(error) << "Profile file rewrite: the new file could not be removed: " << new_file;
+        }
+    }
+    if (result.outcome == ProfileRewrite::Written)
+        DBG_COUNT_LOAD("PROFILE_FILE_REWRITTEN");
+    else if (result.outcome != ProfileRewrite::Clean)
+    {
+        DBG_COUNT_LOAD("PROFILE_FILE_REWRITE_FAILED");
+        BOOST_LOG_TRIVIAL(error) << "Profile file not rewritten: " << path << ": "
+                                 << profile_rewrite_name(result.outcome) << " (" << result.reason << ")";
+    }
+    BOOST_LOG_TRIVIAL(info) << "Profile file rewrite: " << path << ": " << profile_rewrite_name(result.outcome);
+}
+
+} // namespace
+
+ProfileRewriteResult rewrite_profile_file(const PresetConfigSubstitutions &listed)
+{
+    return rewrite_profile_file(listed, &replace_profile_file);
+}
+
+ProfileRewriteResult rewrite_profile_file(const PresetConfigSubstitutions &listed, ProfileReplace replace)
+{
+    std::string new_file;
+    ProfileRewriteResult result{ProfileRewrite::Unreadable, {}};
+    try
+    {
+        result = rewrite_profile_file_steps(listed, replace, new_file);
+    }
+    catch (...)
+    {
+        // Every exception of every kind; its own text is never passed on. The outcome is set first, which allocates
+        // nothing, and the phrase in a try of its own, so no exception leaves the call.
+        result.outcome = new_file.empty() ? ProfileRewrite::Unreadable : ProfileRewrite::NotWritten;
+        result.reason.clear();
+        try
+        {
+            result.reason = "an error inside the rewrite";
+        }
+        catch (...)
+        {
+            // Without memory for the phrase the reason stays empty
+        }
+    }
+    try
+    {
+        finish_profile_rewrite(listed.preset_file, new_file, result);
+    }
+    catch (...)
+    {
+        // A count or a log line that throws leaves the outcome as it is
+    }
+    return result;
+}
+
+namespace
+{
+
+// A blank of a line, as the loader trims it
+bool is_line_blank(char c)
+{
+    return c == ' ' || c == '\t' || c == '\r' || c == '\v' || c == '\f';
+}
+
+// Whether the new text is the old one with one occurrence of `stored` replaced by `value` and nothing else: a place up
+// to which the two are alike, at which the old one holds `stored` and the new one `value`, and after which the two are
+// alike to their ends
+bool differs_in_one_value(const std::string &old_text, const std::string &new_text, const std::string &stored,
+                          const std::string &value)
+{
+    if (old_text.size() < stored.size() || new_text.size() < value.size() ||
+        old_text.size() - stored.size() != new_text.size() - value.size())
+        return false;
+    // The bytes before and after the value, together
+    const size_t rest = old_text.size() - stored.size();
+    size_t prefix = 0;
+    while (prefix < old_text.size() && prefix < new_text.size() && old_text[prefix] == new_text[prefix])
+        ++prefix;
+    size_t suffix = 0;
+    while (suffix < old_text.size() && suffix < new_text.size() &&
+           old_text[old_text.size() - 1 - suffix] == new_text[new_text.size() - 1 - suffix])
+        ++suffix;
+    const size_t lowest = rest > suffix ? rest - suffix : 0;
+    const size_t highest = std::min(prefix, rest);
+    for (size_t place = lowest; place <= highest; ++place)
+        if (old_text.compare(place, stored.size(), stored) == 0 && new_text.compare(place, value.size(), value) == 0)
+            return true;
+    return false;
+}
+
+// The load's quiet record of the mode, or none
+const ConfigSubstitution *limits_usage_switch_record(const ConfigSubstitutionContext &context)
+{
+    for (const ConfigSubstitution &record : context.quiet)
+        if (substitution_is_complete(record) && record.opt_def->opt_key == "machine_limits_usage")
+            return &record;
+    return nullptr;
+}
+
+// The steps of the save. new_file is set when the new file's name is drawn, just before the file is written.
+ProfileRewriteResult save_limits_usage_switch_steps(const std::string &path, ProfileReplace replace,
+                                                    ProfileValueEdit edit, std::string &new_file)
+{
+    namespace fs = boost::filesystem;
+
+    // 1. The name, the whole read, the byte 0x1A, the parse and the section test, as the rewrite has them
+    boost::system::error_code ec;
+    const fs::file_status name_status = fs::symlink_status(path, ec);
+    if (ec || name_status.type() == fs::file_not_found || name_status.type() == fs::status_error)
+        return {ProfileRewrite::Unreadable, "there is no such file"};
+    if (name_status.type() == fs::symlink_file)
+        return {ProfileRewrite::NotWritten, "the file is a link"};
+    if (name_status.type() != fs::regular_file)
+        return {ProfileRewrite::Unreadable, "not a regular file"};
+    std::string bytes;
+    std::string reason;
+    if (!read_whole_file(path, bytes, reason))
+        return {ProfileRewrite::Unreadable, reason};
+    if (bytes.find(text_end_byte) != std::string::npos)
+        return {ProfileRewrite::Unreadable, "the file holds a byte that ends a text file"};
+    ptree tree;
+    try
+    {
+        std::istringstream in(bytes);
+        boost::property_tree::read_ini(in, tree);
+    }
+    catch (const boost::property_tree::ini_parser_error &err)
+    {
+        return {ProfileRewrite::Unreadable, "line " + std::to_string(err.line()) + " is not a setting"};
+    }
+    for (const ptree::value_type &child : tree)
+        if (!child.second.empty())
+            return {ProfileRewrite::Unreadable, "the file holds a section"};
+
+    // 2. The load. The mode was judged on the firmware the load put in, so a firmware this version does not read is
+    // not judged here: the file may be a later version's, on a firmware that keeps Emit to G-code.
+    DynamicPrintConfig config;
+    ConfigSubstitutionContext context(ForwardCompatibilitySubstitutionRule::Enable);
+    try
+    {
+        config.load(tree, context);
+    }
+    catch (...)
+    {
+        return {ProfileRewrite::Unreadable, "a setting of the file does not load"};
+    }
+    const ConfigSubstitution *switched = limits_usage_switch_record(context);
+    if (switched == nullptr)
+        return {ProfileRewrite::Clean, {}};
+    for (const ConfigSubstitution &substitution : context.substitutions)
+        if (substitution.opt_def != nullptr && substitution.opt_def->opt_key == "gcode_flavor")
+            return {ProfileRewrite::NotWritten, "the file's firmware is not one this version reads"};
+
+    // 3. The new text: the value on the mode's line alone
+    const std::string stored = switched->old_value;
+    const std::string value = switched->new_value->serialize();
+    std::string new_text;
+    if (edit == nullptr)
+        return {ProfileRewrite::NotWritten, "an error inside the save"};
+    if (!edit(bytes, "machine_limits_usage", stored, value, new_text))
+        return {ProfileRewrite::NotWritten, "the setting has no line of its own"};
+
+    // 4. The proof, before anything is written: the bytes differ in that value alone, and the new text loads as the
+    // old one did, without the switch
+    if (!differs_in_one_value(bytes, new_text, stored, value))
+        return {ProfileRewrite::Unstable, "more than the one value would change"};
+    DynamicPrintConfig again;
+    ConfigSubstitutionContext again_context(ForwardCompatibilitySubstitutionRule::Enable);
+    try
+    {
+        ptree again_tree;
+        std::istringstream in(new_text);
+        boost::property_tree::read_ini(in, again_tree);
+        again.load(again_tree, again_context);
+    }
+    catch (...)
+    {
+        return {ProfileRewrite::Unstable, {}};
+    }
+    if (!again_context.quiet.empty())
+        return {ProfileRewrite::Unstable, again_context.quiet.front().opt_def != nullptr
+                                              ? again_context.quiet.front().opt_def->opt_key
+                                              : std::string("machine_limits_usage")};
+    const ConfigSubstitutions &first = context.substitutions;
+    const ConfigSubstitutions &second = again_context.substitutions;
+    for (size_t i = 0; i < std::max(first.size(), second.size()); ++i)
+    {
+        const ConfigSubstitution *a = i < first.size() ? &first[i] : nullptr;
+        const ConfigSubstitution *b = i < second.size() ? &second[i] : nullptr;
+        if (a != nullptr && b != nullptr && substitution_is_complete(*a) && substitution_is_complete(*b) &&
+            same_substitution(*a, *b))
+            continue;
+        const ConfigSubstitution *named = (a != nullptr && a->opt_def != nullptr) ? a : b;
+        return {ProfileRewrite::Unstable,
+                named != nullptr && named->opt_def != nullptr ? named->opt_def->opt_key : std::string()};
+    }
+    std::string differing_key;
+    if (!configs_alike(config, again, differing_key))
+        return {ProfileRewrite::Unstable, differing_key};
+
+    // 5. Writable, and one name: a replace would leave a second name on the old bytes
+    if (!FileHandle(boost::nowide::fopen(path.c_str(), "r+b")))
+        return {ProfileRewrite::NotWritten, "the file cannot be opened for writing"};
+    const boost::uintmax_t names = fs::hard_link_count(path, ec);
+    if (ec || names != 1)
+        return {ProfileRewrite::NotWritten, "the file has a second name"};
+    // The new file beside the old one, in binary so that no line end changes
+    std::string written;
+    std::error_code write_error;
+    if (!write_new_file_beside(path, new_text, "wb", new_file, written, reason, write_error))
+        return {ProfileRewrite::NotWritten, reason};
+    if (written != new_text)
+        return {ProfileRewrite::NotWritten, "the new file was not written whole"};
+
+    // 6. The old file must still be what was read, so another save in between is not put back to older bytes
+    std::string bytes_now;
+    std::string read_reason;
+    if (!read_whole_file(path, bytes_now, read_reason) || bytes_now != bytes)
+        return {ProfileRewrite::NotWritten, "the file is no longer what was read"};
+    if (replace == nullptr)
+        return {ProfileRewrite::NotReplaced, "an error inside the save"};
+    if (const std::error_code error = replace(new_file, path))
+        return {ProfileRewrite::NotReplaced, error_reason(error)};
+    return {ProfileRewrite::Written, {}};
+}
+
+// Removes the new file on every outcome but Written, then counts and logs the outcome. A reason never holds a value.
+void finish_limits_usage_save(const std::string &path, const std::string &new_file, const ProfileRewriteResult &result)
+{
+    if (result.outcome != ProfileRewrite::Written && !new_file.empty())
+    {
+        boost::system::error_code ec;
+        boost::filesystem::remove(new_file, ec);
+        // A new file that could not be removed stays beside the profile: counted and named
+        if (ec)
+        {
+            DBG_COUNT_LOAD("PROFILE_FILE_REWRITE_STRAY");
+            BOOST_LOG_TRIVIAL(error) << "Profile limits mode save: the new file could not be removed: " << new_file;
+        }
+    }
+    if (result.outcome == ProfileRewrite::Written)
+        DBG_COUNT_LOAD("PROFILE_LIMITS_SWITCH_SAVED");
+    else if (result.outcome == ProfileRewrite::Clean)
+        DBG_COUNT_LOAD("PROFILE_LIMITS_SWITCH_SAVE_CLEAN");
+    else
+    {
+        if (result.outcome == ProfileRewrite::Unstable)
+            DBG_COUNT_LOAD("PROFILE_LIMITS_SWITCH_SAVE_UNSTABLE");
+        DBG_COUNT_LOAD("PROFILE_LIMITS_SWITCH_SAVE_FAILED");
+        BOOST_LOG_TRIVIAL(warning) << "Profile limits mode not saved: " << path << ": "
+                                   << profile_rewrite_name(result.outcome) << " (" << result.reason << ")";
+        return;
+    }
+    BOOST_LOG_TRIVIAL(info) << "Profile limits mode save: " << path << ": " << profile_rewrite_name(result.outcome);
+}
+
+} // namespace
+
+bool profile_text_with_value(const std::string &text, const std::string &key, const std::string &stored,
+                             const std::string &value, std::string &edited)
+{
+    edited.clear();
+    size_t lines_with_key = 0;
+    size_t value_begin = 0;
+    size_t value_end = 0;
+    for (size_t start = 0; start <= text.size();)
+    {
+        const size_t line_feed = text.find('\n', start);
+        const size_t end = line_feed == std::string::npos ? text.size() : line_feed;
+        // The line trimmed of its blanks; a comment or a section header is not a setting
+        size_t first = start;
+        size_t last = end;
+        while (first < last && is_line_blank(text[first]))
+            ++first;
+        while (last > first && is_line_blank(text[last - 1]))
+            --last;
+        if (first < last && text[first] != ';' && text[first] != '#' && text[first] != '[')
+        {
+            const size_t equals = text.find('=', first);
+            if (equals != std::string::npos && equals < last)
+            {
+                size_t key_end = equals;
+                while (key_end > first && is_line_blank(text[key_end - 1]))
+                    --key_end;
+                if (text.compare(first, key_end - first, key) == 0)
+                {
+                    ++lines_with_key;
+                    value_begin = equals + 1;
+                    while (value_begin < last && is_line_blank(text[value_begin]))
+                        ++value_begin;
+                    value_end = last;
+                }
+            }
+        }
+        if (line_feed == std::string::npos)
+            break;
+        start = line_feed + 1;
+    }
+    if (lines_with_key != 1 || text.compare(value_begin, value_end - value_begin, stored) != 0)
+        return false;
+    edited = text.substr(0, value_begin) + value + text.substr(value_end);
+    return true;
+}
+
+ProfileRewriteResult save_limits_usage_switch(const std::string &file)
+{
+    return save_limits_usage_switch(file, &replace_profile_file, &profile_text_with_value);
+}
+
+ProfileRewriteResult save_limits_usage_switch(const std::string &file, ProfileReplace replace, ProfileValueEdit edit)
+{
+    std::string new_file;
+    ProfileRewriteResult result{ProfileRewrite::Unreadable, {}};
+    try
+    {
+        result = save_limits_usage_switch_steps(file, replace, edit, new_file);
+    }
+    catch (...)
+    {
+        // Every exception of every kind; its own text is never passed on. The outcome is set first, which allocates
+        // nothing, and the phrase in a try of its own, so no exception leaves the call.
+        result.outcome = new_file.empty() ? ProfileRewrite::Unreadable : ProfileRewrite::NotWritten;
+        result.reason.clear();
+        try
+        {
+            result.reason = "an error inside the save";
+        }
+        catch (...)
+        {
+            // Without memory for the phrase the reason stays empty
+        }
+    }
+    try
+    {
+        finish_limits_usage_save(file, new_file, result);
+    }
+    catch (...)
+    {
+        // A count or a log line that throws leaves the outcome as it is
+    }
+    return result;
+}
+
+size_t PresetCollection::save_limits_usage_switches()
+{
+    const std::vector<std::string> noted = std::exchange(m_limits_usage_switched, {});
+    size_t written = 0;
+    for (const std::string &file : noted)
+        if (save_limits_usage_switch(file).outcome == ProfileRewrite::Written)
+            ++written;
+    return written;
+}
+
+std::string system_error_sentence(const std::error_code &error)
+{
+    if (!error)
+        return {};
+    std::string message;
+#ifdef _WIN32
+    // The system's own message in the user's language; error.message() gives it in the code page, not UTF-8
+    if (error.category() == std::system_category())
+    {
+        wchar_t *buffer = nullptr;
+        const DWORD length = ::FormatMessageW(FORMAT_MESSAGE_ALLOCATE_BUFFER | FORMAT_MESSAGE_FROM_SYSTEM |
+                                                  FORMAT_MESSAGE_IGNORE_INSERTS,
+                                              nullptr, DWORD(error.value()), 0, reinterpret_cast<LPWSTR>(&buffer), 0,
+                                              nullptr);
+        if (length > 0 && buffer != nullptr)
+            message = boost::nowide::narrow(std::wstring(buffer, length));
+        if (buffer != nullptr)
+            ::LocalFree(buffer);
+    }
+    else
+#endif
+        message = error.message();
+
+    // One line: each run of line ends inside becomes a blank, and line ends and blanks at its end go
+    std::string sentence;
+    for (const char c : message)
+    {
+        if (c == '\r' || c == '\n')
+        {
+            if (!sentence.empty() && sentence.back() != ' ')
+                sentence += ' ';
+        }
+        else
+            sentence += c;
+    }
+    while (!sentence.empty() && (sentence.back() == ' ' || sentence.back() == '\t'))
+        sentence.pop_back();
+    if (sentence.empty())
+        return {};
+    // A full stop when it ends in none; the ideographic full stop counts as one
+    const std::string ideographic_full_stop = "\xE3\x80\x82";
+    const bool ends_in_full_stop = sentence.back() == '.' ||
+                                   (sentence.size() >= ideographic_full_stop.size() &&
+                                    sentence.compare(sentence.size() - ideographic_full_stop.size(),
+                                                     ideographic_full_stop.size(), ideographic_full_stop) == 0);
+    if (!ends_in_full_stop)
+        sentence += '.';
+    return sentence;
+}
+
+void clear_c_runtime_error()
+{
+    errno = 0;
+#ifdef _WIN32
+    _set_doserrno(0);
+#endif
+}
+
+std::error_code c_runtime_error()
+{
+#ifdef _WIN32
+    // The system's own error of the failed call, which the C runtime keeps beside errno
+    unsigned long system_error = 0;
+    if (_get_doserrno(&system_error) == 0 && system_error != 0)
+        return std::error_code(int(system_error), std::system_category());
+#endif
+    const int error = errno;
+    if (error != 0)
+        return std::error_code(error, std::generic_category());
+    return {};
+}
+
+ProfileStoreResult PresetCollection::store_imported(const std::string &name, DynamicPrintConfig &&config,
+                                                    ProfileStoreAs as)
+{
+    return this->store_imported(name, std::move(config), as, &replace_profile_file);
+}
+
+ProfileStoreResult PresetCollection::store_imported(const std::string &name, DynamicPrintConfig &&config,
+                                                    ProfileStoreAs as, ProfileReplace replace)
+{
+    namespace fs = boost::filesystem;
+    ProfileStoreResult result;
+    // The new file beside the profile's file, removed on every outcome but Stored
+    std::string new_file;
+
+    auto steps = [&]() -> ProfileStoreResult
+    {
+        ProfileStoreResult outcome;
+
+        // The name, by what the caller said. A replaced name is not cleaned: the store writes that profile's own file,
+        // where its Save writes, and a profile from an older version or another language's session can have a name
+        // the cleaning would change.
+        const char *refusal = nullptr;
+        size_t replaced_idx = size_t(-1);
+        if (as == ProfileStoreAs::New)
+        {
+            if (name.empty() || clean_profile_name(name).name != name)
+                refusal = "name_not_clean";
+            else if (this->import_name_verdict(name).state != ProfileNameState::Free)
+                refusal = "name_taken";
+            else
+                outcome.file = (fs::path(m_dir_path) / (name + ".ini")).make_preferred().string();
+        }
+        else
+        {
+            const ProfileNameVerdict verdict = this->import_name_verdict(name);
+            const auto it = this->find_preset_internal(name);
+            if (verdict.state != ProfileNameState::Replaces || verdict.taken_by != name || it == m_presets.end() ||
+                it->name != name)
+                refusal = "nothing_to_replace";
+            else if (it->file.empty())
+                refusal = "profile_has_no_file";
+            else
+            {
+                replaced_idx = size_t(it - m_presets.begin());
+                outcome.file = it->file;
+            }
+        }
+        if (refusal != nullptr)
+        {
+            outcome.outcome = ProfileStore::NameRefused;
+            outcome.reason = refusal;
+            return outcome;
+        }
+
+        // Values that cannot be saved as they are
+        config.repair_for_saving(outcome.repaired);
+
+        // What stands at the profile's file decides. A link is followed, so the file it names is written and replaced
+        // and the link stays.
+        std::string target = outcome.file;
+        boost::system::error_code ec;
+        fs::file_status status = fs::symlink_status(target, ec);
+        if (!ec && status.type() == fs::symlink_file)
+        {
+            const fs::path linked = fs::canonical(target, ec);
+            if (ec)
+            {
+                outcome.outcome = ProfileStore::NotWritten;
+                outcome.error = std::error_code(ec.value(), std::system_category());
+                outcome.reason = "the link's file cannot be found";
+                return outcome;
+            }
+            target = linked.string();
+            status = fs::status(target, ec);
+        }
+        if (status.type() != fs::file_not_found)
+        {
+            if (ec || status.type() != fs::regular_file)
+            {
+                outcome.outcome = ProfileStore::NotWritten;
+                outcome.reason = "not a regular file";
+                return outcome;
+            }
+            // Writable: this mode neither creates nor truncates, and nothing is written through it
+            clear_c_runtime_error();
+            FILE *probe = boost::nowide::fopen(target.c_str(), "r+b");
+            if (probe == nullptr)
+            {
+                outcome.outcome = ProfileStore::NotWritten;
+                outcome.error = c_runtime_error();
+                outcome.reason = "the file cannot be opened for writing";
+                return outcome;
+            }
+            std::fclose(probe);
+        }
+
+        // The new file beside it, then the replace
+        std::string written;
+        std::string reason;
+        std::error_code error;
+        if (!write_new_profile_file(target, config, new_file, written, reason, error))
+        {
+            outcome.outcome = ProfileStore::NotWritten;
+            outcome.error = error;
+            outcome.reason = reason;
+            return outcome;
+        }
+        if (replace == nullptr)
+        {
+            outcome.outcome = ProfileStore::NotReplaced;
+            outcome.reason = "an error inside the store";
+            return outcome;
+        }
+        if (const std::error_code replace_error = replace(new_file, target))
+        {
+            outcome.outcome = ProfileStore::NotReplaced;
+            outcome.error = replace_error;
+            outcome.reason = "the new file could not be moved over the profile's file";
+            return outcome;
+        }
+        new_file.clear();
+
+        // The profile's file holds the profile now, and it is what the next start loads, so the store is Stored
+        // even when putting it in the collection fails (only an allocation can)
+        outcome.outcome = ProfileStore::Stored;
+
+        // Only then the collection. A store over the selected profile loads the edited copy again.
+        try
+        {
+            const bool replaced_selected = replaced_idx != size_t(-1) && replaced_idx == m_idx_selected;
+            this->load_preset(outcome.file, name, std::move(config), false);
+            if (replaced_selected)
+                this->select_preset(m_idx_selected);
+        }
+        catch (...)
+        {
+            try
+            {
+                DBG_COUNT_LOAD("PROFILE_STORE_COLLECTION_FAILED");
+                BOOST_LOG_TRIVIAL(error) << "Profile store: PROFILE_STORE_COLLECTION_FAILED file=" << outcome.file;
+            }
+            catch (...)
+            {
+                // A count or a log line that throws leaves the outcome as it is
+            }
+        }
+        return outcome;
+    };
+
+    try
+    {
+        result = steps();
+    }
+    catch (...)
+    {
+        // Every exception of every kind; its own text is never passed on
+        result.outcome = ProfileStore::NotWritten;
+        result.error.clear();
+        try
+        {
+            result.reason = "an error inside the store";
+        }
+        catch (...)
+        {
+            // Without memory for the phrase the reason stays empty
+        }
+    }
+
+    try
+    {
+        if (result.outcome != ProfileStore::Stored)
+        {
+            if (!new_file.empty())
+            {
+                boost::system::error_code ec;
+                fs::remove(new_file, ec);
+                // A new file that could not be removed stays beside the profile: counted and named
+                if (ec)
+                {
+                    DBG_COUNT_LOAD("PROFILE_STORE_STRAY");
+                    BOOST_LOG_TRIVIAL(error) << "Profile store: PROFILE_STORE_STRAY " << new_file;
+                }
+            }
+            DBG_COUNT_LOAD("PROFILE_STORE_FAILED");
+            BOOST_LOG_TRIVIAL(error) << "Profile store: PROFILE_STORE_FAILED outcome="
+                                     << profile_store_name(result.outcome) << " file=" << result.file
+                                     << " reason=" << result.reason << " error=" << result.error.value();
+        }
+    }
+    catch (...)
+    {
+        // A count or a log line that throws leaves the outcome as it is
+    }
+    return result;
 }
 
 namespace PresetUtils

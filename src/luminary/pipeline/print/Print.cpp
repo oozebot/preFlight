@@ -22,7 +22,12 @@
 ///|/
 
 #include "luminary/core/Exception.hpp"
+#include "luminary/config/filament_overrides/HighFlowOverrides.hpp"
+#include "luminary/config/nozzles/TunedNozzles.hpp"
 #include "luminary/layer/print/Print.hpp"
+// The calibration test a print may carry, the check run on it and the message of its refusal.
+#include "luminary/calibration/Calibration.hpp"
+#include "luminary/calibration/CalibrationCodes.hpp"
 
 // Reject counters defined next to the preFlight local patches in the vendored
 // Clipper2 sources; declared here to keep those files free of slicer includes.
@@ -43,8 +48,12 @@ extern std::atomic<uint64_t> pf_square_join_clamps;
 #include "luminary/toolpath/ordering/ShortestPath.hpp"
 #include "luminary/platform/concurrency/Thread.hpp"
 #include "luminary/gcode/emit/GCode.hpp"
+#include "luminary/gcode/emit/SpeedLimits.hpp"
 #include "luminary/layer/wipe_tower/WipeTower.hpp"
 #include "luminary/pipeline/validation/ConflictChecker.hpp"
+#include "luminary/pipeline/validation/SeamGapWarning.hpp"
+// The object's own support style, which a running support pass writes over in its config.
+#include "luminary/supports/backend/SupportCommon.hpp"
 #include "luminary/core/text/Duration.hpp"
 #include "luminary/platform/process/Memory.hpp"
 #include "luminary/model/build_volume/BuildVolume.hpp"
@@ -56,10 +65,13 @@ extern std::atomic<uint64_t> pf_square_join_clamps;
 #include "luminary/core/diagnostics/DebugCounters.hpp"
 #include "luminary/core/diagnostics/DebugOutput.hpp"
 #include "luminary/toolpath/diagnostics/DebugFingerprint.hpp"
+// The crash report's activity scopes and the settings it keeps for each slice.
+#include "luminary/platform/crash/CrashReport.hpp"
 
 #include <float.h>
 
 #include <algorithm>
+#include <ctime>
 #include <exception> // std::exception, which the precompiled header had been supplying
 #include <limits>
 #include <string>
@@ -139,24 +151,28 @@ const std::unordered_map<std::string, PrintKeyInvalidation> &print_key_invalidat
              "duplicate_distance", "end_gcode", "end_filament_gcode", "extrusion_axis", "extruder_clearance_height",
              "extruder_clearance_radius", "extruder_colour", "extruder_offset", "extrusion_multiplier", "fan_always_on",
              "fan_below_layer_time", "full_fan_speed_layer", "filament_abrasive", "filament_diameter",
-             "filament_density", "filament_notes", "filament_cost", "filament_seam_gap_distance",
-             "filament_spool_weight", "first_layer_acceleration_over_raft", "first_layer_bed_temperature",
-             "first_layer_speed_over_raft", "first_travel_combine_z", "gcode_comments", "gcode_label_objects",
-             "nozzle_high_flow", "layer_gcode", "min_fan_speed", "max_fan_speed", "max_print_height", "min_print_speed",
-             "max_volumetric_extrusion_rate_slope_positive", "max_volumetric_extrusion_rate_slope_negative", "notes",
-             "custom_parameters_printer", "output_filename_format", "post_process", "gcode_substitutions",
-             "printer_notes", "travel_ramping_lift", "travel_initial_part_length", "travel_slope", "travel_max_lift",
-             "travel_lift_before_obstacle", "retract_before_travel", "retract_before_wipe", "wipe_length",
-             "retract_layer_change", "retract_length", "retract_length_toolchange", "retract_lift",
-             "retract_lift_above", "retract_lift_below", "retract_restart_extra", "retract_restart_extra_toolchange",
-             "retract_speed", "seam_type", "seam_notch_width", "seam_notch_angle",
-             "single_extruder_multi_material_priming", "slowdown_below_layer_time", "standby_temperature_delta",
-             "start_gcode", "start_filament_gcode", "custom_parameters_filament", "toolchange_gcode",
-             "travel_acceleration", "travel_short_distance_acceleration", "thumbnails", "thumbnails_format",
-             "use_firmware_retraction", "use_relative_e_distances", "use_volumetric_e", "variable_layer_height", "wipe",
-             "wipe_tower_acceleration",
+             "filament_density", "filament_notes", "filament_cost", "filament_external_seam_gap_distance",
+             "filament_seam_gap_distance", "filament_spool_weight", "first_layer_acceleration_over_raft",
+             "first_layer_bed_temperature", "first_layer_speed_over_raft", "first_travel_combine_z", "gcode_comments",
+             "gcode_label_objects", "nozzle_high_flow", "layer_gcode", "min_fan_speed", "max_fan_speed",
+             "max_print_height", "min_print_speed", "max_volumetric_extrusion_rate_slope_positive",
+             "max_volumetric_extrusion_rate_slope_negative", "notes", "custom_parameters_printer",
+             "output_filename_format", "post_process", "gcode_substitutions", "printer_notes", "travel_ramping_lift",
+             "travel_initial_part_length", "travel_slope", "travel_max_lift", "travel_lift_before_obstacle",
+             "retract_before_travel", "retract_before_wipe", "wipe_length", "retract_layer_change", "retract_length",
+             "retract_length_toolchange", "retract_lift", "retract_lift_above", "retract_lift_below",
+             "retract_restart_extra", "retract_restart_extra_toolchange", "retract_speed", "seam_type",
+             "seam_notch_width", "seam_notch_angle", "single_extruder_multi_material_priming",
+             "slowdown_below_layer_time", "standby_temperature_delta", "start_gcode", "start_filament_gcode",
+             "custom_parameters_filament", "toolchange_gcode", "travel_acceleration",
+             "travel_short_distance_acceleration", "thumbnails", "thumbnails_format", "use_firmware_retraction",
+             "use_relative_e_distances", "use_volumetric_e", "variable_layer_height", "wipe", "wipe_tower_acceleration",
              // Editing-time check only; nothing generated depends on it.
-             "nozzle_width_warning_min"},
+             "nozzle_width_warning_min",
+             // Read by the validation and the calibration check, never by a step of the print
+             "nozzle_temperature_max",
+             // Read by calibration tests to choose their default values, never by a step of the print
+             "extruder_type"},
             {psGCodeExport});
         add({"filament_colour", "filament_transmission_distance"}, {psGCodeExport}, {},
             PrintInvalidationRule::ColorMixingPainted);
@@ -196,6 +212,10 @@ const std::unordered_map<std::string, PrintKeyInvalidation> &print_key_invalidat
              "filament_max_print_speed",
              "filament_infill_max_speed",
              "filament_infill_max_crossing_speed",
+             "filament_max_volumetric_flow_high_flow",
+             "filament_max_print_speed_high_flow",
+             "filament_infill_max_speed_high_flow",
+             "filament_infill_max_crossing_speed_high_flow",
              "gcode_flavor",
              "high_current_on_filament_swap",
              "single_extruder_multi_material",
@@ -219,7 +239,8 @@ const std::unordered_map<std::string, PrintKeyInvalidation> &print_key_invalidat
              "multimaterial_purging",
              "travel_speed",
              "travel_speed_z",
-             "z_offset"},
+             "z_offset",
+             "bed_type_z_offset"},
             {psWipeTower, psSkirtBrim});
         // Soluble support interface / non-soluble base interface produces non-soluble interface
         // layers below soluble interface layers, so the material switch may change the supports.
@@ -228,15 +249,19 @@ const std::unordered_map<std::string, PrintKeyInvalidation> &print_key_invalidat
         // Read inside the export only: the manual fan speeds and the fan spin-up ramps by the
         // cooling buffer, the outer-wall slowdown exemption, pressure advance, the first-layer
         // speed ceilings, the bed-temperature extruder (its apply-time read is a warning), the
-        // wipe extension, the cost, note and identity keys and the placeholder variables, the
-        // preprocessing switches and scripts (run inside the export), and the machine limits
-        // (emitted or fed to the time estimator at export). The export script runs on the
-        // saved file and reads nothing here; its row keeps the config trailer current.
+        // wipe extension, the cost, note and identity keys and the placeholder variables (the bed
+        // type list and the installed bed type's name among them, its Z offset having the z_offset
+        // row; the nozzle list and the installed nozzles' names and hardened flags, their diameters and
+        // flow having their own rows), the preprocessing switches and scripts (run inside the
+        // export), and the machine limits (emitted or fed to the time estimator at export). The
+        // export script runs on the saved file and reads nothing here; its row keeps the config
+        // trailer current.
         add({"enable_manual_fan_speeds",
              "manual_fan_speed_external_perimeter",
              "manual_fan_speed_interlocking_perimeter",
              "manual_fan_speed_internal_infill",
              "manual_fan_speed_ironing",
+             "manual_fan_speed_overhang_external_perimeter",
              "manual_fan_speed_overhang_perimeter",
              "manual_fan_speed_perimeter",
              "manual_fan_speed_serpentine",
@@ -246,14 +271,18 @@ const std::unordered_map<std::string, PrintKeyInvalidation> &print_key_invalidat
              "manual_fan_speed_support_interface",
              "manual_fan_speed_support_material",
              "manual_fan_speed_top_solid_infill",
+             "fan_lowest_speed",
              "fan_spinup_time",
              "fan_spinup_response_type",
              "fan_spinup_bridge_infill",
+             "fan_spinup_overhang_external_perimeter",
              "fan_spinup_overhang_perimeter",
              "fan_spinup_serpentine_overhang",
              "dont_slow_down_outer_wall",
              "filament_enable_pressure_advance",
              "filament_pressure_advance",
+             "filament_enable_pressure_advance_high_flow",
+             "filament_pressure_advance_high_flow",
              "first_layer_travel_speed",
              "bed_temperature_extruder",
              "wipe_extend",
@@ -261,9 +290,13 @@ const std::unordered_map<std::string, PrintKeyInvalidation> &print_key_invalidat
              "currency_symbol",
              "threads",
              "printer_model",
+             "bed_types",
+             "bed_type",
+             "nozzles",
+             "nozzle",
+             "nozzle_hardened",
              "custom_parameters_print",
-             "print_nozzle_diameters",
-             "print_high_flow_nozzle",
+             "print_nozzles",
              "filament_max_volumetric_speed",
              "filament_load_time",
              "filament_unload_time",
@@ -523,6 +556,12 @@ std::string Print::validate(std::vector<std::string> *warnings) const
 {
     std::vector<unsigned int> extruders = this->extruders();
 
+    // A calibration test that may not slice is refused with every reason, before any ordinary check: an empty print
+    // carrying a test that built nothing gives the test's causes, not the sentence of an empty print
+    if (const CalibrationPtr &calibration = m_model.calibration(); calibration != nullptr)
+        if (const std::vector<CalibrationCause> causes = this->calibration_causes(); !causes.empty())
+            return calibration_message(causes, calibration->recipe_ptr().get());
+
     if (warnings)
     {
         // The draft shield is the skirt raised to the object's height; without a skirt loop it
@@ -536,9 +575,10 @@ std::string Print::validate(std::vector<std::string> *warnings) const
                 for (size_t b = a + 1; b < extruders.size(); ++b)
                 {
                     if (std::abs(m_config.bed_temperature.get_at(extruders[a]) -
-                                 m_config.bed_temperature.get_at(extruders[b])) > 15 ||
+                                 m_config.bed_temperature.get_at(extruders[b])) > BED_TEMPERATURE_SPREAD_LIMIT_C ||
                         std::abs(m_config.first_layer_bed_temperature.get_at(extruders[a]) -
-                                 m_config.first_layer_bed_temperature.get_at(extruders[b])) > 15)
+                                 m_config.first_layer_bed_temperature.get_at(extruders[b])) >
+                            BED_TEMPERATURE_SPREAD_LIMIT_C)
                     {
                         warnings->emplace_back("_BED_TEMPS_DIFFER");
                         goto DONE;
@@ -573,6 +613,53 @@ std::string Print::validate(std::vector<std::string> *warnings) const
                 if (any_pa && any_no_pa)
                     warnings->emplace_back("_PRESSURE_ADVANCE_MISMATCH");
             }
+
+            // An abrasive filament on a nozzle not marked hardened, single extruder prints included:
+            // one token naming the extruders, zero-based and comma-separated
+            const std::vector<unsigned int> abrasive = abrasive_plain_nozzle_extruders(m_full_print_config, all_used);
+            if (!abrasive.empty())
+            {
+                std::string token = "_ABRASIVE_FILAMENT_PLAIN_NOZZLE:";
+                for (size_t i = 0; i < abrasive.size(); ++i)
+                {
+                    if (i > 0)
+                        token += ',';
+                    token += std::to_string(abrasive[i]);
+                }
+                warnings->emplace_back(std::move(token));
+            }
+
+            // A used extruder whose installed nozzle identity the print profile's tuned nozzles do not list:
+            // one token naming the extruders, zero-based and comma-separated
+            const std::vector<unsigned int> mismatch = tuned_nozzle_mismatch_extruders(m_full_print_config, all_used);
+            if (!mismatch.empty())
+            {
+                std::string token = "_TUNED_NOZZLE_MISMATCH:";
+                for (size_t i = 0; i < mismatch.size(); ++i)
+                {
+                    if (i > 0)
+                        token += ',';
+                    token += std::to_string(mismatch[i]);
+                }
+                warnings->emplace_back(std::move(token));
+            }
+
+            // A used extruder whose filament's first layer or other layers temperature is above the extruder's
+            // maximum: one token naming the extruders, zero-based and comma-separated. A maximum of 0 is no maximum,
+            // and a temperature of 0 is never above one; a list with no value holds no maximum.
+            std::string above_max;
+            for (unsigned int id : all_used)
+            {
+                const int maximum = m_config.nozzle_temperature_max.values.empty()
+                                        ? 0
+                                        : m_config.nozzle_temperature_max.get_at(id);
+                if (maximum <= 0)
+                    continue;
+                if (m_config.first_layer_temperature.get_at(id) > maximum || m_config.temperature.get_at(id) > maximum)
+                    above_max += (above_max.empty() ? "" : ",") + std::to_string(id);
+            }
+            if (!above_max.empty())
+                warnings->emplace_back("_NOZZLE_TEMPERATURE_ABOVE_MAX:" + above_max);
         }
 
         // This warns at slice time if extrusion widths were changed such that existing mm overlap values
@@ -637,6 +724,10 @@ std::string Print::validate(std::vector<std::string> *warnings) const
             if (overlap_out_of_bounds)
                 warnings->emplace_back("_OVERLAP_OUT_OF_BOUNDS");
         }
+
+        // A seam gap wider than the nozzle that prints the perimeters leaves a hole at every seam
+        if (std::string token = seam_gap_wide_token(seam_gaps_wider_than_nozzle(*this)); !token.empty())
+            warnings->emplace_back(std::move(token));
     }
 
     if (m_objects.empty())
@@ -725,10 +816,6 @@ std::string Print::validate(std::vector<std::string> *warnings) const
                      "does not blend layers in XY. Enable \"Use relative E distances\" in Printer Settings to get "
                      "both, if your firmware supports it."));
     }
-
-    if (m_config.machine_limits_usage == MachineLimitsUsage::EmitToGCode && m_config.gcode_flavor == gcfKlipper)
-        return L("Machine limits cannot be emitted to G-Code when Klipper firmware flavor is used. "
-                 "Change the value of machine_limits_usage.");
 
     // Cache of layer height profiles for checking:
     // 1) Whether all layers are synchronized if printing with wipe tower and / or unsynchronized supports.
@@ -856,7 +943,8 @@ std::string Print::validate(std::vector<std::string> *warnings) const
                 allow_nozzle_diameter_differ_warning = false;
                 warnings->emplace_back("_WIPE_TOWER_NOZZLE_DIAMETER_DIFFER");
             }
-            else if (std::abs((filament_diam - first_filament_diam) / first_filament_diam) > 0.1)
+            // Checked whether or not warnings are collected, so the error does not depend on the caller
+            if (std::abs((filament_diam - first_filament_diam) / first_filament_diam) > 0.1)
             {
                 return _u8L("The wipe tower is only supported if all extruders use filaments of the same diameter.");
             }
@@ -869,13 +957,12 @@ std::string Print::validate(std::vector<std::string> *warnings) const
             return _u8L(
                 "The Wipe Tower is currently only supported for the oozeBot Rapid, Marlin, Klipper, RepRap/Sprinter, RepRapFirmware and Repetier G-code flavors.");
         if (!m_config.use_relative_e_distances)
-            return _u8L(
-                "The Wipe Tower is currently only supported with the relative extruder addressing (use_relative_e_distances=1).");
+            return _u8L("The Wipe Tower requires Relative E distances to be enabled.");
         if (m_config.ooze_prevention && m_config.single_extruder_multi_material)
             return _u8L(
-                "Ooze prevention is only supported with the wipe tower when 'single_extruder_multi_material' is off.");
+                "Ooze prevention cannot be used with the wipe tower when Single Extruder Multi Material is enabled.");
         if (m_config.use_volumetric_e)
-            return _u8L("The Wipe Tower currently does not support volumetric E (use_volumetric_e=0).");
+            return _u8L("The Wipe Tower cannot be used when Volumetric E is enabled.");
         if (m_config.complete_objects && extruders.size() > 1)
             return _u8L("The Wipe Tower is currently not supported for multimaterial sequential prints.");
 
@@ -912,7 +999,7 @@ std::string Print::validate(std::vector<std::string> *warnings) const
                 if (slicing_params0.gap_object_support != slicing_params.gap_object_support ||
                     slicing_params0.gap_support_object != slicing_params.gap_support_object)
                     return _u8L(
-                        "The Wipe Tower is only supported for multiple objects if they are printed with the same support_material_contact_distance");
+                        "The Wipe Tower is only supported for multiple objects if they are printed with the same Top contact Z distance and Bottom contact Z distance");
                 if (!equal_layering(slicing_params, slicing_params0))
                     return _u8L("The Wipe Tower is only supported for multiple objects if they are sliced equally.");
                 if (has_custom_layering)
@@ -1010,8 +1097,10 @@ std::string Print::validate(std::vector<std::string> *warnings) const
                     // Notify the user that printing supports with different nozzle diameters is experimental and requires caution.
                     warnings->emplace_back("_SUPPORT_NOZZLE_DIAMETER_DIFFER");
                 }
-                if (this->has_wipe_tower() && object->config().support_material_style != smsOrganic &&
-                    object->config().support_material_style != smsBaobab)
+                // The object's own style. Validation may run while a support pass of the object has written its
+                // own style over it in the config.
+                const SupportMaterialStyle style = FFFSupport::object_support_style(*object);
+                if (this->has_wipe_tower() && style != smsOrganic && style != smsBaobab)
                 {
                     // Sparse support layers follow the object layer heights and the wipe tower takes every
                     // support z from the tool ordering, so only the non-soluble case is constrained.
@@ -1021,15 +1110,14 @@ std::string Print::validate(std::vector<std::string> *warnings) const
                         if (object->config().support_material_extruder != 0 ||
                             object->config().support_material_interface_extruder != 0)
                             return _u8L(
-                                "The Wipe Tower currently supports the non-soluble supports only if they are printed with the current extruder without triggering a tool change. "
-                                "(both support_material_extruder and support_material_interface_extruder need to be set to 0).");
+                                "The Wipe Tower only supports non-soluble supports if they are printed with the current extruder without a tool change. "
+                                "Both Support material extruder and Support material interface extruder must be set to 0.");
                     }
                 }
                 {
                     // Painted enforcers drive the tree engines regardless of the selected style,
                     // so the diameter floors apply to them too. The mesh-walking enforcer scans
                     // run only after a cheap config check has already failed.
-                    const SupportMaterialStyle style = object->config().support_material_style.value;
                     const float extrusion_width = std::min(support_material_flow(object).width(),
                                                            support_material_interface_flow(object).width());
                     const bool bad_tip = object->config().support_tree_tip_diameter < extrusion_width - EPSILON;
@@ -1151,6 +1239,30 @@ std::string Print::validate(std::vector<std::string> *warnings) const
     return std::string();
 }
 
+std::vector<CalibrationCause> Print::calibration_causes() const
+{
+    const CalibrationPtr &calibration = m_model.calibration();
+    if (calibration == nullptr)
+        return {};
+
+    // One entry per model object, however many print objects its instances make: the check counts an object once
+    std::vector<CalibrationCheckObject> objects;
+    for (const PrintObject *print_object : m_objects)
+    {
+        const ModelObject *model_object = print_object->model_object();
+        auto it = std::find_if(objects.begin(), objects.end(), [model_object](const CalibrationCheckObject &object)
+                               { return object.id == model_object->id(); });
+        if (it == objects.end())
+        {
+            objects.push_back({model_object->id(), model_object->name, 0, 0});
+            it = objects.end() - 1;
+        }
+        it->printable_instances += print_object->instances().size();
+        it->raft_layers = std::max(it->raft_layers, int(print_object->config().raft_layers.value));
+    }
+    return check_calibration(*calibration, m_config, objects, this->extruders());
+}
+
 double Print::skirt_first_layer_height() const
 {
     assert(!m_config.first_layer_height.percent);
@@ -1230,6 +1342,25 @@ void Print::auto_assign_extruders(ModelObject *model_object) const
 void Print::process()
 {
     name_tbb_thread_pool_threads_set_locale();
+#if defined(PREFLIGHT_CRASH_REPORT)
+    // The crash report keeps the settings of the slice in progress, the same pairs the G-code export
+    // appends, taken while this thread is healthy. A later DLL may have replaced its fault filter.
+    {
+        std::vector<std::pair<std::string, std::string>> pairs;
+        GCodeGenerator::encode_full_config(*this, pairs);
+        std::string text;
+        text.reserve(pairs.size() * 48);
+        for (const auto &[key, value] : pairs)
+        {
+            text += key;
+            text += " = ";
+            text += value;
+            text += '\n';
+        }
+        crash::publish_settings(text, int64_t(std::time(nullptr)));
+        crash::reassert_filter();
+    }
+#endif // PREFLIGHT_CRASH_REPORT
     perf_slice_start() = std::chrono::steady_clock::now();
 
     BOOST_LOG_TRIVIAL(info) << "Starting the slicing process." << log_memory_info();
@@ -1304,6 +1435,8 @@ void Print::process()
 
     if (this->set_started(psWipeTower))
     {
+        // The crash report's activity scope for this step.
+        CRASH_SCOPE("wipe_tower", this->bed_index(), 0);
         m_wipe_tower_data.clear();
         m_tool_ordering.clear();
         // The previous wipe tower's synthetic support layers would pass its duplicate guard again.
@@ -1326,6 +1459,8 @@ void Print::process()
     }
     if (this->set_started(psSkirtBrim))
     {
+        // The crash report's activity scope for this step.
+        CRASH_SCOPE("skirt_brim", this->bed_index(), 0);
         const float total = g_progress_config.slicing.total_base();
         const float accum = g_progress_config.slicing.prepare_layers + g_progress_config.slicing.slice_volumes +
                             g_progress_config.slicing.process_sliced_regions +
@@ -1408,6 +1543,8 @@ void Print::process()
 std::string Print::export_gcode(const std::string &path_template, GCodeProcessorResult *result,
                                 ThumbnailsGeneratorCallback thumbnail_cb)
 {
+    // The crash report's activity scope for the G-code export step.
+    CRASH_SCOPE("gcode_export", this->bed_index(), 0);
     // output everything to a G-code file
     // The following call may die if the output_filename_format template substitution fails.
     std::string path;
@@ -1535,10 +1672,13 @@ void Print::_make_skirt()
         auto set_extruders = this->extruders();
         extruders.reserve(set_extruders.size());
         extruders_e_per_mm.reserve(set_extruders.size());
+        // The skirt prints at the project's Flow ratio, so its filament length counts it
+        const double flow_ratio = flow_ratio_factor(m_default_region_config.print_flow_ratio.value);
         for (auto &extruder_id : set_extruders)
         {
             extruders.push_back(extruder_id);
-            extruders_e_per_mm.push_back(Extruder((unsigned int) extruder_id, &m_config).e_per_mm(mm3_per_mm));
+            extruders_e_per_mm.push_back(Extruder((unsigned int) extruder_id, &m_config).e_per_mm(mm3_per_mm) *
+                                         flow_ratio);
         }
     }
 
@@ -1684,6 +1824,8 @@ void Print::alert_when_supports_needed()
 {
     if (this->set_started(psAlertWhenSupportsNeeded))
     {
+        // The crash report's activity scope for this step.
+        CRASH_SCOPE("alert_when_supports_needed", this->bed_index(), 0);
         BOOST_LOG_TRIVIAL(debug) << "psAlertWhenSupportsNeeded - start";
         const float total = g_progress_config.slicing.total_with_conditionals(false, false, false, false, true);
         const float accum = g_progress_config.slicing.prepare_layers + g_progress_config.slicing.slice_volumes +
@@ -1722,7 +1864,7 @@ void Print::alert_when_supports_needed()
                 break;
             //TRN Alert when support is needed. Describes that the print has low bed adhesion and may became loose.
             case SupportSpotsGenerator::SupportPointCause::SeparationFromBed:
-                message = _u8L("Low bed adhesion");
+                message = _u8L("Low build plate adhesion");
                 break;
             //TRN Alert when support is needed. Describes that the object has part that is not connected to the bed and will not print at all without supports.
             case SupportSpotsGenerator::SupportPointCause::UnstableFloatingPart:
@@ -1957,14 +2099,21 @@ void Print::alert_when_supports_needed()
         ObjectIssues support_issues, adhesion_issues;
         bool recommend_brim = false;
         bool weak_part = false;
+        const CalibrationPtr &calibration = m_model.calibration();
         for (const auto &obj : objects_isssues)
         {
+            // A calibration test turns supports off for its own objects, so advising supports there is wrong
+            const bool calibration_object = calibration != nullptr && obj.first->model_object() != nullptr &&
+                                            calibration->owns(obj.first->model_object()->id());
             std::vector<Issue> for_supports, for_adhesion;
             for (const auto &issue : obj.second)
             {
                 if (is_support_cause(issue.first))
                 {
-                    for_supports.push_back(issue);
+                    if (calibration_object)
+                        DBG_COUNT("CAL_SUPPORT_ALERT_WITHHELD");
+                    else
+                        for_supports.push_back(issue);
                     continue;
                 }
                 for_adhesion.push_back(issue);
@@ -1990,7 +2139,8 @@ void Print::alert_when_supports_needed()
             // TRN Alert advice when a part is thin enough to break during printing.
             adhesion_advice.push_back(_u8L("Consider thickening the part or adding perimeters."));
         // TRN Alert header for issues supports cannot fix: bed adhesion and fragile parts. The argument is the list of detected issues.
-        emit_alert(adhesion_issues, _u8L("Detected bed adhesion or part strength issues:\n%1%"), adhesion_advice);
+        emit_alert(adhesion_issues, _u8L("Detected build plate adhesion or part strength issues:\n%1%"),
+                   adhesion_advice);
 
         BOOST_LOG_TRIVIAL(debug) << "psAlertWhenSupportsNeeded - end";
         this->set_done(psAlertWhenSupportsNeeded);
@@ -2321,7 +2471,7 @@ DynamicConfig PrintStatistics::config() const
 DynamicConfig PrintStatistics::placeholders()
 {
     DynamicConfig config;
-    for (const std::string &key :
+    for (const std::string key :
          {"print_time", "normal_print_time", "silent_print_time", "used_filament", "extruded_volume", "total_cost",
           "total_weight", "total_toolchanges", "total_wipe_tower_cost", "total_wipe_tower_filament", "initial_tool",
           "initial_extruder", "initial_filament_type", "printing_filament_types", "num_printing_extruders"})
@@ -2369,7 +2519,7 @@ int PrintObjectRegions::FuzzySkinPaintedRegion::parent_print_object_region_id(co
 
 void MultipleBeds::ensure_wipe_towers_on_beds(Model &model, const std::vector<std::unique_ptr<Print>> &prints)
 {
-    for (size_t bed_idx = 0; bed_idx < get_number_of_beds(); ++bed_idx)
+    for (size_t bed_idx = 0; bed_idx < size_t(get_number_of_beds()); ++bed_idx)
     {
         ModelWipeTower &mwt = model.get_wipe_tower_vector()[bed_idx];
         double depth = prints[bed_idx]->wipe_tower_data().depth;

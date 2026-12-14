@@ -40,9 +40,12 @@
 #include "luminary/config/thumbnails/ThumbnailData.hpp"
 #include "luminary/gcode/emit/travel/Travels.hpp"
 #include "luminary/geometry/index/EdgeGrid.hpp"
+#include "luminary/calibration/CalibrationSchedule.hpp"
+#include "luminary/calibration/CalibrationState.hpp"
 #include "tcbspan/span.hpp"
 
 #include <atomic>
+#include <functional>
 #include <memory>
 #include <map>
 #include <string>
@@ -119,6 +122,9 @@ public:
     void do_export(Print *print, const char *path, GCodeProcessorResult *result = nullptr,
                    ThumbnailsGeneratorCallback thumbnail_cb = nullptr);
 
+    // The value a calibration test holds a setting to on the layer being written, or configured where none does
+    double banded(CalibrationStateId id, double configured) const;
+
     // Exported for the helper classes (OozePrevention, Wipe) and for the Perl binding for unit tests.
     const Vec2d &origin() const { return m_origin; }
     void set_origin(const Vec2d &pointf);
@@ -156,6 +162,8 @@ public:
     }
     Point gcode_to_point(const Vec2d &point) const;
     const FullPrintConfig &config() const { return m_config; }
+    // The offset added to every emitted Z: the printer's Z offset plus the installed bed type's
+    double total_z_offset() const { return m_config.z_offset.value + m_config.bed_type_z_offset.value; }
     const Layer *layer() const { return m_layer; }
     GCodeWriter &writer() { return m_writer; }
     const GCodeWriter &writer() const { return m_writer; }
@@ -308,10 +316,6 @@ private:
 
     std::string extrude_infill_ranges(const std::vector<InfillRange> &infill_ranges, const std::string &commment);
 
-    // Outputs gap fills from the region that fall within the island_bbox and haven't been output yet.
-    // Tracks output entities in output_entities set to avoid duplicates.
-    std::string extrude_interlocking_gap_fills(const LayerRegion *layerm, const BoundingBox &island_bbox,
-                                               std::set<const ExtrusionEntity *> &output_entities);
     void initialize_instance(const InstanceToPrint &print_instance, const ObjectLayerToPrint &layer_to_print,
                              const bool is_first);
 
@@ -319,6 +323,10 @@ private:
                                std::vector<SliceExtrusions> &slices_extrusions);
 
     std::string extrude_support(const std::vector<GCode::ExtrusionOrder::SupportPath> &support_extrusions);
+
+    // Skirt, brim and supports belong to no region and print at the project's Flow ratio, while m_config
+    // holds the ratio of the region applied last.
+    void use_project_flow_ratio() { m_config.print_flow_ratio.value = m_project_flow_ratio; }
 
     enum class EnforceFirstZ
     {
@@ -354,6 +362,8 @@ private:
        methods. */
     Vec2d m_origin;
     FullPrintConfig m_config;
+    // The project's Flow ratio in percent, from the print's default region config when the export starts
+    double m_project_flow_ratio{100.};
     GCodeWriter m_writer;
 
     struct PlaceholderParserIntegration
@@ -425,12 +435,20 @@ private:
     float m_last_width{0.0f};
     // Round width to 0.001mm for clean G-code output (float can't represent values like 0.64 exactly)
     static std::string format_width(float w) { return float_to_string_decimal_point(std::round(w * 1000.0) / 1000.0); }
+    // Round height to 0.0001mm, the precision a layer height is set with and the layer change's height is written at
+    static std::string format_height(double h)
+    {
+        return float_to_string_decimal_point(std::round(h * 10000.0) / 10000.0);
+    }
     float m_last_region_area{0.0f};
     int m_last_fill_pattern{-1};
     double m_last_interlocking_flow_multiplier{-1.0}; // -1.0 = sentinel, ensures first interlocking gets comment
     std::optional<Vec3d> m_previous_layer_last_position;
     std::optional<Vec3d> m_previous_layer_last_position_before_wipe;
     bool m_moved_to_first_layer_point{false};
+    // The writer's Z while only the preamble's silent move and the first layer change have set it. That Z
+    // stands for an unknown position, so the first travel does not lift from it.
+    std::optional<double> m_assumed_start_z;
 
     // This needs to be populated during the layer processing!
     std::unique_ptr<CoolingBuffer> m_cooling_buffer;
@@ -448,8 +466,24 @@ private:
     bool m_brim_done;
     // Flag indicating whether the nozzle temperature changes from 1st to 2nd layer were performed.
     bool m_second_layer_things_done;
-    // G-code that is due to be written before the next extrusion
-    std::string m_pending_pre_extrusion_gcode;
+    // The tools of a sequential print that no region names, sorted; empty when the print is not sequential.
+    std::vector<unsigned int> m_sequential_unnamed_tools;
+    // A colour change that waits for the next extrusion, where its script runs and its text is written
+    struct HeldColorChange
+    {
+        const CustomGCode::Item *item;
+        // The layer it belongs to, counted as m_layer_index counts
+        int layer_index;
+    };
+    // The colour changes waiting, in the order of their layers
+    std::vector<HeldColorChange> m_held_color_changes;
+    // The schedule of a calibration that sweeps an action by height; none for every other print
+    std::optional<CalibrationSchedule> m_calibration_schedule;
+    // The engine value a calibration test sets by band; none for every other print
+    std::optional<CalibrationBandState> m_calibration_state;
+    // mm: no wipe along a wall of a calibration test that sets a retraction by band runs farther than this; none for
+    // every other print
+    std::optional<double> m_calibration_wipe_limit;
     // Pointer to currently exporting PrintObject and instance index.
     GCode::PrintObjectInstance m_current_instance;
 
@@ -510,5 +544,60 @@ private:
 };
 
 std::vector<const PrintInstance *> sort_object_instances_by_model_order(const Print &print);
+
+// Z the first travel of a print starts from. A writer Z at or below zero, or equal to the Z only the preamble
+// and the first layer change assumed, is an unknown position, so the travel starts from the layer's print_z.
+double first_travel_start_z(double writer_z, std::optional<double> assumed_start_z, double print_z);
+
+// Whether ooze prevention lowers this tool's temperature while it is not printing: its filament
+// has an idle temperature, or the standby delta is not zero.
+bool ooze_prevention_cools_tool(const ConfigOptionIntsNullable &idle_temperature, int standby_temperature_delta,
+                                unsigned int tool);
+
+// The tools of one tool ordering. first == (unsigned int) -1: the ordering prints nothing.
+struct ToolOrderingSummary
+{
+    unsigned int first{static_cast<unsigned int>(-1)};
+    unsigned int last{static_cast<unsigned int>(-1)};
+    std::vector<unsigned int> all;
+};
+
+// The tools a sequential print selects, sorted and without duplicates: the union of the orderings of its
+// instances. objects[i] identifies the object of the i-th instance in print order; build(i, previous_tool) is
+// the summary of that object's ordering built after previous_tool. The first ordering is built after no tool,
+// each later one after the last tool of the ordering before it that prints, and an ordering is built again only
+// when the object or the tool it is built after changes.
+std::vector<unsigned int> sequential_ordering_extruders(
+    const std::vector<const void *> &objects, const std::function<ToolOrderingSummary(size_t, unsigned int)> &build);
+
+// The tools a sequential print gives the G-code writer: the sorted union of the tools the regions name and the
+// tools its orderings select, without duplicates. `added`, when not null, receives the tools of `ordering` that
+// `named` does not hold, sorted and without duplicates.
+std::vector<unsigned int> sequential_writer_extruders(std::vector<unsigned int> named,
+                                                      const std::vector<unsigned int> &ordering,
+                                                      std::vector<unsigned int> *added = nullptr);
+
+// The first tool of `tools` that `list` does not hold, or (unsigned int) -1. `list` is sorted.
+unsigned int first_extruder_not_in(const std::vector<unsigned int> &list, const std::vector<unsigned int> &tools);
+
+// Where a print's Default acceleration is 0
+enum class PrintAccelerationGap
+{
+    // The project's Default acceleration and every object's are above 0
+    None,
+    // The project's Default acceleration and every object's are 0
+    Whole,
+    // Some of them are 0 and the others are above 0
+    Part,
+};
+
+// Tells where the print's Default acceleration is 0, from the project's value and each object's own
+PrintAccelerationGap print_acceleration_gap(const Print &print);
+
+// Tells why a travel acceleration that was asked for is not written. On a firmware with one acceleration command for
+// printing and travel, with Travel or Short distance travel acceleration above 0, it returns what
+// print_acceleration_gap returns. It returns None on a firmware with a travel command of its own and where no travel
+// acceleration is asked for.
+PrintAccelerationGap refused_travel_acceleration(const Print &print);
 
 } // namespace Luminary

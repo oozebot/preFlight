@@ -146,23 +146,12 @@ Vec3d MultipleBeds::get_bed_translation(int id) const
 {
     if (id == 0)
         return Vec3d::Zero();
-    int x = 0;
-    int y = 0;
-    if (m_legacy_layout)
-        x = id;
-    else
-    {
-        BedsGrid::GridCoords coords{BedsGrid::index2grid_coords(id)};
-        x = coords.x();
-        y = coords.y();
-    }
+    const BedsGrid::GridCoords coords{BedsGrid::index2grid_coords(id)};
+    const int x = coords.x();
+    const int y = coords.y();
 
-    // As for the m_legacy_layout switch, see comments at definition of bed_gap_relative.
-    Vec2d gap = bed_gap();
-    double gap_x = (m_legacy_layout ? m_build_volume_bb.size().x() * (2. / 10.) : gap.x());
-    return Vec3d(x * (m_build_volume_bb.size().x() + gap_x),
-                 y * (m_build_volume_bb.size().y() + gap.y()), // When using legacy layout, y is zero anyway.
-                 0.);
+    const Vec2d gap = bed_gap();
+    return Vec3d(x * (m_build_volume_bb.size().x() + gap.x()), y * (m_build_volume_bb.size().y() + gap.y()), 0.);
 }
 
 void MultipleBeds::clear_inst_map()
@@ -364,7 +353,7 @@ void MultipleBeds::set_instances_outside_outside_bed_unprintable(Model &model, c
 
 void MultipleBeds::move_from_bed_to_first_bed(Model &model, const int bed_index) const
 {
-    if (bed_index < 0 || bed_index >= MAX_NUMBER_OF_BEDS)
+    if (bed_index < 0 || size_t(bed_index) >= MAX_NUMBER_OF_BEDS)
     {
         assert(false);
         return;
@@ -416,90 +405,9 @@ void MultipleBeds::update_shown_beds(Model &model, const BuildVolume &build_volu
         request_next_bed(false);
 }
 
-bool MultipleBeds::rearrange_after_load(Model &model, const BuildVolume &build_volume)
-{
-    int original_number_of_beds = m_number_of_beds;
-    int stash_active = get_active_bed();
-    Luminary::ScopeGuard guard(
-        [&]()
-        {
-            m_legacy_layout = false;
-            m_number_of_beds = get_max_beds();
-            model.update_print_volume_state(build_volume);
-            int max_bed = 0;
-            for (const auto &[oid, bed_id] : m_inst_to_bed)
-                max_bed = std::max(bed_id, max_bed);
-            m_number_of_beds = std::min(get_max_beds(), max_bed + 1);
-            model.update_print_volume_state(build_volume);
-            request_next_bed(false);
-            set_active_bed(m_number_of_beds != original_number_of_beds ? 0 : stash_active);
-            if (m_number_of_beds != original_number_of_beds)
-                request_next_bed(false);
-        });
-
-    m_legacy_layout = true;
-    int abs_max = get_max_beds();
-    while (true)
-    {
-        // This is to ensure that even objects on linear bed with higher than
-        // allowed index will be rearranged.
-        m_number_of_beds = abs_max;
-        model.update_print_volume_state(build_volume);
-        int max_bed = 0;
-        for (const auto &[oid, bed_id] : m_inst_to_bed)
-            max_bed = std::max(bed_id, max_bed);
-        if (max_bed + 1 < abs_max)
-            break;
-        abs_max += get_max_beds();
-    }
-    m_number_of_beds = 1;
-    m_legacy_layout = false;
-
-    int max_bed = 0;
-
-    // Check that no instances are out of any bed.
-    std::map<ObjectID, std::pair<ModelInstance *, int>> id_to_ptr_and_bed;
-    for (ModelObject *mo : model.objects)
-    {
-        for (ModelInstance *mi : mo->instances)
-        {
-            auto it = m_inst_to_bed.find(mi->id());
-            if (it == m_inst_to_bed.end())
-            {
-                // An instance is outside. Do not rearrange anything,
-                // that could create collisions.
-                return false;
-            }
-            id_to_ptr_and_bed[mi->id()] = std::make_pair(mi, it->second);
-            max_bed = std::max(max_bed, it->second);
-        }
-    }
-
-    // Now do the rearrangement
-    m_number_of_beds = max_bed + 1;
-    assert(m_number_of_beds <= get_max_beds());
-    if (m_number_of_beds == 1)
-        return false;
-
-    // All instances are on some bed, at least two are used.
-    // Move everything as if its bed was in the first position.
-    for (auto &[oid, mi_and_bed] : id_to_ptr_and_bed)
-    {
-        auto &[mi, bed_idx] = mi_and_bed;
-        m_legacy_layout = true;
-        mi->set_offset(mi->get_offset() - get_bed_translation(bed_idx));
-        m_legacy_layout = false;
-        mi->set_offset(mi->get_offset() + get_bed_translation(bed_idx));
-    }
-    return true;
-}
-
 Vec2d MultipleBeds::bed_gap() const
 {
     // This is the only function that defines how far apart should the beds be. Used in scene and arrange.
-    // Note that the spacing is momentarily switched to legacy value of 2/10 when a project is loaded.
-    // Slicers before 2.9.0 used this value for arrange, and there are existing projects with objects spaced that way (controlled by the m_legacy_layout flag).
-
     // Changing this value breaks the loading of existing projects.
 
     double gap = std::min(100., m_build_volume_bb.size().norm() * (3. / 10.));

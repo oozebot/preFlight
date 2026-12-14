@@ -674,7 +674,7 @@ ParamsViewCtrl::ParamsViewCtrl(wxWindow *parent, wxSize size)
     rd->EnableMarkup(true);
 #endif
     wxDataViewColumn *column = new wxDataViewColumn("", rd, 0, 20 * m_em_unit, wxALIGN_TOP,
-                                                    wxDATAVIEW_COL_RESIZABLE | wxDATAVIEW_CELL_INERT);
+                                                    int(wxDATAVIEW_COL_RESIZABLE) | int(wxDATAVIEW_CELL_INERT));
 #else
     wxDataViewColumn *column = new wxDataViewColumn("", new BitmapTextRenderer(true, wxDATAVIEW_CELL_INERT), 0,
                                                     20 * m_em_unit, wxALIGN_TOP, wxDATAVIEW_COL_RESIZABLE);

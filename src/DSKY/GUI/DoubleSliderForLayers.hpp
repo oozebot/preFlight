@@ -59,7 +59,7 @@ enum LabelType
     ltEstimatedTime,
 };
 
-class DSForLayers : public Manager<double>
+class DSForLayers final : public Manager<double>
 {
 public:
     DSForLayers() : Manager<double>() {}
@@ -188,6 +188,9 @@ private:
     std::vector<double> m_layers_values;
 
     bool is_wipe_tower_layer(int tick) const;
+    // A tick at position p holds m_values[p], so the top position (m_values.size()) and "no active
+    // thumb" (-1) cannot hold one.
+    bool can_hold_tick(int pos) const { return pos >= 0 && pos < int(m_values.size()); }
 
     std::string get_label(int tick, LabelType label_type, const std::string &fmt = "%1$.2f") const;
 
@@ -241,4 +244,3 @@ private:
 };
 
 } // namespace DoubleSlider
-

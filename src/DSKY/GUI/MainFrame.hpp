@@ -35,6 +35,12 @@
 class TopBar;
 class wxProgressDialog;
 
+namespace Luminary
+{
+// An entry of the Calibration menu, defined in calibration/CalibrationWindowModel.hpp
+struct CalibrationMenuEntry;
+} // namespace Luminary
+
 namespace DSKY
 {
 using namespace Luminary;
@@ -99,6 +105,12 @@ class MainFrame : public DPIFrame
     wxMenuItem *m_menu_item_reload{nullptr};
     wxSizer *m_main_sizer{nullptr};
 
+    // The Calibration menu as it was built at the start: its entries, each entry's item and the menu itself
+    std::vector<Luminary::CalibrationMenuEntry> m_calibration_menu;
+    std::vector<wxMenuItem *> m_calibration_menu_items;
+    wxMenu *m_calibration_menu_root{nullptr};
+    wxMenu *create_calibration_menu();
+
     size_t m_last_selected_tab;
     Search::OptionsSearcher m_searcher;
 
@@ -107,7 +119,6 @@ class MainFrame : public DPIFrame
 
     void on_presets_changed(SimpleEvent &);
 
-    bool can_start_new_project() const;
     bool can_export_model() const;
     bool can_export_toolpaths() const;
     bool can_export_supports() const;
@@ -156,7 +167,8 @@ protected:
 
 public:
     MainFrame(const int font_point_size);
-    ~MainFrame() = default;
+    // Defined where the Calibration menu's entry is a complete type
+    ~MainFrame();
 
     void update_layout();
     void update_mode_markers();
@@ -181,6 +193,29 @@ public:
     void init_menubar_as_editor();
     void init_menubar_as_gcodeviewer();
     void update_menubar();
+#ifdef PREFLIGHT_TEST_HOOKS
+    // The Calibration menu as the frame built it, for the calibration test hook, as the fields of one JSON line.
+    // entries: each with its label, what the drawn menu shows of it (on the Mac wxMenuItem::GetLabelText of the
+    // label), its file, id, the number of its object in the test's submenu, version, and whether it failed with its
+    // code; then its family's text and label, the submenu of its test's objects by the test's id and its label, its
+    // place as three numbers (its place among the items that are not separators of the Calibration menu, of the
+    // submenu there and of the submenu inside that one, -1 past its own depth), and drawn_path, the submenus' items it
+    // stands under as the menu shows them, outermost first. separators: one number for each separator of the menu
+    // itself, the count of the menu's items that are not separators in front of it. separators_inside: the separators
+    // inside its submenus at every depth together.
+    std::string calibration_menu_probe() const;
+    // The drawn menus for the drawn menu trace, as the fields of one JSON line: frame, the frame's rectangle; screen,
+    // the client area of the display it stands on; open, the test the plate holds as its id, # and its object's number,
+    // empty for none; bar, the drawn menu bar's entries from the left, each with its label as drawn and its rectangle;
+    // menus, the bar's shown menu and its open submenus, outermost first, each with its rectangle, marked (the place in
+    // items of the item it marks, or -1) and items (every item that is no separator, with its label as drawn, its
+    // rectangle and whether it opens a submenu). Every rectangle is [left, top, width, height] in screen pixels.
+    std::string drawn_menu_probe() const;
+    // The command of the entry of that file name, sent to its menu and the frame. True where the menu holds the item,
+    // it is enabled after its menu's UpdateUI and its command was sent; false with nothing sent, also for an empty
+    // name. True says the command was sent, not what it opened.
+    bool calibration_menu_run(const std::string &file_name);
+#endif
     // Open item in menu by menu and item name (in actual language)
     void open_menubar_item(const wxString &menu_name, const wxString &item_name);
     void update_ui_from_settings();
@@ -207,6 +242,8 @@ public:
     // Propagate changed configuration from the Tab to the Plater and save changes to the AppConfig
     void on_config_changed(DynamicPrintConfig *cfg) const;
 
+    // Public beside the two save predicates: the calibration test hook's probe reads all three
+    bool can_start_new_project() const;
     bool can_save() const;
     bool can_save_as() const;
     void save_project();
@@ -280,6 +317,8 @@ public:
 #endif // __APPLE__
 
 #ifdef _WIN32
+    WXLRESULT MSWWindowProc(WXUINT message, WXWPARAM wParam, WXLPARAM lParam) override;
+
     void *m_hDeviceNotify{nullptr};
     uint32_t m_ulSHChangeNotifyRegister{0};
     static constexpr int WM_USER_MEDIACHANGED{

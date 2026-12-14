@@ -1,4 +1,9 @@
-# preFlight preprocessing API type stub. GENERATED FILE, do not edit.
+#/|/ Copyright (c) preFlight 2025+ oozeBot, LLC
+#/|/
+#/|/ Released under AGPLv3 or higher
+#/|/
+# preFlight scripting API type stub (preprocessing and Export to Script). GENERATED FILE, do not edit.
+# Generated from preFlight 1.5.0, script API 1.
 #
 # Built by build_stubs.py from the pybind11 module in
 # src/luminary/gcode/scripting/PreProcessor.cpp (bindings and their docstrings),
@@ -9,7 +14,7 @@
 # takes precedence; this file is never executed by preFlight.
 #
 # Entry points a script may define:
-#   def process(gcode: GCode) -> None       preprocessing, runs after slicing
+#   def process(gcode: GCode) -> None       preprocessing, runs as a step of G-code generation
 #   def export(gcode: ExportGCode) -> None  Export to Script, receives the final text
 
 from __future__ import annotations
@@ -197,18 +202,22 @@ class Settings:
     avoid_crossing_curled_overhangs: str  # bool (0/1)
     avoid_crossing_perimeters: str  # bool (0/1)
     avoid_crossing_perimeters_max_detour: str  # float or percentage
-    bed_shape: str  # coordinate pairs
-    bed_temperature: str  # semicolon-separated ints
+    bed_shape: str  # comma-separated XxY points
+    bed_temperature: str  # comma-separated ints
     bed_temperature_extruder: str  # int
+    bed_type: str
+    bed_type_z_offset: str  # float
+    bed_types: str  # semicolon-separated strings
     before_layer_gcode: str
     between_objects_gcode: str
     binary_gcode: str  # bool (0/1)
+    bottom_fill_pattern: str  # enum name
     bottom_solid_layers: str  # int
     bottom_solid_min_thickness: str  # float
     bridge_acceleration: str  # float
     bridge_angle: str  # float
     bridge_extrusion_width: str  # float or percentage
-    bridge_fan_speed: str  # semicolon-separated ints
+    bridge_fan_speed: str  # comma-separated ints
     bridge_flow_ratio: str  # float
     bridge_infill_overlap: str  # float or percentage
     bridge_infill_perimeter_overlap: str  # float or percentage
@@ -216,122 +225,152 @@ class Settings:
     brim_ears_detection_length: str  # float
     brim_ears_max_angle: str  # float
     brim_separation: str  # float
+    brim_type: str  # enum name
     brim_width: str  # float
-    chamber_minimal_temperature: str  # semicolon-separated ints
-    chamber_temperature: str  # semicolon-separated ints
+    chamber_minimal_temperature: str  # comma-separated ints
+    chamber_temperature: str  # comma-separated ints
     color_change_gcode: str
+    color_mixing_base_extruder: str  # enum name
     color_mixing_base_layers: str  # int
-    colorprint_heights: str  # semicolon-separated floats
+    colorprint_heights: str  # comma-separated floats
     complete_objects: str  # bool (0/1)
-    cooling: str  # semicolon-separated bools
-    cooling_perimeter_transition_distance: str  # semicolon-separated floats
+    cooling: str  # comma-separated bools (0/1)
+    cooling_perimeter_transition_distance: str  # comma-separated floats
+    cooling_slowdown_logic: str  # comma-separated enum names
     cooling_tube_length: str  # float
     cooling_tube_retraction: str  # float
     currency_symbol: str
-    custom_parameters_filament: str  # semicolon-separated
+    custom_parameters_filament: str  # semicolon-separated strings
     custom_parameters_print: str
     custom_parameters_printer: str
     default_acceleration: str  # float
-    deretract_speed: str  # semicolon-separated floats
-    disable_fan_first_layers: str  # semicolon-separated ints
-    dont_slow_down_outer_wall: str  # semicolon-separated bools
+    deretract_speed: str  # comma-separated floats
+    disable_fan_first_layers: str  # comma-separated ints
+    dont_slow_down_outer_wall: str  # comma-separated bools (0/1)
     dont_support_bridges: str  # bool (0/1)
+    draft_shield: str  # enum name
     duplicate_distance: str  # float
     elefant_foot_compensation: str  # float
-    enable_dynamic_fan_speeds: str  # semicolon-separated bools
+    enable_dynamic_fan_speeds: str  # comma-separated bools (0/1)
     enable_dynamic_overhang_speeds: str  # bool (0/1)
-    enable_manual_fan_speeds: str  # semicolon-separated bools
-    end_filament_gcode: str  # semicolon-separated
+    enable_manual_fan_speeds: str  # comma-separated bools (0/1)
+    end_filament_gcode: str  # semicolon-separated strings
     end_gcode: str
+    ensure_vertical_shell_thickness: str  # enum name
     export_script: str
     export_script_enabled: str  # bool (0/1)
+    external_overhang_speed_0: str  # float or percentage
+    external_overhang_speed_1: str  # float or percentage
+    external_overhang_speed_2: str  # float or percentage
+    external_overhang_speed_3: str  # float or percentage
     external_perimeter_acceleration: str  # float
     external_perimeter_extrusion_width: str  # float or percentage
     external_perimeter_overlap: str  # float or percentage
     external_perimeter_speed: str  # float or percentage
     external_perimeters_first: str  # bool (0/1)
+    external_seam_gap_distance: str  # float or percentage
     extra_loading_move: str  # float
     extra_perimeters: str  # bool (0/1)
     extra_perimeters_on_overhangs: str  # bool (0/1)
     extruder_clearance_height: str  # float
     extruder_clearance_radius: str  # float
-    extruder_colour: str  # semicolon-separated
-    extruder_offset: str  # coordinate pairs
+    extruder_colour: str  # semicolon-separated strings
+    extruder_offset: str  # comma-separated XxY points
+    extruder_type: str  # comma-separated enum names
     extrusion_axis: str
-    extrusion_multiplier: str  # semicolon-separated floats
+    extrusion_multiplier: str  # comma-separated floats
     extrusion_width: str  # float or percentage
     extrusion_width_percent_of_nozzle: str  # bool (0/1)
-    fan_always_on: str  # semicolon-separated bools
-    fan_below_layer_time: str  # semicolon-separated ints
-    fan_spinup_bridge_infill: str  # semicolon-separated bools
-    fan_spinup_overhang_perimeter: str  # semicolon-separated bools
-    fan_spinup_serpentine_overhang: str  # semicolon-separated bools
-    fan_spinup_time: str  # semicolon-separated ints
-    filament_abrasive: str  # semicolon-separated bools
-    filament_colour: str  # semicolon-separated
-    filament_cooling_final_speed: str  # semicolon-separated floats
-    filament_cooling_initial_speed: str  # semicolon-separated floats
-    filament_cooling_moves: str  # semicolon-separated ints
-    filament_cost: str  # semicolon-separated floats
-    filament_density: str  # semicolon-separated floats
-    filament_diameter: str  # semicolon-separated floats
-    filament_enable_pressure_advance: str  # semicolon-separated bools
-    filament_infill_max_crossing_speed: str  # semicolon-separated floats
-    filament_infill_max_speed: str  # semicolon-separated floats
-    filament_load_time: str  # semicolon-separated floats
-    filament_loading_speed: str  # semicolon-separated floats
-    filament_loading_speed_start: str  # semicolon-separated floats
-    filament_max_print_speed: str  # semicolon-separated floats
-    filament_max_volumetric_flow: str  # semicolon-separated floats
-    filament_max_volumetric_speed: str  # semicolon-separated floats
-    filament_minimal_purge_on_wipe_tower: str  # semicolon-separated floats
-    filament_multitool_ramming: str  # semicolon-separated bools
-    filament_multitool_ramming_flow: str  # semicolon-separated floats
-    filament_multitool_ramming_volume: str  # semicolon-separated floats
-    filament_notes: str  # semicolon-separated
-    filament_pressure_advance: str  # semicolon-separated floats
-    filament_purge_multiplier: str  # semicolon-separated percentages
-    filament_ramming_parameters: str  # semicolon-separated
-    filament_seam_gap_distance: str
-    filament_shrinkage_compensation_x: str  # semicolon-separated percentages
-    filament_shrinkage_compensation_y: str  # semicolon-separated percentages
-    filament_shrinkage_compensation_z: str  # semicolon-separated percentages
-    filament_soluble: str  # semicolon-separated bools
-    filament_spool_weight: str  # semicolon-separated floats
-    filament_stamping_distance: str  # semicolon-separated floats
-    filament_stamping_loading_speed: str  # semicolon-separated floats
-    filament_toolchange_delay: str  # semicolon-separated floats
-    filament_transmission_distance: str  # semicolon-separated floats
-    filament_type: str  # semicolon-separated
-    filament_unload_time: str  # semicolon-separated floats
-    filament_unloading_speed: str  # semicolon-separated floats
-    filament_unloading_speed_start: str  # semicolon-separated floats
+    fan_always_on: str  # comma-separated bools (0/1)
+    fan_below_layer_time: str  # comma-separated ints
+    fan_lowest_speed: str  # comma-separated ints
+    fan_spinup_bridge_infill: str  # comma-separated bools (0/1)
+    fan_spinup_overhang_external_perimeter: str  # comma-separated bools (0/1)
+    fan_spinup_overhang_perimeter: str  # comma-separated bools (0/1)
+    fan_spinup_response_type: str  # comma-separated enum names
+    fan_spinup_serpentine_overhang: str  # comma-separated bools (0/1)
+    fan_spinup_time: str  # comma-separated ints
+    filament_abrasive: str  # comma-separated bools (0/1)
+    filament_colour: str  # semicolon-separated strings
+    filament_cooling_final_speed: str  # comma-separated floats
+    filament_cooling_initial_speed: str  # comma-separated floats
+    filament_cooling_moves: str  # comma-separated ints
+    filament_cost: str  # comma-separated floats
+    filament_density: str  # comma-separated floats
+    filament_diameter: str  # comma-separated floats
+    filament_enable_pressure_advance: str  # comma-separated bools (0/1)
+    filament_enable_pressure_advance_high_flow: str  # comma-separated bools (0/1)
+    filament_external_seam_gap_distance: str  # comma-separated floats or percentages, nil when unset
+    filament_infill_max_crossing_speed: str  # comma-separated floats
+    filament_infill_max_crossing_speed_high_flow: str  # comma-separated floats
+    filament_infill_max_speed: str  # comma-separated floats
+    filament_infill_max_speed_high_flow: str  # comma-separated floats
+    filament_load_time: str  # comma-separated floats
+    filament_loading_speed: str  # comma-separated floats
+    filament_loading_speed_start: str  # comma-separated floats
+    filament_max_print_speed: str  # comma-separated floats
+    filament_max_print_speed_high_flow: str  # comma-separated floats
+    filament_max_volumetric_flow: str  # comma-separated floats
+    filament_max_volumetric_flow_high_flow: str  # comma-separated floats
+    filament_max_volumetric_speed: str  # comma-separated floats
+    filament_minimal_purge_on_wipe_tower: str  # comma-separated floats
+    filament_multitool_ramming: str  # comma-separated bools (0/1)
+    filament_multitool_ramming_flow: str  # comma-separated floats
+    filament_multitool_ramming_volume: str  # comma-separated floats
+    filament_notes: str  # semicolon-separated strings
+    filament_pressure_advance: str  # comma-separated floats
+    filament_pressure_advance_high_flow: str  # comma-separated floats
+    filament_purge_multiplier: str  # comma-separated percentages
+    filament_ramming_parameters: str  # semicolon-separated strings
+    filament_seam_gap_distance: str  # comma-separated floats or percentages, nil when unset
+    filament_shrinkage_compensation_x: str  # comma-separated percentages
+    filament_shrinkage_compensation_y: str  # comma-separated percentages
+    filament_shrinkage_compensation_z: str  # comma-separated percentages
+    filament_soluble: str  # comma-separated bools (0/1)
+    filament_spool_weight: str  # comma-separated floats
+    filament_stamping_distance: str  # comma-separated floats
+    filament_stamping_loading_speed: str  # comma-separated floats
+    filament_toolchange_delay: str  # comma-separated floats
+    filament_transmission_distance: str  # comma-separated floats
+    filament_type: str  # semicolon-separated strings
+    filament_unload_time: str  # comma-separated floats
+    filament_unloading_speed: str  # comma-separated floats
+    filament_unloading_speed_start: str  # comma-separated floats
     fill_angle: str  # float
     fill_density: str  # percentage
+    fill_pattern: str  # enum name
     first_layer_acceleration: str  # float
     first_layer_acceleration_over_raft: str  # float
-    first_layer_bed_temperature: str  # semicolon-separated ints
+    first_layer_bed_temperature: str  # comma-separated ints
     first_layer_extrusion_width: str  # float or percentage
     first_layer_height: str  # float or percentage
     first_layer_infill_speed: str  # float or percentage
     first_layer_speed: str  # float or percentage
     first_layer_speed_over_raft: str  # float or percentage
-    first_layer_temperature: str  # semicolon-separated ints
+    first_layer_temperature: str  # comma-separated ints
     first_layer_travel_speed: str  # float or percentage
     first_travel_combine_z: str  # bool (0/1)
-    full_fan_speed_layer: str  # semicolon-separated ints
+    full_fan_speed_layer: str  # comma-separated ints
+    fuzzy_skin: str  # enum name
     fuzzy_skin_first_layer: str  # bool (0/1)
+    fuzzy_skin_mode: str  # enum name
+    fuzzy_skin_noise_type: str  # enum name
     fuzzy_skin_octaves: str  # int
     fuzzy_skin_on_top: str  # bool (0/1)
+    fuzzy_skin_painted_perimeters: str  # enum name
     fuzzy_skin_persistence: str  # float
     fuzzy_skin_point_dist: str  # float
+    fuzzy_skin_point_placement: str  # enum name
     fuzzy_skin_scale: str  # float
     fuzzy_skin_thickness: str  # float
+    fuzzy_skin_visibility_detection: str  # enum name
     gcode_comments: str  # bool (0/1)
+    gcode_flavor: str  # enum name
+    gcode_label_objects: str  # enum name
     gcode_resolution: str  # float
-    gcode_substitutions: str  # semicolon-separated
+    gcode_substitutions: str  # semicolon-separated strings
     high_current_on_filament_swap: str  # bool (0/1)
-    idle_temperature: str
+    idle_temperature: str  # comma-separated ints, nil when unset
     infill_acceleration: str  # float
     infill_anchor: str  # float or percentage
     infill_anchor_max: str  # float or percentage
@@ -342,6 +381,7 @@ class Settings:
     infill_overlap: str  # float or percentage
     infill_speed: str  # float
     interface_shells: str  # bool (0/1)
+    interlock_flow_detection: str  # enum name
     interlock_perimeter_count: str  # int
     interlock_perimeter_overlap: str  # float or percentage
     interlock_perimeters_enabled: str  # bool (0/1)
@@ -359,51 +399,54 @@ class Settings:
     ironing_flowrate: str  # percentage
     ironing_spacing: str  # float
     ironing_speed: str  # float
+    ironing_type: str  # enum name
     layer_gcode: str
     layer_height: str  # float
     machine_klipper_max_accel: str  # float
     machine_klipper_max_velocity: str  # float
     machine_klipper_minimum_cruise_ratio: str  # float
     machine_klipper_square_corner_velocity: str  # float
-    machine_max_acceleration_e: str  # semicolon-separated floats
-    machine_max_acceleration_extruding: str  # semicolon-separated floats
-    machine_max_acceleration_retracting: str  # semicolon-separated floats
-    machine_max_acceleration_travel: str  # semicolon-separated floats
-    machine_max_acceleration_x: str  # semicolon-separated floats
-    machine_max_acceleration_y: str  # semicolon-separated floats
-    machine_max_acceleration_z: str  # semicolon-separated floats
-    machine_max_feedrate_e: str  # semicolon-separated floats
-    machine_max_feedrate_x: str  # semicolon-separated floats
-    machine_max_feedrate_y: str  # semicolon-separated floats
-    machine_max_feedrate_z: str  # semicolon-separated floats
-    machine_max_jerk_e: str  # semicolon-separated floats
-    machine_max_jerk_x: str  # semicolon-separated floats
-    machine_max_jerk_y: str  # semicolon-separated floats
-    machine_max_jerk_z: str  # semicolon-separated floats
-    machine_max_junction_deviation: str  # semicolon-separated floats
-    machine_min_extruding_rate: str  # semicolon-separated floats
-    machine_min_travel_rate: str  # semicolon-separated floats
+    machine_limits_usage: str  # enum name
+    machine_max_acceleration_e: str  # comma-separated floats
+    machine_max_acceleration_extruding: str  # comma-separated floats
+    machine_max_acceleration_retracting: str  # comma-separated floats
+    machine_max_acceleration_travel: str  # comma-separated floats
+    machine_max_acceleration_x: str  # comma-separated floats
+    machine_max_acceleration_y: str  # comma-separated floats
+    machine_max_acceleration_z: str  # comma-separated floats
+    machine_max_feedrate_e: str  # comma-separated floats
+    machine_max_feedrate_x: str  # comma-separated floats
+    machine_max_feedrate_y: str  # comma-separated floats
+    machine_max_feedrate_z: str  # comma-separated floats
+    machine_max_jerk_e: str  # comma-separated floats
+    machine_max_jerk_x: str  # comma-separated floats
+    machine_max_jerk_y: str  # comma-separated floats
+    machine_max_jerk_z: str  # comma-separated floats
+    machine_max_junction_deviation: str  # comma-separated floats
+    machine_min_extruding_rate: str  # comma-separated floats
+    machine_min_travel_rate: str  # comma-separated floats
     machine_rrf_m201: str
     machine_rrf_m203: str
     machine_rrf_m204: str
     machine_rrf_m207: str
     machine_rrf_m566: str
     machine_time_compensation: str  # percentage
-    manual_fan_speed_external_perimeter: str  # semicolon-separated ints
-    manual_fan_speed_interlocking_perimeter: str  # semicolon-separated ints
-    manual_fan_speed_internal_infill: str  # semicolon-separated ints
-    manual_fan_speed_ironing: str  # semicolon-separated ints
-    manual_fan_speed_overhang_perimeter: str  # semicolon-separated ints
-    manual_fan_speed_perimeter: str  # semicolon-separated ints
-    manual_fan_speed_serpentine: str  # semicolon-separated ints
-    manual_fan_speed_serpentine_overhang: str  # semicolon-separated ints
-    manual_fan_speed_skirt: str  # semicolon-separated ints
-    manual_fan_speed_solid_infill: str  # semicolon-separated ints
-    manual_fan_speed_support_interface: str  # semicolon-separated ints
-    manual_fan_speed_support_material: str  # semicolon-separated ints
-    manual_fan_speed_top_solid_infill: str  # semicolon-separated ints
-    max_fan_speed: str  # semicolon-separated ints
-    max_layer_height: str  # semicolon-separated floats
+    manual_fan_speed_external_perimeter: str  # comma-separated ints
+    manual_fan_speed_interlocking_perimeter: str  # comma-separated ints
+    manual_fan_speed_internal_infill: str  # comma-separated ints
+    manual_fan_speed_ironing: str  # comma-separated ints
+    manual_fan_speed_overhang_external_perimeter: str  # comma-separated ints
+    manual_fan_speed_overhang_perimeter: str  # comma-separated ints
+    manual_fan_speed_perimeter: str  # comma-separated ints
+    manual_fan_speed_serpentine: str  # comma-separated ints
+    manual_fan_speed_serpentine_overhang: str  # comma-separated ints
+    manual_fan_speed_skirt: str  # comma-separated ints
+    manual_fan_speed_solid_infill: str  # comma-separated ints
+    manual_fan_speed_support_interface: str  # comma-separated ints
+    manual_fan_speed_support_material: str  # comma-separated ints
+    manual_fan_speed_top_solid_infill: str  # comma-separated ints
+    max_fan_speed: str  # comma-separated ints
+    max_layer_height: str  # comma-separated floats
     max_perimeter_width: str  # percentage
     max_print_height: str  # float
     max_print_speed: str  # float
@@ -413,10 +456,10 @@ class Settings:
     max_volumetric_speed: str  # float
     merge_top_solid_infills: str  # bool (0/1)
     min_bead_width: str  # float or percentage
-    min_fan_speed: str  # semicolon-separated ints
+    min_fan_speed: str  # comma-separated ints
     min_feature_size: str  # float or percentage
-    min_layer_height: str  # semicolon-separated floats
-    min_print_speed: str  # semicolon-separated floats
+    min_layer_height: str  # comma-separated floats
+    min_print_speed: str  # comma-separated floats
     min_skirt_length: str  # float
     min_wall_length: str  # float or percentage
     mmu_segmented_region_interlocking_depth: str  # float
@@ -426,19 +469,27 @@ class Settings:
     narrow_to_athena_threshold: str  # float
     narrow_to_athena_top_bottom: str  # bool (0/1)
     notes: str
-    nozzle_diameter: str  # semicolon-separated floats
-    nozzle_high_flow: str  # semicolon-separated bools
-    nozzle_width_warning_max: str  # semicolon-separated percentages
-    nozzle_width_warning_min: str  # semicolon-separated percentages
+    nozzle: str  # semicolon-separated strings
+    nozzle_diameter: str  # comma-separated floats
+    nozzle_hardened: str  # comma-separated bools (0/1)
+    nozzle_high_flow: str  # comma-separated bools (0/1)
+    nozzle_temperature_max: str  # comma-separated ints
+    nozzle_width_warning_max: str  # comma-separated percentages
+    nozzle_width_warning_min: str  # comma-separated percentages
+    nozzles: str  # semicolon-separated strings
     only_one_perimeter_first_layer: str  # bool (0/1)
     only_retract_when_crossing_perimeters: str  # bool (0/1)
     ooze_prevention: str  # bool (0/1)
     output_filename_format: str
     over_bridge_speed: str  # float or percentage
-    overhang_fan_speed_0: str  # semicolon-separated ints
-    overhang_fan_speed_1: str  # semicolon-separated ints
-    overhang_fan_speed_2: str  # semicolon-separated ints
-    overhang_fan_speed_3: str  # semicolon-separated ints
+    overhang_external_perimeter_acceleration: str  # float
+    overhang_external_perimeter_speed: str  # float or percentage
+    overhang_fan_speed_0: str  # comma-separated ints
+    overhang_fan_speed_1: str  # comma-separated ints
+    overhang_fan_speed_2: str  # comma-separated ints
+    overhang_fan_speed_3: str  # comma-separated ints
+    overhang_perimeter_acceleration: str  # float
+    overhang_perimeter_speed: str  # float or percentage
     overhang_speed_0: str  # float or percentage
     overhang_speed_1: str  # float or percentage
     overhang_speed_2: str  # float or percentage
@@ -447,21 +498,23 @@ class Settings:
     parking_pos_retraction: str  # float
     pause_print_gcode: str
     perimeter_acceleration: str  # float
+    perimeter_compression: str  # enum name
     perimeter_extruder: str  # int
     perimeter_extrusion_width: str  # float or percentage
+    perimeter_generator: str  # enum name
     perimeter_perimeter_overlap: str  # float or percentage
     perimeter_speed: str  # float
     perimeters: str  # int
-    post_process: str  # semicolon-separated
+    post_process: str  # semicolon-separated strings
     prefer_clockwise_movements: str  # bool (0/1)
     preprocessing_enabled_filament: str  # bool (0/1)
     preprocessing_enabled_print: str  # bool (0/1)
     preprocessing_enabled_printer: str  # bool (0/1)
-    preprocessing_scripts_filament: str  # semicolon-separated
-    preprocessing_scripts_print: str  # semicolon-separated
-    preprocessing_scripts_printer: str  # semicolon-separated
-    print_high_flow_nozzle: str  # semicolon-separated bools
-    print_nozzle_diameters: str  # semicolon-separated floats
+    preprocessing_scripts_filament: str  # semicolon-separated strings
+    preprocessing_scripts_print: str  # semicolon-separated strings
+    preprocessing_scripts_printer: str  # semicolon-separated strings
+    print_flow_ratio: str  # percentage
+    print_nozzles: str  # semicolon-separated strings
     printer_model: str
     printer_notes: str
     raft_contact_distance: str  # float
@@ -471,26 +524,30 @@ class Settings:
     raft_layers: str  # int
     remaining_times: str  # bool (0/1)
     resolution: str  # float
-    retract_before_travel: str  # semicolon-separated floats
-    retract_before_wipe: str  # semicolon-separated percentages
-    retract_layer_change: str  # semicolon-separated bools
-    retract_length: str  # semicolon-separated floats
-    retract_length_toolchange: str  # semicolon-separated floats
-    retract_lift: str  # semicolon-separated floats
-    retract_lift_above: str  # semicolon-separated floats
-    retract_lift_below: str  # semicolon-separated floats
-    retract_restart_extra: str  # semicolon-separated floats
-    retract_restart_extra_toolchange: str  # semicolon-separated floats
-    retract_speed: str  # semicolon-separated floats
+    retract_before_travel: str  # comma-separated floats
+    retract_before_wipe: str  # comma-separated percentages
+    retract_layer_change: str  # comma-separated bools (0/1)
+    retract_length: str  # comma-separated floats
+    retract_length_toolchange: str  # comma-separated floats
+    retract_lift: str  # comma-separated floats
+    retract_lift_above: str  # comma-separated floats
+    retract_lift_below: str  # comma-separated floats
+    retract_restart_extra: str  # comma-separated floats
+    retract_restart_extra_toolchange: str  # comma-separated floats
+    retract_speed: str  # comma-separated floats
     scarf_seam_entire_loop: str  # bool (0/1)
     scarf_seam_length: str  # float
     scarf_seam_max_segment_length: str  # float
     scarf_seam_on_inner_perimeters: str  # bool (0/1)
     scarf_seam_only_on_smooth: str  # bool (0/1)
+    scarf_seam_placement: str  # enum name
     scarf_seam_start_height: str  # percentage
     seam_gap_distance: str  # float or percentage
     seam_notch_angle: str  # float
     seam_notch_width: str  # float
+    seam_position: str  # enum name
+    seam_type: str  # enum name
+    serpentine_aim: str  # enum name
     serpentine_depth: str  # float
     serpentine_enabled: str  # bool (0/1)
     serpentine_extrusion_width: str  # float or percentage
@@ -499,6 +556,7 @@ class Settings:
     serpentine_outer_loop: str  # bool (0/1)
     serpentine_overlap: str  # float or percentage
     serpentine_relaxed: str  # bool (0/1)
+    serpentine_ridges: str  # enum name
     serpentine_solid_surfaces: str  # bool (0/1)
     serpentine_spacing: str  # float
     silent_mode: str  # bool (0/1)
@@ -508,9 +566,11 @@ class Settings:
     skirt_height: str  # int
     skirts: str  # int
     slice_closing_radius: str  # float
-    slowdown_below_layer_time: str  # semicolon-separated ints
+    slicing_mode: str  # enum name
+    slowdown_below_layer_time: str  # comma-separated ints
     small_perimeter_diameter: str  # float
     small_perimeter_speed: str  # float or percentage
+    solid_fill_pattern: str  # enum name
     solid_infill_acceleration: str  # float
     solid_infill_below_area: str  # float
     solid_infill_every_layers: str  # int
@@ -520,7 +580,7 @@ class Settings:
     spiral_vase: str  # bool (0/1)
     staggered_inner_seams: str  # bool (0/1)
     standby_temperature_delta: str  # int
-    start_filament_gcode: str  # semicolon-separated
+    start_filament_gcode: str  # semicolon-separated strings
     start_gcode: str
     support_alerts: str  # bool (0/1)
     support_baobab_angle: str  # float
@@ -536,11 +596,13 @@ class Settings:
     support_material: str  # bool (0/1)
     support_material_angle: str  # float
     support_material_auto: str  # bool (0/1)
+    support_material_bottom_contact_distance: str  # enum name
     support_material_bottom_contact_extrusion_width: str  # percentage
     support_material_bottom_interface_layers: str  # int
     support_material_bridge_no_gap: str  # bool (0/1)
     support_material_buildplate_only: str  # bool (0/1)
     support_material_closing_radius: str  # float
+    support_material_contact_distance: str  # enum name
     support_material_contact_distance_custom: str  # float
     support_material_enforce_layers: str  # int
     support_material_extruder: str  # int
@@ -549,11 +611,14 @@ class Settings:
     support_material_interface_extruder: str  # int
     support_material_interface_extrusion_width: str  # float or percentage
     support_material_interface_layers: str  # int
+    support_material_interface_pattern: str  # enum name
     support_material_interface_spacing: str  # float
     support_material_interface_speed: str  # float or percentage
     support_material_min_area: str  # float
+    support_material_pattern: str  # enum name
     support_material_spacing: str  # float
     support_material_speed: str  # float
+    support_material_style: str  # enum name
     support_material_threshold: str  # int
     support_material_top_contact_extrusion_width: str  # percentage
     support_material_with_sheath: str  # bool (0/1)
@@ -567,24 +632,28 @@ class Settings:
     support_tree_min_opening: str  # float
     support_tree_tip_diameter: str  # float
     support_tree_top_rate: str  # percentage
-    temperature: str  # semicolon-separated ints
+    temperature: str  # comma-separated ints
     template_custom_gcode: str
-    threads: str  # int
+    thin_wall_precision: str  # enum name
     thumbnails: str
+    thumbnails_format: str  # enum name
     time_cost: str  # float
     toolchange_gcode: str
+    top_fill_pattern: str  # enum name
     top_infill_extrusion_width: str  # float or percentage
+    top_one_perimeter_type: str  # enum name
     top_solid_infill_acceleration: str  # float
     top_solid_infill_speed: str  # float or percentage
     top_solid_layers: str  # int
     top_solid_min_thickness: str  # float
     top_surface_flow_reduction: str  # percentage
+    top_surface_visibility_detection: str  # enum name
     travel_acceleration: str  # float
-    travel_lift_before_obstacle: str  # semicolon-separated bools
-    travel_max_lift: str  # semicolon-separated floats
-    travel_ramping_lift: str  # semicolon-separated bools
+    travel_lift_before_obstacle: str  # comma-separated bools (0/1)
+    travel_max_lift: str  # comma-separated floats
+    travel_ramping_lift: str  # comma-separated bools (0/1)
     travel_short_distance_acceleration: str  # float
-    travel_slope: str  # semicolon-separated floats
+    travel_slope: str  # comma-separated floats
     travel_speed: str  # float
     travel_speed_z: str  # float
     use_firmware_retraction: str  # bool (0/1)
@@ -595,11 +664,11 @@ class Settings:
     wall_transition_angle: str  # float
     wall_transition_filter_deviation: str  # float or percentage
     wall_transition_length: str  # float or percentage
-    wipe: str  # semicolon-separated bools
-    wipe_extend: str  # semicolon-separated bools
+    wipe: str  # comma-separated bools (0/1)
+    wipe_extend: str  # comma-separated bools (0/1)
     wipe_into_infill: str  # bool (0/1)
     wipe_into_objects: str  # bool (0/1)
-    wipe_length: str  # semicolon-separated floats
+    wipe_length: str  # comma-separated floats
     wipe_tower: str  # bool (0/1)
     wipe_tower_acceleration: str  # float
     wipe_tower_bridging: str  # float
@@ -610,14 +679,14 @@ class Settings:
     wipe_tower_extruder: str  # int
     wipe_tower_no_sparse_layers: str  # bool (0/1)
     wipe_tower_width: str  # float
-    wiping_volumes_matrix: str  # semicolon-separated floats
+    wiping_volumes_matrix: str  # comma-separated floats
     wiping_volumes_use_custom_matrix: str  # bool (0/1)
     xy_size_compensation: str  # float
     z_offset: str  # float
 
 
 class GCode:
-    """The sliced G-code handed to process(): layers, moves, statistics, settings and raw line editing"""
+    """The G-code being generated, handed to process(): layers, moves, statistics, settings and raw line editing"""
 
     # Read/write
     annotation: str  # comment appended to every modified G-code line whose move has no annotation of its own

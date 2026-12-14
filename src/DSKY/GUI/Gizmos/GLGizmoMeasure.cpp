@@ -46,14 +46,6 @@ static const int SEL_SPHERE_2_ID = 502;
 static const float TRIANGLE_BASE = 10.0f;
 static const float TRIANGLE_HEIGHT = TRIANGLE_BASE * 1.618033f;
 
-static const std::string CTRL_STR =
-#ifdef __APPLE__
-    "⌘"
-#else
-    "Ctrl"
-#endif //__APPLE__
-    ;
-
 static std::string format_double(double value)
 {
     char buf[1024];
@@ -2176,10 +2168,6 @@ void GLGizmoMeasure::on_render_input_window(float x, float y, float bottom_limit
     static std::optional<Measure::SurfaceFeature> last_feature;
     static EMode last_mode = EMode::FeatureSelection;
     static SelectedFeatures last_selected_features;
-
-    static float last_y = 0.0f;
-    static float last_h = 0.0f;
-    static float last_w = 0.0f;
 
     if (m_editing_distance)
         return;

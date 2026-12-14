@@ -24,6 +24,12 @@
 #include <wx/clipbrd.h>
 #include <wx/debug.h>
 
+#ifdef _WIN32
+#include <windows.h>
+#else
+#include <wx/utils.h>
+#endif
+
 #include <glad/gl.h>
 
 #ifndef IMGUI_DEFINE_MATH_OPERATORS
@@ -32,6 +38,7 @@
 #include <imgui/imgui_internal.h>
 
 #include "luminary/core/Prelude.hpp"
+#include "luminary/core/diagnostics/DebugCounters.hpp"
 #include "luminary/platform/paths/Paths.hpp"
 #include "luminary/colour/rgb/Color.hpp"
 
@@ -315,12 +322,30 @@ void ImGuiWrapper::set_scaling(float font_size, float scale_style, float scale_b
     destroy_font();
 }
 
+// True where the mouse holds none of its five buttons. On Windows this is the state as of the last input this
+// thread took from its queue: a release still queued reads down until its event comes, a release a modal loop
+// took reads up.
+static bool mouse_holds_no_button()
+{
+#ifdef _WIN32
+    for (const int vk : {VK_LBUTTON, VK_RBUTTON, VK_MBUTTON, VK_XBUTTON1, VK_XBUTTON2})
+        if (::GetKeyState(vk) < 0)
+            return false;
+    return true;
+#else
+    return !wxGetMouseState().ButtonIsDown(wxMOUSE_BTN_ANY);
+#endif
+}
+
 bool ImGuiWrapper::update_mouse_data(const MouseInput &mouse)
 {
     if (!display_initialized())
         return false;
 
     ImGuiIO &io = ImGui::GetIO();
+    // A press: a button the event holds down that ImGui's copy held up.
+    const bool press = (mouse.left_down && !io.MouseDown[0]) || (mouse.right_down && !io.MouseDown[1]) ||
+                       (mouse.middle_down && !io.MouseDown[2]);
     io.MousePos = ImVec2((float) mouse.x, (float) mouse.y);
     io.MouseDown[0] = mouse.left_down;
     io.MouseDown[1] = mouse.right_down;
@@ -335,8 +360,15 @@ bool ImGuiWrapper::update_mouse_data(const MouseInput &mouse)
     unsigned buttons = (mouse.left_down ? 1 : 0) | (mouse.right_down ? 2 : 0) | (mouse.middle_down ? 4 : 0);
     m_mouse_buttons = buttons;
 
-    if (ImGuiPureWrap::want_mouse())
-        new_frame();
+    // A press is answered by a frame that reads it at its own position, not by the last frame's answer. A frame
+    // already open (a key's or a wheel's, not drawn yet) is kept, so the key it has read is not lost, and its
+    // answer stands for the press.
+    if (press || ImGuiPureWrap::want_mouse())
+    {
+        if (press && m_new_frame_open)
+            DBG_COUNT_LOAD("IMGUI_PRESS_FRAME_OPEN");
+        open_frame(true);
+    }
     return ImGuiPureWrap::want_mouse();
 }
 
@@ -363,6 +395,7 @@ bool ImGuiWrapper::update_key_data(const KeyInput &key)
     BOOST_LOG_TRIVIAL(debug) << "ImGui - key event(" << type_str(key.type) << "):"
                              << " KeyCode(" << key.key_code << ")";
 
+    int pressed_key = -1;
     if (key.type == KeyEventType::Char)
     {
         if (key.unicode_key != 0)
@@ -374,7 +407,22 @@ bool ImGuiWrapper::update_key_data(const KeyInput &key)
         if (kc < 0 || kc >= IM_ARRAYSIZE(io.KeysDown))
             return false;
 
-        io.KeysDown[kc] = (key.type == KeyEventType::KeyDown);
+        if (key.type == KeyEventType::KeyDown)
+        {
+            io.KeysDown[kc] = true;
+            // A new press replaces a release still waiting for its frame.
+            m_keys_up_deferred.reset(kc);
+            pressed_key = kc;
+        }
+        else if (m_keys_held_to_frame.test(kc))
+        {
+            // No NewFrame has read this key's press yet: it stays down for that frame and is released
+            // before the frame after, which is requested so the release lands without waiting for input.
+            m_keys_up_deferred.set(kc);
+            set_requires_extra_frame();
+        }
+        else
+            io.KeysDown[kc] = false;
         io.KeyShift = key.shift;
         io.KeyCtrl = key.ctrl;
         io.KeyAlt = key.alt;
@@ -382,12 +430,24 @@ bool ImGuiWrapper::update_key_data(const KeyInput &key)
     }
     bool ret = ImGuiPureWrap::want_keyboard() || ImGuiPureWrap::want_text_input();
     if (ret)
+    {
+        // A press ImGui takes is read down by the next NewFrame even when the key is already up by then
+        // (press and release delivered together, or handled late); while a frame is open that is the
+        // NewFrame after it closes.
+        if (pressed_key >= 0)
+            m_keys_held_to_frame.set(pressed_key);
         new_frame();
+    }
     return ret;
 }
 
 #include <array>
 void ImGuiWrapper::new_frame()
+{
+    open_frame(false);
+}
+
+void ImGuiWrapper::open_frame(bool by_mouse)
 {
     if (m_new_frame_open)
     {
@@ -400,8 +460,23 @@ void ImGuiWrapper::new_frame()
     }
 
     ImGuiIO &io = ImGui::GetIO();
+
+    // Apply the releases held back until a NewFrame had read their key down.
+    if (m_keys_up_deferred.any())
+    {
+        for (size_t i = 0; i < m_keys_up_deferred.size(); ++i)
+        {
+            if (m_keys_up_deferred.test(i) && !m_keys_held_to_frame.test(i))
+            {
+                io.KeysDown[i] = false;
+                m_keys_up_deferred.reset(i);
+            }
+        }
+    }
+
     // synchronize key states
     // when the application loses the focus it may happen that the key up event is not processed
+    // A key held to this frame is left as its event set it.
 
     // synchronize modifier keys
     constexpr std::array<std::pair<ImGuiKeyModFlags_, wxKeyCode>, 3> imgui_mod_keys{
@@ -418,7 +493,7 @@ void ImGuiWrapper::new_frame()
     for (size_t i = 33; i <= 126; ++i)
     {
         wxKeyCode keycode = static_cast<wxKeyCode>(i);
-        if (io.KeysDown[i] && keycode != WXK_NONE && !wxGetKeyState(keycode))
+        if (io.KeysDown[i] && !m_keys_held_to_frame.test(i) && keycode != WXK_NONE && !wxGetKeyState(keycode))
             io.KeysDown[i] = false;
     }
 
@@ -426,12 +501,25 @@ void ImGuiWrapper::new_frame()
     for (int key : io.KeyMap)
     {
         wxKeyCode keycode = static_cast<wxKeyCode>(key);
-        if (io.KeysDown[key] && keycode != WXK_NONE && !wxGetKeyState(keycode))
+        if (io.KeysDown[key] && !m_keys_held_to_frame.test(key) && keycode != WXK_NONE && !wxGetKeyState(keycode))
             io.KeysDown[key] = false;
+    }
+
+    // A frame no mouse event opened: a button ImGui holds while the mouse holds none had its release taken
+    // elsewhere (a modal dialog's loop). It is released with the pointer off every window, so the release
+    // clicks nothing; the next mouse event gives the pointer back.
+    if (!by_mouse && (io.MouseDown[0] || io.MouseDown[1] || io.MouseDown[2]) && mouse_holds_no_button())
+    {
+        io.MouseDown[0] = false;
+        io.MouseDown[1] = false;
+        io.MouseDown[2] = false;
+        io.MousePos = ImVec2(-FLT_MAX, -FLT_MAX);
+        DBG_COUNT_LOAD("IMGUI_RELEASE_NOT_SEEN");
     }
 
     ImGui::NewFrame();
     m_new_frame_open = true;
+    m_keys_held_to_frame.reset();
 }
 
 void ImGuiWrapper::render()

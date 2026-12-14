@@ -336,7 +336,7 @@ void InterlockingGenerator::applyMicrostructureToOutlines(const std::unordered_s
         for (size_t mesh_idx = 0; mesh_idx < 2; mesh_idx++)
         {
             for (size_t layer_nr = bottom_corner.z();
-                 layer_nr < bottom_corner.z() + cell_size.z() && layer_nr < max_layer_count;
+                 layer_nr < static_cast<size_t>(bottom_corner.z() + cell_size.z()) && layer_nr < max_layer_count;
                  layer_nr += beam_layer_count)
             {
                 ExPolygons areas_here = cell_area_per_mesh_per_layer[static_cast<size_t>(layer_nr / beam_layer_count) %

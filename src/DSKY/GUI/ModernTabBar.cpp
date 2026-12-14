@@ -19,10 +19,44 @@
 #include "Widgets/CustomMenu.hpp"
 #include "Theme.hpp" // for preFlight theme colors
 #include <wx/dcbuffer.h>
+#include <wx/dialog.h>
+#include <wx/utils.h>
+#include <boost/log/trivial.hpp>
+#include "luminary/presets/app_config/AppConfig.hpp"
+#include "luminary/core/diagnostics/DebugCounters.hpp"
+// The disabled Slice button's tooltip: the calibration test's notice and the active bed's status
+#include "Plater.hpp"
+#include "luminary/calibration/CalibrationPlate.hpp"
+#include "luminary/model/beds/MultipleBeds.hpp"
+
+#ifdef __WXGTK__
+#include <glib.h>
+#endif
 
 namespace DSKY
 {
 using namespace Luminary;
+
+// Time the pointer rests on the Export G-code button before its menu opens on hover. Safe range 100 to 400 ms.
+static constexpr int EXPORT_MENU_HOVER_DELAY_MS = 180;
+
+// Time the pointer may spend outside both the button and a hover-opened menu before the menu closes, so crossing
+// from the button into the menu keeps it open. Safe range 150 to 500 ms.
+static constexpr int EXPORT_MENU_LEAVE_GRACE_MS = 250;
+
+// Time after a hover opened the menu during which a click on the button is ignored and the menu stays open, for a
+// user who was already going to click. A later click closes it. Safe range 300 to 2000 ms.
+static constexpr int EXPORT_MENU_CLICK_GRACE_MS = 1000;
+
+// How often an open export menu checks where the pointer is
+static constexpr int EXPORT_MENU_WATCH_INTERVAL_MS = 50;
+
+static bool AnyMouseButtonDown()
+{
+    const wxMouseState mouse = wxGetMouseState();
+    return mouse.LeftIsDown() || mouse.MiddleIsDown() || mouse.RightIsDown() || mouse.Aux1IsDown() ||
+           mouse.Aux2IsDown();
+}
 
 // DPI scaling helper functions - use em_unit system for consistency with Sidebar
 // At 100% DPI, em_unit() returns 10, so these return the base pixel values
@@ -198,6 +232,51 @@ ModernTabBar::ModernTabBar(wxWindow *parent)
              event.Skip();
              UpdateSettingsLayout();
          });
+
+    // The timers deliver to themselves; both are stopped in the destructor
+    m_export_menu_hover_timer.Bind(wxEVT_TIMER, [this](wxTimerEvent &) { OnExportMenuHoverTimer(); });
+#ifndef __WXGTK__
+    m_export_menu_watch_timer.Bind(wxEVT_TIMER, [this](wxTimerEvent &) { OnExportMenuWatchTimer(); });
+#endif
+
+    // Bound once on the top-level window and unbound in the destructor
+    if (wxWindow *top = wxGetTopLevelParent(this))
+    {
+        m_char_hook_window = top;
+        top->Bind(wxEVT_CHAR_HOOK, &ModernTabBar::OnTopLevelCharHook, this);
+    }
+}
+
+ModernTabBar::~ModernTabBar()
+{
+    // No tick may run on a tab bar being destroyed. The menu is not touched: it owns itself and is released by
+    // its own dismissal or by the menu cleanup at shutdown.
+    m_export_menu_hover_timer.Stop();
+    StopExportMenuWatch();
+    m_export_menu.reset();
+    m_export_menu_shown.reset();
+    // The weak reference is null when the top-level window went first
+    if (wxWindow *top = m_char_hook_window.get())
+        top->Unbind(wxEVT_CHAR_HOOK, &ModernTabBar::OnTopLevelCharHook, this);
+}
+
+// Escape (with no modifier or with Shift only) with an export menu open closes it and is consumed, so it reaches
+// neither the 3D view nor anything else. Every other key, and Escape with no export menu open (one the popup already
+// closed itself included), goes on.
+void ModernTabBar::OnTopLevelCharHook(wxKeyEvent &evt)
+{
+    const std::shared_ptr<CustomMenu> menu = m_export_menu_shown.lock();
+    if (evt.GetKeyCode() != WXK_ESCAPE || (evt.GetModifiers() & ~wxMOD_SHIFT) != wxMOD_NONE || menu == nullptr ||
+        !menu->IsShown())
+    {
+        evt.Skip();
+        return;
+    }
+    menu->DismissWithNotify();
+    m_export_menu_shown.reset();
+    // A watched menu ends its watch now: the hover stays disarmed while the pointer rests on the button
+    if (m_export_menu.lock() == menu)
+        FinishExportMenuWatch();
 }
 
 void ModernTabBar::AddButton(TabType type, const wxString &label, std::function<void()> callback)
@@ -889,6 +968,11 @@ void ModernTabBar::AddSliceButton(std::function<void()> slice_callback, std::fun
                              wxAutoBufferedPaintDC dc(m_slice_button);
                              wxSize size = m_slice_button->GetSize();
 
+                             // The preferences are read here too, so a change made in Preferences shows at the
+                             // next paint (the main frame repaints the button when it is activated again)
+                             UpdateExportActions();
+                             const bool show_dropdown = ShowsExportMenu();
+
                              // Colors
                              // Fully themed CTA - accent body, darker-accent dropdown zone + border, and the
                              // themed glyph color (accent_text) drawn on the accent.
@@ -900,8 +984,8 @@ void ModernTabBar::AddSliceButton(std::function<void()> slice_callback, std::fun
                              wxColour disabled_bg = UIColors::TabBackgroundDisabled();
                              wxColour disabled_text = UIColors::TabTextDisabled();
                              const int corner_radius = GetScaledSmallCornerRadius();
-                             const int dropdown_width = m_show_dropdown ? GetScaledDropdownWidth()
-                                                                        : 0; // Only show dropdown area if needed
+                             const int dropdown_width = show_dropdown ? GetScaledDropdownWidth()
+                                                                      : 0; // Only show dropdown area if needed
 
                              // First, clear the entire button area with the parent background color
                              dc.SetBrush(wxBrush(GetBackgroundColour()));
@@ -920,7 +1004,7 @@ void ModernTabBar::AddSliceButton(std::function<void()> slice_callback, std::fun
                              dc.DrawRoundedRectangle(0, 0, size.x - 1, size.y - 1, corner_radius);
 
                              // Draw the accent on the left (dropdown area) only if dropdown is shown
-                             if (m_show_dropdown)
+                             if (show_dropdown)
                              {
                                  wxColour accent_color = m_slice_button_pressed ? accent_hover : accent_dark;
                                  dc.SetBrush(wxBrush(accent_color));
@@ -946,12 +1030,11 @@ void ModernTabBar::AddSliceButton(std::function<void()> slice_callback, std::fun
                              // Draw text
                              dc.SetTextForeground(current_text_color);
                              dc.SetFont(GetFont());
-                             wxString label = m_has_sliced_object ? _L("Export G-code") : _L("Slice Platter");
+                             wxString label = SliceButtonLabel();
                              wxSize text_size = dc.GetTextExtent(label);
                              // Center text - if dropdown shown, offset by dropdown width; otherwise center in full button
-                             int text_x = m_show_dropdown
-                                              ? (dropdown_width + (size.x - dropdown_width - text_size.x) / 2)
-                                              : ((size.x - text_size.x) / 2);
+                             int text_x = show_dropdown ? (dropdown_width + (size.x - dropdown_width - text_size.x) / 2)
+                                                        : ((size.x - text_size.x) / 2);
                              int text_y = (size.y - text_size.y) / 2;
                              dc.DrawText(label, text_x, text_y);
                          });
@@ -960,127 +1043,72 @@ void ModernTabBar::AddSliceButton(std::function<void()> slice_callback, std::fun
     m_slice_button->Bind(wxEVT_LEFT_DOWN,
                          [this](wxMouseEvent &event)
                          {
+                             m_slice_button_press_stamp = event.GetTimestamp();
+                             // A press that closed this button's menu, finds it open or falls in a hover-opened
+                             // menu's click grace does nothing more
+                             if (SlicePressTogglesExportMenu(event))
+                                 return;
+
                              if (!m_slice_button_enabled)
+                                 return;
+
+                             // A click opens no menu on hover until the pointer has left the button
+                             m_export_menu_hover_timer.Stop();
+                             m_export_menu_hover_armed = false;
+
+                             // A press while this button's watched menu is open does nothing here: the menu either
+                             // ignored it (a hover-opened menu within its click grace) and stays open, or closed on
+                             // it. No second menu opens and the button is not drawn pressed.
+                             if (ExportMenuWatchRunning())
                                  return;
 
                              m_slice_button_pressed = true;
                              m_slice_button->Refresh();
 
-                             if (m_show_dropdown)
+                             // The click acts on the actions as they are now (a preference may have changed)
+                             UpdateExportActions();
+                             if (ShowsExportMenu())
                              {
-                                 // Connected to printer and sliced - show dropdown anywhere on button
-                                 // Clicked on dropdown area - show menu
-                                 wxMenu menu;
-                                 const int ID_SAVE_LOCALLY = wxID_HIGHEST + 1;
-                                 const int ID_SEND_TO_PRINTER = wxID_HIGHEST + 2;
-                                 const int ID_EXPORT_TO_SCRIPT = wxID_HIGHEST + 3;
-                                 wxMenuItem *save_item = menu.Append(ID_SAVE_LOCALLY, _L("Save locally"));
-                                 set_menu_item_bitmap(save_item, "save");
-
-                                 bool printer_online = IsPrinterConnected() &&
-                                                       m_connection_state == PrinterConnectionChecker::State::Online;
-                                 if (printer_online)
-                                 {
-                                     wxMenuItem *send_item = menu.Append(ID_SEND_TO_PRINTER, _L("Send to printer"));
-                                     set_menu_item_bitmap(send_item, "export_gcode");
-                                 }
-
-                                 if (m_show_export_script)
-                                 {
-                                     wxMenuItem *script_item = menu.Append(ID_EXPORT_TO_SCRIPT, _L("Export to Script"));
-                                     set_menu_item_bitmap(script_item, "cog");
-                                 }
-
-                                 // Show menu at button position using CustomMenu for theming
-                                 wxPoint menu_pos = m_slice_button->GetPosition();
-                                 menu_pos.y += m_slice_button->GetSize().y;
-                                 auto customMenu = CustomMenu::FromWxMenu(&menu, this);
-                                 if (customMenu)
-                                 {
-                                     customMenu->SetCallback(ID_SAVE_LOCALLY,
-                                                             [this]()
-                                                             {
-                                                                 if (m_export_callback)
-                                                                     m_export_callback();
-                                                             });
-                                     if (printer_online)
-                                     {
-                                         customMenu->SetCallback(ID_SEND_TO_PRINTER,
-                                                                 [this]()
-                                                                 {
-                                                                     if (m_send_to_printer_callback)
-                                                                         m_send_to_printer_callback();
-                                                                 });
-                                     }
-                                     if (m_show_export_script)
-                                     {
-                                         customMenu->SetCallback(ID_EXPORT_TO_SCRIPT,
-                                                                 [this]()
-                                                                 {
-                                                                     if (m_export_to_script_callback)
-                                                                         m_export_to_script_callback();
-                                                                 });
-                                     }
-                                     customMenu->KeepAliveUntilDismissed(customMenu);
-                                     if (!customMenu->GetParent())
-                                         customMenu->Create(this);
-                                     wxPoint screenPos = ClientToScreen(menu_pos);
-                                     customMenu->ShowAt(screenPos, this);
-                                 }
-                                 else
-                                 {
-                                     menu.Bind(wxEVT_MENU,
-                                               [this, ID_SAVE_LOCALLY, ID_SEND_TO_PRINTER,
-                                                ID_EXPORT_TO_SCRIPT](wxCommandEvent &evt)
-                                               {
-                                                   if (evt.GetId() == ID_SAVE_LOCALLY)
-                                                   {
-                                                       if (m_export_callback)
-                                                           m_export_callback();
-                                                   }
-                                                   else if (evt.GetId() == ID_SEND_TO_PRINTER)
-                                                   {
-                                                       if (m_send_to_printer_callback)
-                                                           m_send_to_printer_callback();
-                                                   }
-                                                   else if (evt.GetId() == ID_EXPORT_TO_SCRIPT)
-                                                   {
-                                                       if (m_export_to_script_callback)
-                                                           m_export_to_script_callback();
-                                                   }
-                                               });
-                                     PopupMenu(&menu, menu_pos);
-                                 }
+                                 // Two or more actions - show the menu anywhere on the button
+                                 ShowExportMenu(false);
                              }
                              else
                              {
-            // Clicked on main button area
+                                 // One action runs at once; before slicing the button slices
+                                 std::function<void()> cb;
+                                 if (!m_export_actions.empty())
+                                     cb = ExportActionCallback(m_export_actions.front());
+                                 if (!cb)
+                                     cb = m_slice_callback;
 #ifdef __APPLE__
                                  // Defer the callback to after the mouse event completes.
                                  // Running heavy operations (view switch + reslice) directly from
                                  // LEFT_DOWN confuses the macOS Cocoa event sequence and can trigger
                                  // spurious window close events.
-                                 if (m_has_sliced_object && m_export_callback)
-                                 {
-                                     auto cb = m_export_callback;
+                                 if (cb)
                                      wxTheApp->CallAfter([cb]() { cb(); });
-                                 }
-                                 else if (m_slice_callback)
-                                 {
-                                     auto cb = m_slice_callback;
-                                     wxTheApp->CallAfter([cb]() { cb(); });
-                                 }
 #else
-                                 if (m_has_sliced_object && m_export_callback)
-                                 {
-                                     m_export_callback();
-                                 }
-                                 else if (m_slice_callback)
-                                 {
-                                     m_slice_callback();
-                                 }
+                                 if (cb)
+                                     cb();
 #endif
                              }
+                         });
+
+    // The second press of a double-click arrives as a double-click instead of a press. It toggles the button's menu
+    // closed as a press does, and never opens a menu or runs an action a second time.
+    m_slice_button->Bind(wxEVT_LEFT_DCLICK,
+                         [this](wxMouseEvent &event)
+                         {
+                             // wxGTK can send one physical press both as a press and as a double-click, with the
+                             // same time stamp; the press already acted
+                             const long stamp = event.GetTimestamp();
+                             if (stamp != 0 && stamp == m_slice_button_press_stamp)
+                             {
+                                 DBG_COUNT_LOAD("GUI_EXPORT_BUTTON_DUPLICATE_PRESS_IGNORED");
+                                 return;
+                             }
+                             m_slice_button_press_stamp = stamp;
+                             SlicePressTogglesExportMenu(event);
                          });
 
     m_slice_button->Bind(wxEVT_LEFT_UP,
@@ -1093,15 +1121,19 @@ void ModernTabBar::AddSliceButton(std::function<void()> slice_callback, std::fun
     m_slice_button->Bind(wxEVT_ENTER_WINDOW,
                          [this](wxMouseEvent &event)
                          {
-                             if (!m_slice_button_enabled)
-                             {
-                                 m_slice_button->SetToolTip(_L("Add objects to the platter to enable slicing"));
-                             }
-                             else
-                             {
-                                 m_slice_button->SetToolTip(m_has_sliced_object ? _L("Export G-code")
-                                                                                : _L("Slice the plate"));
-                             }
+                             if (UpdateExportActions())
+                                 m_slice_button->Refresh();
+                             UpdateSliceButtonToolTip();
+                             StartExportMenuHover();
+                         });
+
+    // Motion starts the hover too, for a pointer already on the button when the menu became available or whose
+    // enter event a pointer grab swallowed
+    m_slice_button->Bind(wxEVT_MOTION,
+                         [this](wxMouseEvent &event)
+                         {
+                             event.Skip();
+                             StartExportMenuHover();
                          });
 
     m_slice_button->Bind(wxEVT_LEAVE_WINDOW,
@@ -1109,6 +1141,18 @@ void ModernTabBar::AddSliceButton(std::function<void()> slice_callback, std::fun
                          {
                              m_slice_button_pressed = false;
                              m_slice_button->Refresh();
+                             m_export_menu_hover_timer.Stop();
+#ifdef __WXGTK__
+                             // Leaving toward an open menu does not count; that menu's watch rearms on close. Nor does
+                             // the leave a menu's pointer grab, taken or ended, sends the button while the pointer
+                             // stays on it: the hover would reopen a menu a press just closed.
+                             if (!ExportMenuWatchRunning() && !PointerOnSliceButton())
+                                 m_export_menu_hover_armed = true;
+#else
+                             // Leaving toward an open menu does not count; that menu's watch rearms on close
+                             if (!ExportMenuWatchRunning())
+                                 m_export_menu_hover_armed = true;
+#endif
                          });
 
     // Add stretch spacer to push button to the right
@@ -1118,22 +1162,442 @@ void ModernTabBar::AddSliceButton(std::function<void()> slice_callback, std::fun
     GetSizer()->Add(m_slice_button, 0, wxALIGN_CENTER_VERTICAL | wxRIGHT, GetScaledMargin());
 }
 
+// Builds and shows the export menu below the slice button; the click and the hover both open it here
+void ModernTabBar::ShowExportMenu(bool opened_by_hover)
+{
+    if (!m_slice_button)
+        return;
+
+    // The menu lists the button's actions, in their order; each item's id is wxID_HIGHEST + 1 + its action
+    const auto action_id = [](ExportAction action)
+    {
+        return wxID_HIGHEST + 1 + static_cast<int>(action);
+    };
+    const std::vector<ExportAction> actions = m_export_actions;
+    wxMenu menu;
+    for (const ExportAction action : actions)
+    {
+        const wxString label = action == ExportAction::SaveLocally ? _L("Save locally") : ExportActionLabel(action);
+        const char *icon = action == ExportAction::SaveLocally     ? "save"
+                           : action == ExportAction::SendToPrinter ? "export_gcode"
+                                                                   : "cog";
+        wxMenuItem *item = menu.Append(action_id(action), label);
+        set_menu_item_bitmap(item, icon);
+    }
+
+    // Show menu at button position using CustomMenu for theming
+    wxPoint menu_pos = m_slice_button->GetPosition();
+    menu_pos.y += m_slice_button->GetSize().y;
+    auto customMenu = CustomMenu::FromWxMenu(&menu, this);
+    if (customMenu)
+    {
+        for (const ExportAction action : actions)
+        {
+            customMenu->SetCallback(action_id(action),
+                                    [this, action]()
+                                    {
+                                        if (std::function<void()> cb = ExportActionCallback(action))
+                                            cb();
+                                    });
+        }
+        // A hover-opened menu ignores a click on the button for the click grace, and takes no key but Escape, so
+        // typing in a sidebar field goes on while the pointer rests on the button; a click-opened one does neither
+        if (opened_by_hover)
+        {
+            customMenu->SetAnchor(m_slice_button, EXPORT_MENU_CLICK_GRACE_MS,
+                                  []() { DBG_COUNT_LOAD("GUI_EXPORT_MENU_HOVER_CLICK_IGNORED"); });
+            customMenu->SetKeysPassThrough(true);
+        }
+        else
+        {
+            // No grace: the button only learns whether a press on it closed the menu
+            customMenu->SetAnchor(m_slice_button, 0);
+        }
+        customMenu->KeepAliveUntilDismissed(customMenu);
+        if (!customMenu->GetParent())
+            customMenu->Create(this);
+        wxPoint screenPos = ClientToScreen(menu_pos);
+        customMenu->ShowAt(screenPos, this);
+        // Escape closes it through the menus' key filter, whichever way it opened; the top-level char hook closes
+        // a shown export menu the filter did not
+        if (customMenu->IsShown())
+            m_export_menu_shown = customMenu;
+
+        // With the preference on, the shown menu is watched: a hover-opened one closes when the pointer leaves
+        // it and the button, and either kind rearms the hover once it has closed with the pointer off the button.
+        // With the preference off, a click-opened menu is left exactly as it always was.
+        if (customMenu->IsShown() && (opened_by_hover || ExportMenuOnHoverEnabled()))
+        {
+            m_export_menu = customMenu;
+            m_export_menu_by_hover = opened_by_hover;
+            m_export_menu_hover_armed = false;
+            m_export_menu_pointer_outside = false;
+            m_export_menu_hover_timer.Stop();
+            StartExportMenuWatch();
+        }
+    }
+    else
+    {
+        menu.Bind(wxEVT_MENU,
+                  [this, actions, action_id](wxCommandEvent &evt)
+                  {
+                      for (const ExportAction action : actions)
+                          if (evt.GetId() == action_id(action))
+                          {
+                              if (std::function<void()> cb = ExportActionCallback(action))
+                                  cb();
+                              break;
+                          }
+                  });
+        PopupMenu(&menu, menu_pos);
+    }
+}
+
+// Read at every hover start, so a change in Preferences needs no restart; a missing key is on
+bool ModernTabBar::ExportMenuOnHoverEnabled() const
+{
+    const AppConfig *config = wxGetApp().app_config;
+    if (config == nullptr)
+        return false;
+    return !config->has("export_menu_on_hover") || config->get_bool("export_menu_on_hover");
+}
+
+bool ModernTabBar::PointerOnSliceButton() const
+{
+    return m_slice_button != nullptr && m_slice_button->IsShownOnScreen() &&
+           m_slice_button->GetScreenRect().Contains(wxGetMousePosition());
+}
+
+// Starts the hover delay when the menu is available, the hover is armed and no menu of this button is open
+void ModernTabBar::StartExportMenuHover()
+{
+    if (m_slice_button == nullptr || !ShowsExportMenu() || !m_export_menu_hover_armed ||
+        m_export_menu_hover_timer.IsRunning() || ExportMenuWatchRunning())
+        return;
+    if (!ExportMenuOnHoverEnabled())
+        return;
+    m_export_menu_hover_timer.StartOnce(EXPORT_MENU_HOVER_DELAY_MS);
+}
+
+// Why a hover may not open the menu now, or nullptr when it may
+const char *ModernTabBar::ExportMenuHoverSuppressReason() const
+{
+    if (!m_slice_button_enabled)
+        return "the button is disabled";
+    if (!m_slice_button->IsShownOnScreen())
+        return "the button is hidden";
+    if (wxTheApp == nullptr || !wxTheApp->IsActive())
+        return "the application is not active";
+    for (wxWindowList::compatibility_iterator item = wxTopLevelWindows.GetFirst(); item; item = item->GetNext())
+    {
+        const wxDialog *dialog = wxDynamicCast(item->GetData(), wxDialog);
+        if (dialog != nullptr && dialog->IsModal())
+            return "a modal dialog is open";
+    }
+    if (AnyMouseButtonDown())
+        return "a mouse button is held down";
+    if (CustomMenu::IsActiveContextMenuShown())
+        return "another menu is open";
+    return nullptr;
+}
+
+void ModernTabBar::OnExportMenuHoverTimer()
+{
+    if (m_slice_button == nullptr)
+        return;
+    // A preference changed during the delay can leave one action: the button is then a plain button
+    if (UpdateExportActions())
+        m_slice_button->Refresh();
+    if (!ShowsExportMenu() || !m_export_menu_hover_armed || ExportMenuWatchRunning())
+        return;
+    // The pointer left before the delay (checked here too: a pointer grab can swallow the leave event)
+    if (!PointerOnSliceButton() || !ExportMenuOnHoverEnabled())
+        return;
+
+    if (const char *reason = ExportMenuHoverSuppressReason())
+    {
+        // One count per hover: the hover rearms only when the pointer leaves the button
+        m_export_menu_hover_armed = false;
+        DBG_COUNT_LOAD("GUI_EXPORT_MENU_HOVER_SUPPRESSED");
+        BOOST_LOG_TRIVIAL(info) << "Export menu not opened on hover: " << reason;
+        return;
+    }
+
+    DBG_COUNT_LOAD("GUI_EXPORT_MENU_HOVER_OPENED");
+    ShowExportMenu(true);
+}
+
+// Each tick: a closed menu ends the watch; a hover-opened menu closes once the pointer has been outside both the
+// button and the menu for the leave grace
+void ModernTabBar::OnExportMenuWatchTimer()
+{
+    const std::shared_ptr<CustomMenu> menu = m_export_menu.lock();
+    if (menu == nullptr || !menu->IsShown())
+    {
+        FinishExportMenuWatch();
+        return;
+    }
+    if (!m_export_menu_by_hover)
+        return;
+
+    // A held button keeps the menu open: closing it would hand the release of a press in the menu to the window
+    // under the pointer
+    if (AnyMouseButtonDown() || PointerOnSliceButton() || menu->ContainsPoint(wxGetMousePosition()))
+    {
+        m_export_menu_pointer_outside = false;
+        return;
+    }
+
+    const auto now = std::chrono::steady_clock::now();
+    if (!m_export_menu_pointer_outside)
+    {
+        m_export_menu_pointer_outside = true;
+        m_export_menu_outside_since = now;
+        return;
+    }
+    if (now - m_export_menu_outside_since < std::chrono::milliseconds(EXPORT_MENU_LEAVE_GRACE_MS))
+        return;
+
+    DBG_COUNT_LOAD("GUI_EXPORT_MENU_HOVER_CLOSED_ON_LEAVE");
+    menu->DismissWithNotify();
+    FinishExportMenuWatch();
+}
+
+// Ends the watch of a closed menu. The hover rearms only when the pointer is off the button, so a menu closed
+// by a choice or a click while the pointer rests on the button does not reopen until it leaves and comes back.
+void ModernTabBar::FinishExportMenuWatch()
+{
+    StopExportMenuWatch();
+    m_export_menu.reset();
+    m_export_menu_by_hover = false;
+    m_export_menu_pointer_outside = false;
+    m_export_menu_hover_armed = !PointerOnSliceButton();
+}
+
+void ModernTabBar::StartExportMenuWatch()
+{
+#ifdef __WXGTK__
+    StopExportMenuWatch();
+    m_export_menu_watch_source = g_timeout_add(EXPORT_MENU_WATCH_INTERVAL_MS, &ModernTabBar::ExportMenuWatchSource,
+                                               this);
+#else
+    m_export_menu_watch_timer.Start(EXPORT_MENU_WATCH_INTERVAL_MS);
+#endif
+}
+
+void ModernTabBar::StopExportMenuWatch()
+{
+#ifdef __WXGTK__
+    // GLib allows a source to be removed from within its own callback, which then reads it as destroyed
+    if (m_export_menu_watch_source != 0)
+    {
+        g_source_remove(m_export_menu_watch_source);
+        m_export_menu_watch_source = 0;
+    }
+#else
+    m_export_menu_watch_timer.Stop();
+#endif
+}
+
+bool ModernTabBar::ExportMenuWatchRunning() const
+{
+#ifdef __WXGTK__
+    return m_export_menu_watch_source != 0;
+#else
+    return m_export_menu_watch_timer.IsRunning();
+#endif
+}
+
+#ifdef __WXGTK__
+int ModernTabBar::ExportMenuWatchSource(void *bar)
+{
+    // The tick may stop this watch, or end the tab bar, whose destructor stops it: after the tick only the source
+    // itself is read
+    GSource *source = g_main_current_source();
+    static_cast<ModernTabBar *>(bar)->OnExportMenuWatchTimer();
+    return source != nullptr && !g_source_is_destroyed(source) ? G_SOURCE_CONTINUE : G_SOURCE_REMOVE;
+}
+#endif
+
+// A press on the slice button (its plain press or a double-click's second press) and this button's menu: true when
+// the press belongs to the menu and the button does nothing more with it. A press that closed the menu on its way to
+// the button, or that finds a click-opened menu still open (a second press within the menu's show grace), leaves it
+// closed and opens nothing, so a second click toggles the menu whatever its timing. A hover-opened menu within its
+// click grace stays open.
+bool ModernTabBar::SlicePressTogglesExportMenu(const wxMouseEvent &event)
+{
+    if (m_slice_button == nullptr)
+        return false;
+    bool toggled = CustomMenu::TakeAnchorPressClose(m_slice_button);
+    const std::shared_ptr<CustomMenu> menu = m_export_menu_shown.lock();
+    if (!toggled && menu != nullptr && menu->IsShown())
+    {
+        // The menu counted the ignored press when it saw it
+        if (menu->IsAnchorPressInGrace(m_slice_button->ClientToScreen(event.GetPosition())))
+            return true;
+        const bool watched = m_export_menu.lock() == menu;
+        menu->DismissWithNotify();
+        m_export_menu_shown.reset();
+        // The close just recorded is this press's own
+        CustomMenu::TakeAnchorPressClose(m_slice_button);
+        if (watched)
+            FinishExportMenuWatch();
+        toggled = true;
+    }
+    if (!toggled)
+        return false;
+    // As after any click, the hover opens nothing until the pointer has left the button
+    m_export_menu_hover_timer.Stop();
+    m_export_menu_hover_armed = false;
+    DBG_COUNT_LOAD("GUI_EXPORT_MENU_TOGGLED_CLOSED");
+    return true;
+}
+
+// Read when needed, so a change in Preferences needs no restart; Save locally is offered unless the one-click
+// preference is on
+bool ModernTabBar::ExportButtonSaveLocallyEnabled() const
+{
+    const AppConfig *config = wxGetApp().app_config;
+    if (config == nullptr)
+        return true;
+    return !config->get_bool("export_button_one_click");
+}
+
+// Nothing before slicing. Save locally is left out only when the preference drops it and another action is
+// available, so a sliced plate always has at least one action.
+std::vector<ModernTabBar::ExportAction> ModernTabBar::ExportActions() const
+{
+    std::vector<ExportAction> actions;
+    if (!m_has_sliced_object)
+        return actions;
+    const bool send = CanSendToPrinter();
+    const bool script = m_show_export_script;
+    if ((!send && !script) || ExportButtonSaveLocallyEnabled())
+        actions.push_back(ExportAction::SaveLocally);
+    if (send)
+        actions.push_back(ExportAction::SendToPrinter);
+    if (script)
+        actions.push_back(ExportAction::ExportToScript);
+    return actions;
+}
+
+// Every input change and every read of the button (paint, enter, click, hover) comes through here
+bool ModernTabBar::UpdateExportActions()
+{
+    std::vector<ExportAction> actions = ExportActions();
+    bool changed = actions != m_export_actions;
+    if (changed)
+    {
+        m_export_actions = std::move(actions);
+        if (!m_export_actions.empty() && m_export_actions.front() != ExportAction::SaveLocally)
+        {
+            DBG_COUNT_LOAD("GUI_EXPORT_BUTTON_SAVE_LOCALLY_HIDDEN");
+            BOOST_LOG_TRIVIAL(info) << "Export button: Save locally left out, " << m_export_actions.size()
+                                    << " action(s) offered";
+        }
+    }
+    if (m_slice_button != nullptr)
+    {
+        const wxString label = SliceButtonLabel();
+        if (m_slice_button->GetLabel() != label)
+        {
+            m_slice_button->SetLabel(label);
+            changed = true;
+        }
+        // A pointer resting on the button sees the new tooltip without leaving it
+        if (changed)
+            UpdateSliceButtonToolTip();
+    }
+    return changed;
+}
+
+wxString ModernTabBar::SliceButtonToolTip() const
+{
+    if (!m_slice_button_enabled)
+    {
+        // The disabled button says why, in this order: an open calibration test that cannot slice, an empty bed, any
+        // other status the active bed cannot slice. A test's reasons are in its error notifications, so the tooltip
+        // does not repeat them.
+        const Plater *plater = wxGetApp().plater();
+        const PrintStatus status = s_print_statuses[s_multiple_beds.get_active_bed()];
+        if (plater != nullptr && ((plater->is_calibration_open() && !plater->calibration_notice().empty()) ||
+                                  (status != PrintStatus::empty && !is_sliceable(status))))
+            return _L("This plate cannot be sliced. See the notification for the reason.");
+        return _L("Add objects to the platter to enable slicing");
+    }
+    // The menu opens under the pointer, where the tooltip would cover its items
+    if (ShowsExportMenu() && ExportMenuOnHoverEnabled())
+        return wxString();
+    return m_has_sliced_object ? SliceButtonLabel() : _L("Slice the plate");
+}
+
+wxString ModernTabBar::SliceButtonHeldToolTip() const
+{
+    // What the last setter left on the control, read with no pointer over it
+    return m_slice_button != nullptr ? m_slice_button->GetToolTipText() : wxString();
+}
+
+void ModernTabBar::UpdateSliceButtonToolTip()
+{
+    if (m_slice_button == nullptr)
+        return;
+    // The text is SliceButtonToolTip's; an empty one unsets the tooltip
+    const wxString tooltip = SliceButtonToolTip();
+    if (tooltip.IsEmpty())
+        m_slice_button->UnsetToolTip();
+    else
+        m_slice_button->SetToolTip(tooltip);
+}
+
+wxString ModernTabBar::SliceButtonLabel() const
+{
+    if (!m_has_sliced_object)
+        return _L("Slice Platter");
+    if (m_export_actions.size() == 1)
+        return ExportActionLabel(m_export_actions.front());
+    return _L("Export G-code");
+}
+
+// The button's label for a single action; Save locally keeps the button's own "Export G-code"
+wxString ModernTabBar::ExportActionLabel(ExportAction action)
+{
+    switch (action)
+    {
+    case ExportAction::SendToPrinter:
+        return _L("Send to printer");
+    case ExportAction::ExportToScript:
+        return _L("Export to Script");
+    case ExportAction::SaveLocally:
+    default:
+        return _L("Export G-code");
+    }
+}
+
+std::function<void()> ModernTabBar::ExportActionCallback(ExportAction action) const
+{
+    switch (action)
+    {
+    case ExportAction::SendToPrinter:
+        return m_send_to_printer_callback;
+    case ExportAction::ExportToScript:
+        return m_export_to_script_callback;
+    case ExportAction::SaveLocally:
+    default:
+        return m_export_callback;
+    }
+}
+
 void ModernTabBar::UpdateSliceButtonState(bool has_sliced_object)
 {
     if (!m_slice_button)
         return;
 
     m_has_sliced_object = has_sliced_object;
-
-    // Update dropdown visibility: show when extra export options are available
-    m_show_dropdown = has_sliced_object &&
-                      ((IsPrinterConnected() && m_connection_state == PrinterConnectionChecker::State::Online) ||
-                       m_show_export_script);
+    UpdateExportActions();
 
     // Update button visibility based on current tab
     UpdateSliceButtonVisibility();
 
-    m_slice_button->SetLabel(has_sliced_object ? _L("Export G-code") : _L("Slice Platter"));
     m_slice_button->Refresh();
 }
 
@@ -1168,13 +1632,19 @@ void ModernTabBar::EnableSliceButton(bool enable)
     if (!m_slice_button)
         return;
 
+    // The tooltip follows the flag, so a pointer resting on the button reads the new one
+    const bool changed = m_slice_button_enabled != enable;
     m_slice_button_enabled = enable;
+    if (changed)
+        UpdateSliceButtonToolTip();
     m_slice_button->Refresh();
 }
 
 bool ModernTabBar::IsPrinterConnected() const
 {
-    // Check if a physical printer with print_host is configured
+    // Check if a physical printer with print_host is configured; the button's paint asks this too
+    if (wxGetApp().preset_bundle == nullptr)
+        return false;
     auto *selected_printer_config = wxGetApp().preset_bundle->physical_printers.get_selected_printer_config();
     if (!selected_printer_config)
         return false;
@@ -1209,13 +1679,8 @@ void ModernTabBar::RefreshExportScriptState()
             m_show_export_script = true;
     }
 
-    // Recalculate dropdown visibility
-    bool old_dropdown = m_show_dropdown;
-    m_show_dropdown = m_has_sliced_object &&
-                      ((IsPrinterConnected() && m_connection_state == PrinterConnectionChecker::State::Online) ||
-                       m_show_export_script);
-
-    if (old_dropdown != m_show_dropdown || was_showing != m_show_export_script)
+    // Re-read the button's actions
+    if (UpdateExportActions() || was_showing != m_show_export_script)
         m_slice_button->Refresh();
 }
 
@@ -1224,17 +1689,9 @@ void ModernTabBar::RefreshPrinterConnectionState()
     if (!m_slice_button)
         return;
 
-    // Re-evaluate dropdown visibility based on current printer connection and export script
-    bool was_showing_dropdown = m_show_dropdown;
-    m_show_dropdown = m_has_sliced_object &&
-                      ((IsPrinterConnected() && m_connection_state == PrinterConnectionChecker::State::Online) ||
-                       m_show_export_script);
-
-    // Only refresh if state changed
-    if (was_showing_dropdown != m_show_dropdown)
-    {
+    // Re-read the button's actions for the current printer connection and export script; refresh on a change
+    if (UpdateExportActions())
         m_slice_button->Refresh();
-    }
 }
 
 void ModernTabBar::ShowPrinterWebViewTab(const wxString &printerName, std::function<void()> callback)
@@ -1474,18 +1931,9 @@ void ModernTabBar::UpdatePrinterConnectionState(PrinterConnectionChecker::State 
         m_printer_webview_btn->Refresh();
     }
 
-    // Update slice button dropdown visibility based on new connection state
-    if (m_slice_button)
-    {
-        bool was_showing_dropdown = m_show_dropdown;
-        m_show_dropdown = m_has_sliced_object &&
-                          ((IsPrinterConnected() && m_connection_state == PrinterConnectionChecker::State::Online) ||
-                           m_show_export_script);
-        if (was_showing_dropdown != m_show_dropdown)
-        {
-            m_slice_button->Refresh();
-        }
-    }
+    // Re-read the button's actions for the new connection state
+    if (m_slice_button && UpdateExportActions())
+        m_slice_button->Refresh();
 }
 
 void ModernTabBar::SelectPrinterWebViewTab()

@@ -264,8 +264,9 @@ Points filter_points_by_vectors(const Points &poly, FilterFn filter)
     {
         // p2 is next point to the currently visited point p1.
         Vec2d v2 = (p2 - p1).cast<double>();
+        // v1 and v2 meet at p1, so p1 is the point the filter judged
         if (filter(v1, v2))
-            out.emplace_back(p2);
+            out.emplace_back(p1);
         v1 = v2;
         p1 = p2;
     }
@@ -278,7 +279,8 @@ Points filter_convex_concave_points_by_angle_threshold(const Points &poly, doubl
                                                        ConvexConcaveFilterFn convex_concave_filter)
 {
     assert(angle_threshold >= 0.);
-    if (angle_threshold < EPSILON)
+    // Above zero, only turns sharper than the threshold count; at zero, every convex or concave turn does
+    if (angle_threshold > EPSILON)
     {
         double cos_angle = cos(angle_threshold);
         return filter_points_by_vectors(

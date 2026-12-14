@@ -17,6 +17,7 @@
 #include <cstdio>
 
 #include "luminary/supports/baobab/BaobabSupport.hpp"
+#include "luminary/core/diagnostics/DebugCounters.hpp"
 #include "luminary/toolpath/flow/Flow.hpp"
 #include "luminary/layer/model/Layer.hpp"
 #include "luminary/layer/print/Print.hpp"
@@ -90,7 +91,14 @@ TreeSupportMeshGroupSettings::TreeSupportMeshGroupSettings(const PrintObject &pr
     //    this->minimum_bottom_area       =
     //    this->support_offset            =
     this->support_tree_branch_distance = scaled<coord_t>(config.support_tree_branch_distance.value);
-    this->support_baobab_max_canopy_angle = std::clamp<double>(config.support_baobab_max_canopy_angle * M_PI / 180., 0.,
+    // A Maximum canopy angle under 1 degree is read as 1 degree. At 0 a canopy could never widen, so
+    // no tree would get one. At 1 degree the canopy barely narrows and runs down the trunk at nearly
+    // its full width.
+    constexpr double min_canopy_angle_deg = 1.;
+    if (config.support_baobab_max_canopy_angle.value < min_canopy_angle_deg && is_baobab_object(print_object))
+        DBG_COUNT("BAOBAB_CANOPY_ANGLE_RAISED");
+    this->support_baobab_max_canopy_angle = std::clamp<double>(config.support_baobab_max_canopy_angle * M_PI / 180.,
+                                                               min_canopy_angle_deg * M_PI / 180.,
                                                                0.5 * M_PI - EPSILON);
     this->support_tree_angle = std::clamp<double>(config.support_tree_angle * M_PI / 180., 0., 0.5 * M_PI - EPSILON);
     this->support_tree_angle_slow = std::clamp<double>(config.support_tree_angle_slow * M_PI / 180., 0.,

@@ -39,7 +39,7 @@ public:
         , m_final_purge(final_purge)
         , m_layer_idx(-1)
         , m_tool_change_idx(0)
-        , m_last_wipe_tower_print_z(print_config.z_offset.value)
+        , m_last_wipe_tower_print_z(print_config.z_offset.value + print_config.bed_type_z_offset.value)
     {
     }
 
@@ -54,7 +54,8 @@ public:
     std::vector<float> used_filament_length() const;
     std::optional<WipeTower::ToolChangeResult> get_toolchange(std::size_t index, bool ignore_sparse) const
     {
-        if (m_layer_idx >= m_tool_changes.size())
+        // Before the first layer the index is -1, which has no tool changes either
+        if (m_layer_idx < 0 || size_t(m_layer_idx) >= m_tool_changes.size())
         {
             return std::nullopt;
         }
@@ -105,6 +106,13 @@ private:
     int m_tool_change_idx;
     double m_last_wipe_tower_print_z;
 };
+
+// Returns the acceleration to set before the wipe tower is printed, or 0 to set none. It is 0 where the project's
+// Default acceleration is 0. Otherwise it is Wipe tower acceleration when that is above 0. When Wipe tower
+// acceleration is 0 and a travel's acceleration is in force, it is the project's Default acceleration, so that the
+// tower never prints at a travel's value. In every other case it is 0.
+unsigned int acceleration_before_wipe_tower(double project_default_acceleration, double wipe_tower_acceleration,
+                                            bool travel_acceleration_in_force);
 
 } // namespace GCode
 } // namespace Luminary

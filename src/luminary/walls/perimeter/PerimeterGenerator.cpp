@@ -186,9 +186,9 @@ ExtrusionMultiPath PerimeterGenerator::thick_polyline_to_multi_path(const ThickP
             continue; // Skip this line entirely
         }
 
-        // ThickLine.a_width and b_width are extrusion widths, not spacing values, so the Arachne and
-        // Athena paths take the width directly; converting spacing to width here would add extra
-        // width and break the exact width enforcement. Classic and bridge paths keep the Flow.
+        // A line's width is taken as it is. Athena lines carry extrusion widths; the Arachne overloads
+        // turn their lines' spacings into widths after this function returns. Classic and bridge paths
+        // keep the Flow.
         const Flow new_flow = (role.is_bridge() && flow.bridge()) ? flow : flow.with_width(unscale<float>(w));
         if (path.empty())
         {
@@ -375,7 +375,8 @@ static ClipperZUtils::ZPaths clip_extrusion(const ClipperZUtils::ZPath &subject,
 static ExtrusionEntityCollection traverse_extrusions(const PerimeterGenerator::Parameters &params,
                                                      const Polygons &lower_slices_polygons_cache,
                                                      const Polygons &lower_slices_raw,
-                                                     Arachne::PerimeterOrder::PerimeterExtrusions &pg_extrusions)
+                                                     Arachne::PerimeterOrder::PerimeterExtrusions &pg_extrusions,
+                                                     const coord_t min_bead_width)
 {
     using namespace Luminary::Feature::FuzzySkin;
 
@@ -459,13 +460,14 @@ static ExtrusionEntityCollection traverse_extrusions(const PerimeterGenerator::P
             ClipperZUtils::ZPaths difference_result = clip_extrusion(extrusion_path, lower_slices_paths,
                                                                      Clipper2Lib::ClipType::Difference);
             extrusion_paths_append(paths, intersection_result, role_normal,
-                                   is_external ? params.ext_perimeter_flow : params.perimeter_flow,
-                                   extrusion.inset_idx);
+                                   is_external ? params.ext_perimeter_flow : params.perimeter_flow, extrusion.inset_idx,
+                                   min_bead_width);
 
             // get overhang paths by checking what parts of this loop fall
             // outside the grown lower slices (thus where the distance between
             // the loop centerline and original lower slices is >= half nozzle diameter
-            extrusion_paths_append(paths, difference_result, role_overhang, params.overhang_flow, extrusion.inset_idx);
+            extrusion_paths_append(paths, difference_result, role_overhang, params.overhang_flow, extrusion.inset_idx,
+                                   min_bead_width);
 
             // Reapply the nearest point search for starting point.
             // We allow polyline reversal because Clipper may have randomly reversed polylines during clipping.
@@ -514,15 +516,17 @@ static ExtrusionEntityCollection traverse_extrusions(const PerimeterGenerator::P
         else
         {
             extrusion_paths_append(paths, extrusion, role_normal,
-                                   is_external ? params.ext_perimeter_flow : params.perimeter_flow,
-                                   extrusion.inset_idx);
+                                   is_external ? params.ext_perimeter_flow : params.perimeter_flow, extrusion.inset_idx,
+                                   min_bead_width);
         }
 
-        // When top_surface_flow_reduction is enabled, split paths at visibility boundaries and
-        // apply reduced flow to visible segments. Uses interval-based sampling per config setting.
-        if (is_external && params.config.top_surface_flow_reduction.value > 0 && params.layer != nullptr)
+        // When top_surface_flow_reduction is enabled, split every perimeter, external and inner, at visibility
+        // boundaries and apply reduced flow to visible segments. Uses interval-based sampling per config setting.
+        if (params.config.top_surface_flow_reduction.value > 0 && params.layer != nullptr)
         {
             const double flow_multiplier = 1.0 - (params.config.top_surface_flow_reduction.value / 100.0);
+            // Every perimeter is checked over a circle four external perimeter widths across, so the reduced
+            // stretch of a top area ends at the same place on each one.
             const coord_t check_diameter = params.ext_perimeter_flow.scaled_width() * 4;
 
             // Get visibility detection interval from config
@@ -575,8 +579,8 @@ static ExtrusionEntityCollection traverse_extrusions(const PerimeterGenerator::P
             ExtrusionPaths new_paths;
             for (ExtrusionPath &path : paths)
             {
-                // Only process external perimeter paths (not overhang/bridge paths)
-                if (path.role() != ExtrusionRole::ExternalPerimeter || path.polyline.size() < 2)
+                // Only the perimeter's own paths are reduced; its overhang pieces keep their bridge flow
+                if (path.role() != role_normal || path.polyline.size() < 2)
                 {
                     new_paths.push_back(std::move(path));
                     continue;
@@ -797,10 +801,12 @@ static void order_paths_along_source(ExtrusionPaths &paths, const ClipperZUtils:
         paths.emplace_back(std::move(p.path));
 }
 
+// reduce_top_flow is false for walls that will print as Serpentine, which top surface flow reduction never lowers.
 static ExtrusionEntityCollection traverse_extrusions(const PerimeterGenerator::Parameters &params,
                                                      const Polygons &lower_slices_polygons_cache,
                                                      const Polygons &lower_slices_raw,
-                                                     Athena::PerimeterOrder::PerimeterExtrusions &pg_extrusions)
+                                                     Athena::PerimeterOrder::PerimeterExtrusions &pg_extrusions,
+                                                     const bool reduce_top_flow)
 {
     using namespace Luminary::Feature::FuzzySkin;
     PerfScopedTimer pg_timer(g_pg_traverse);
@@ -947,11 +953,13 @@ static ExtrusionEntityCollection traverse_extrusions(const PerimeterGenerator::P
                                            extrusion.inset_idx);
         }
 
-        // When top_surface_flow_reduction is enabled, split paths at visibility boundaries and
-        // apply reduced flow to visible segments. Uses interval-based sampling per config setting.
-        if (is_external && params.config.top_surface_flow_reduction.value > 0 && params.layer != nullptr)
+        // When top_surface_flow_reduction is enabled, split every perimeter, external and inner, at visibility
+        // boundaries and apply reduced flow to visible segments. Uses interval-based sampling per config setting.
+        if (reduce_top_flow && params.config.top_surface_flow_reduction.value > 0 && params.layer != nullptr)
         {
             const double flow_multiplier = 1.0 - (params.config.top_surface_flow_reduction.value / 100.0);
+            // Every perimeter is checked over a circle four external perimeter widths across, so the reduced
+            // stretch of a top area ends at the same place on each one.
             const coord_t check_diameter = params.ext_perimeter_flow.scaled_width() * 4;
 
             // Get visibility detection interval from config
@@ -1004,8 +1012,8 @@ static ExtrusionEntityCollection traverse_extrusions(const PerimeterGenerator::P
             ExtrusionPaths new_paths;
             for (ExtrusionPath &path : paths)
             {
-                // Only process external perimeter paths (not overhang/bridge paths)
-                if (path.role() != ExtrusionRole::ExternalPerimeter || path.polyline.size() < 2)
+                // Only the perimeter's own paths are reduced; its overhang pieces keep their bridge flow
+                if (path.role() != role_normal || path.polyline.size() < 2)
                 {
                     new_paths.push_back(std::move(path));
                     continue;
@@ -2048,8 +2056,10 @@ void PerimeterGenerator::process_arachne(
     Arachne::PerimeterOrder::PerimeterExtrusions ordered_extrusions =
         Arachne::PerimeterOrder::ordered_perimeter_extrusions(perimeters, params.config.external_perimeters_first);
 
+    // Every generator of this layer resolves the same minimum bead width, so one value serves all paths.
     ExtrusionEntityCollection extrusion_coll = traverse_extrusions(params, lower_slices_polygons_cache,
-                                                                   lower_slices_raw, ordered_extrusions);
+                                                                   lower_slices_raw, ordered_extrusions,
+                                                                   wall_tool_paths.min_bead_width_scaled());
     if (!extrusion_coll.empty())
         out_loops.append(extrusion_coll);
 
@@ -4387,11 +4397,16 @@ void PerimeterGenerator::process_athena(
     Parameters wall_params = params;
     if (serp_band_handoff)
         wall_params.ext_perimeter_flow = serp_wall_flow;
+    // The wall behind a depth-limited serpentine band is spliced into the band below and prints as Serpentine. Top
+    // surface flow reduction leaves it at full flow: Serpentine's surface has gaps that only the overlap of its
+    // segments holds together.
+    const bool walls_join_serpentine = serp_band_handoff && serp_band_coll != nullptr;
     if (ExtrusionEntityCollection extrusion_coll = traverse_extrusions(wall_params, lower_slices_polygons_cache,
-                                                                       lower_slices_raw, ordered_extrusions);
+                                                                       lower_slices_raw, ordered_extrusions,
+                                                                       !walls_join_serpentine);
         !extrusion_coll.empty())
     {
-        if (serp_band_handoff && serp_band_coll != nullptr)
+        if (walls_join_serpentine)
         {
             // Limit-depth hand-off: the inner Athena wall attaches to the
             // serpentine teeth, so it prints as the Serpentine feature type

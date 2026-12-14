@@ -139,9 +139,11 @@ struct ExtrusionFlow
     // carries a value above 1). When no max volumetric flow is configured, export divides the
     // feature speed by it so the rate stays at what the speed implies at nominal width; with a
     // configured limit, that ceiling governs instead. Not set on interlocking perimeters (own
-    // per-segment compensation) or bridge roles (bridge speed is tuned against sag, not flow);
-    // export re-checks the bridge exclusion because a role can gain the Bridge modifier after
-    // this ratio is set. Only the ratio is stored, not the nominal rate: a pass that rescales
+    // per-segment compensation) or bridge roles (bridge speed is tuned against sag, not flow),
+    // except on a Bridge infill strand that the bridge fit widened with its flow, which carries
+    // the fit's factor. Export holds Bridge infill and re-checks the exclusion of every other
+    // bridge role, because a role can gain the Bridge modifier after this ratio is set.
+    // Only the ratio is stored, not the nominal rate: a pass that rescales
     // mm3_per_mm afterward must rescale flow_ratio by the same factor or the hold overshoots.
     float flow_ratio{1.0f};
 };
@@ -204,6 +206,9 @@ struct ExtrusionAttributes : ExtrusionFlow
     // Identifies which contour feature (perimeter group from PerimeterOrder) this entity belongs to.
     // Used to interleave interlocking with their correct perimeter group.
     std::optional<uint16_t> feature_id;
+    // Set only on a path of a drawn pattern: the cell it prints with, counted from 0, or -1 outside
+    // the cells.
+    std::optional<int16_t> drawn_cell;
     // Area of the fill region (mm^2) and infill pattern for preprocessing API.
     // Set in make_fills() for infill, from island boundary for perimeters.
     float region_area_mm2{0.0f};
@@ -213,7 +218,7 @@ struct ExtrusionAttributes : ExtrusionFlow
 inline bool operator==(const ExtrusionAttributes &lhs, const ExtrusionAttributes &rhs)
 {
     return static_cast<const ExtrusionFlow &>(lhs) == static_cast<const ExtrusionFlow &>(rhs) && lhs.role == rhs.role &&
-           lhs.overhang_attributes == rhs.overhang_attributes;
+           lhs.overhang_attributes == rhs.overhang_attributes && lhs.drawn_cell == rhs.drawn_cell;
 }
 
 class ExtrusionPath : public ExtrusionEntity

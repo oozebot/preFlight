@@ -471,7 +471,6 @@ bool Emboss::divide_segments_for_close_point(ExPolygons &expolygons, double dist
 
 HealedExPolygons Emboss::heal_polygons(const Polygons &shape, bool is_non_zero, unsigned int max_iteration)
 {
-    const double clean_distance = 1.415; // little grater than sqrt(2)
     Clipper2Lib::FillRule fill_type = is_non_zero ? Clipper2Lib::FillRule::NonZero : Clipper2Lib::FillRule::EvenOdd;
 
     // When edit this code check that font 'ALIENATE.TTF' and glyph 'i' still work
@@ -1490,7 +1489,8 @@ bool Emboss::is_italic(const FontFile &font, unsigned int font_index)
     // https://developer.apple.com/fonts/TrueType-Reference-Manual/RM06/Chap6name.html
     // 2 ==> Style / Subfamily name
     int name_id = 2;
-    int length;
+    // Stays 0 when the font has no such name, so nothing is read from the null result.
+    int length = 0;
     const char *value = stbtt_GetFontNameString(info, &length, STBTT_PLATFORM_ID_MICROSOFT, STBTT_MS_EID_UNICODE_BMP,
                                                 STBTT_MS_LANG_ENGLISH, name_id);
 

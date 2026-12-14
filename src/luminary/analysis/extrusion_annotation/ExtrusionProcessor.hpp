@@ -47,9 +47,13 @@ class Linef;
 namespace Luminary::ExtrusionProcessor
 {
 
-// Minimum decrease of the fan speed in percents that will be emitted into g-code.
-// Decreases below this limit will be omitted to not overflow the g-code with fan speed changes.
-const constexpr float MIN_FAN_SPEED_NEGATIVE_CHANGE_TO_EMIT = 3.f;
+// The dynamic fan's grid in percent: a request between two fan bands is rounded to it. The fan's
+// resolution vs G-code size knob, safe range 1 to 10.
+static constexpr float OVERHANG_FAN_QUANTUM = 5.f;
+
+// A dynamic fan decrease of one grid step or less inside a smooth path is held at the fan in force; a
+// larger decrease is emitted, and an increase always is.
+const constexpr float MIN_FAN_SPEED_NEGATIVE_CHANGE_TO_EMIT = OVERHANG_FAN_QUANTUM;
 
 struct ExtendedPoint
 {
@@ -326,8 +330,73 @@ ExtrusionEntityCollection calculate_and_split_overhanging_extrusions(
     const ExtrusionEntityCollection *ecc, const AABBTreeLines::LinesDistancer<Linef> &unscaled_prev_layer,
     const AABBTreeLines::LinesDistancer<CurledLine> &prev_layer_curled_lines);
 
+// The speed a percentage band of the overhang speed curve is a percentage of, for a path of this wall
+// kind: the external perimeter speed for an external role (the serpentine included), the perimeter
+// speed for an inner one. Under auto speed, or with that wall speed at 0, it is the volumetric speed
+// of the path itself (max_volumetric_flow / path_mm3_per_mm, capped by max_print_speed) when a
+// volumetric flow is set, and `automatic` is true; the caller applies the volumetric cap after.
+struct OverhangBandReference
+{
+    double speed{0.};
+    bool automatic{false};
+};
+OverhangBandReference overhang_band_reference(const FullPrintConfig &config, const ExtrusionRole &role,
+                                              double max_volumetric_flow, double max_print_speed,
+                                              double path_mm3_per_mm);
+
+// The speed and fan speed of an overhanging segment. The band set is the path's wall kind's
+// (external_overhang_speed_N for an external role, overhang_speed_N for an inner one) and
+// `reference_speed` is what its percentage bands are of, overhang_band_reference() after the cap. The
+// fan is the dynamic fan curve's request at the more overhanging end (the larger distance past the
+// previous layer, the point the splitter seeds each piece at), interpolated between the curve's points
+// on the OVERHANG_FAN_QUANTUM grid; a decrease of up to MIN_FAN_SPEED_NEGATIVE_CHANGE_TO_EMIT from
+// `current_fan_speed` is held. -1 marks a switch that is off.
 OverhangSpeeds calculate_overhang_speed(const ExtrusionAttributes &attributes, const FullPrintConfig &config,
-                                        size_t extruder_id, float external_perimeter_reference_speed,
-                                        float default_speed, const std::optional<float> &current_fan_speed);
+                                        size_t extruder_id, float reference_speed, float default_speed,
+                                        const std::optional<float> &current_fan_speed);
+
+// One point of the overhang speed curve. `overhang_percent` is how much of the wall width reaches past
+// the previous layer (0 fully supported, 100 fully over air) and `speed` is in mm/s. A band at 0 is
+// left out of the curve: it is `dropped`, and its speed is what its neighbours interpolate to there.
+struct OverhangCurvePoint
+{
+    int overhang_percent;
+    float speed;
+    bool dropped;
+};
+
+// The overhang speed curve calculate_overhang_speed() prints a wall of this kind with, whether or not
+// dynamic overhang speeds are on: the points at 0, 25, 50, 75 and 100% overhang. The 0% point is
+// `anchor_speed` (the reference when the anchor is 0), the others the kind's bands
+// (external_overhang_speed_N for an external wall, overhang_speed_N for an inner one), a percentage
+// band of `reference_speed` (of the anchor when the reference is 0). A set with every band at 0 falls
+// back to 40/55/70/85%. A band above the anchor is returned as typed; the engine prints no faster
+// than the anchor.
+std::vector<OverhangCurvePoint> overhang_speed_curve(const FullPrintConfig &config, bool external,
+                                                     float reference_speed, float anchor_speed);
+
+// The speed of the curve at `overhang_percent`: a point's speed exactly on a kept point or past either
+// end, otherwise linear between the two neighbouring kept points, rounded to the engine's grid.
+float interpolate_overhang_speed(const std::vector<OverhangCurvePoint> &points, float overhang_percent);
+
+// One point of the dynamic fan curve, fan speed in percent.
+struct OverhangFanPoint
+{
+    int overhang_percent;
+    int fan_speed;
+};
+
+// The dynamic fan curve of an extruder at 0, 25, 50, 75 and 100% overhang, whether or not dynamic fan
+// speeds are on. The 0% point carries 0, which means the layer's own fan. The engine never snaps a
+// segment to a point: between two points it interpolates linearly on the OVERHANG_FAN_QUANTUM grid
+// (interpolate_overhang_fan()), and under automatic cooling the cooling buffer floors every request at
+// the layer's fan.
+std::vector<OverhangFanPoint> overhang_fan_curve(const FullPrintConfig &config, size_t extruder_id);
+
+// The fan the curve requests at `overhang_percent`, by the rule calculate_overhang_speed() prints with:
+// a point's fan exactly on a point or past either end, otherwise linear between the two neighbouring
+// points, rounded to OVERHANG_FAN_QUANTUM and kept within the two points' fans. A request that rounds
+// to 0 is 0.
+float interpolate_overhang_fan(const std::vector<OverhangFanPoint> &points, float overhang_percent);
 
 } // namespace Luminary::ExtrusionProcessor

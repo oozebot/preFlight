@@ -24,6 +24,24 @@ static float GetScaledHorizontalSliderHeight(float scale)
     return 40.0f * scale; // slider height scaled for DPI
 }
 
+void DSForGcode::get_layout(int canvas_width, int canvas_height, float extra_scale, float left_inset, ImVec2 &pos,
+                            ImVec2 &size) const
+{
+    const float scale = extra_scale * 0.1f * m_em;
+
+    // Use DPI-scaled margins and heights
+    const float scaled_left_margin = GetScaledLeftMargin(scale);
+    const float scaled_slider_height = GetScaledHorizontalSliderHeight(scale);
+    // Centered in the canvas minus the left inset, as if the canvas started past it. The margins
+    // are symmetric so the slider shares its center with the scene and the notifications; in a
+    // narrow window they still keep clear of the layers slider column on the right.
+    const float usable_width = canvas_width - left_inset;
+    const float margin = std::min(std::max({scaled_left_margin, 0.2f * usable_width, 80.0f * scale}),
+                                  0.5f * usable_width);
+    pos = ImVec2{left_inset + margin, canvas_height - scaled_slider_height};
+    size = ImVec2(usable_width - 2 * margin, scaled_slider_height);
+}
+
 void DSForGcode::Render(const int canvas_width, const int canvas_height, float extra_scale /* = 0.1f*/,
                         float offset /* = 0.f*/)
 {
@@ -31,17 +49,9 @@ void DSForGcode::Render(const int canvas_width, const int canvas_height, float e
         return;
     m_scale = extra_scale * 0.1f * m_em;
 
-    // Use DPI-scaled margins and heights
-    const float scaled_left_margin = GetScaledLeftMargin(m_scale);
-    const float scaled_slider_height = GetScaledHorizontalSliderHeight(m_scale);
-    // Centered in the canvas minus the left inset, as if the canvas started past it. The margins
-    // are symmetric so the slider shares its center with the scene and the notifications; in a
-    // narrow window they still keep clear of the layers slider column on the right.
-    const float usable_width = canvas_width - m_left_inset;
-    const float margin = std::min(std::max({scaled_left_margin, 0.2f * usable_width, 80.0f * m_scale}),
-                                  0.5f * usable_width);
-    ImVec2 pos = ImVec2{m_left_inset + margin, canvas_height - scaled_slider_height};
-    ImVec2 size = ImVec2(usable_width - 2 * margin, scaled_slider_height);
+    ImVec2 pos;
+    ImVec2 size;
+    get_layout(canvas_width, canvas_height, extra_scale, m_left_inset, pos, size);
 
     // Use legend font for slider labels (matches G-code legend sidebar)
     ImFont *legend_font = DSKY::wxGetApp().imgui()->get_legend_font();

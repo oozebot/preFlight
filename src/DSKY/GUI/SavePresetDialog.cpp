@@ -15,11 +15,14 @@
 #include <wx/textctrl.h>
 
 #include "luminary/presets/bundle/PresetBundle.hpp"
+#include "luminary/presets/preset/ProfileIntake.hpp"
+#include "luminary/core/diagnostics/DebugCounters.hpp"
 
 #include "GUI.hpp"
 #include "GUI_App.hpp"
 #include "format.hpp"
 #include "Tab.hpp"
+#include "GuiTestHooks.hpp" // PREFLIGHT_DOOR_NAME: the name the test hooks reach the name field by
 
 using DSKY::format_wxstr;
 
@@ -77,7 +80,7 @@ void SavePresetDialog::Item::init_casei_preset_names()
         m_casei_preset_names.reserve(m_presets->size());
         add_names_from_collection(*m_presets);
     }
-    else // This item is a part of ConfigWizard and will check names inside all PresetCollections in respect to the m_printer_technology
+    else // This item is a part of ConfigWizard and will check names inside all PresetCollections
         if (m_preset_bundle)
         {
             auto types_list = PresetBundle::types_list();
@@ -161,6 +164,9 @@ SavePresetDialog::Item::Item(Preset::Type type, const std::string &suffix, wxBox
     wxBoxSizer *input_name_sizer = new wxBoxSizer(wxHORIZONTAL);
     input_name_sizer->Add(m_valid_bmp, 0, wxALIGN_CENTER_VERTICAL | wxRIGHT, GetScaledBorderW());
     init_input_name_ctrl(input_name_sizer, get_init_preset_name(suffix));
+    // Test hook name of the name field, "door.dlg.save.name.<type>"
+    PREFLIGHT_DOOR_NAME(m_use_text_ctrl ? static_cast<wxWindow *>(m_text_ctrl) : static_cast<wxWindow *>(m_combo),
+                        "door.dlg.save.name." + m_presets->section_name());
 
     init_casei_preset_names();
 
@@ -176,10 +182,9 @@ SavePresetDialog::Item::Item(Preset::Type type, const std::string &suffix, wxBox
 }
 
 SavePresetDialog::Item::Item(wxWindow *parent, wxBoxSizer *sizer, const std::string &def_name,
-                             PresetBundle *preset_bundle, PrinterTechnology pt /*= ptFFF*/)
+                             PresetBundle *preset_bundle)
     : m_preset_name(def_name)
     , m_preset_bundle(preset_bundle)
-    , m_printer_technology(pt)
     , m_parent(parent)
     , m_valid_bmp(new wxStaticBitmap(m_parent, wxID_ANY, *get_bmp_bundle("tick_mark")))
     , m_valid_label(new wxStaticText(m_parent, wxID_ANY, ""))
@@ -256,7 +261,7 @@ void SavePresetDialog::Item::update()
     m_valid_type = ValidationType::Valid;
     wxString info_line;
 
-    const char *unusable_symbols = "<>[]:/\\|?*\"";
+    const char *unusable_symbols = unusable_profile_name_symbols();
 
     const std::string unusable_suffix = PresetCollection::get_suffix_modified(); //"(modified)";
     for (size_t i = 0; i < std::strlen(unusable_symbols); i++)
@@ -298,7 +303,30 @@ void SavePresetDialog::Item::update()
     }
 
     SavePresetDialog *dlg = dynamic_cast<SavePresetDialog *>(m_parent);
-    if (m_valid_type == ValidationType::Valid && existing)
+    const bool renaming = dlg != nullptr && dlg->is_for_rename() && m_presets != nullptr;
+    if (renaming)
+    {
+        // A rename refuses what the collection refuses: another preset's name (letter case ignored) or a file that
+        // exists. The preset's own name in another letter case is a plain rename
+        if (m_valid_type == ValidationType::Valid)
+        {
+            const PresetRenameRefusal refusal = m_presets->rename_refusal(m_preset_name);
+            if (refusal == PresetRenameRefusal::NameInUse || refusal == PresetRenameRefusal::FileExists)
+            {
+                // The preset found by the name, or the typed name for a file that is no loaded preset
+                const std::string taken_name = existing ? existing->name : m_preset_name;
+                const std::string message =
+                    existing && !existing->is_compatible
+                        ? _u8L("Preset with name \"%1%\" already exists and is incompatible with selected printer.")
+                        : _u8L("Preset with name \"%1%\" already exists.");
+                info_line = from_u8((boost::format(message) % taken_name).str());
+                m_valid_type = ValidationType::NoValid;
+            }
+            else if (refusal == PresetRenameRefusal::NotRenamable)
+                m_valid_type = ValidationType::NoValid;
+        }
+    }
+    else if (m_valid_type == ValidationType::Valid && existing)
     {
         if (m_presets && m_preset_name == m_presets->get_selected_preset_name())
         {
@@ -386,6 +414,28 @@ void SavePresetDialog::Item::update_valid_bmp()
 }
 
 void SavePresetDialog::Item::accept() {}
+
+#ifdef PREFLIGHT_TEST_HOOKS
+void SavePresetDialog::Item::set_name_for_test(const std::string &name)
+{
+    // The field takes the text without its change event, then validates as a typed change does
+    if (m_use_text_ctrl)
+        m_text_ctrl->ChangeValue(from_u8(name));
+    else
+        m_combo->ChangeValue(from_u8(name));
+    update();
+}
+
+std::string SavePresetDialog::Item::info_for_test() const
+{
+    return into_u8(m_valid_label->GetLabel());
+}
+
+std::string SavePresetDialog::Item::text_for_test() const
+{
+    return into_u8(m_use_text_ctrl ? m_text_ctrl->GetValue() : m_combo->GetValue());
+}
+#endif
 
 void SavePresetDialog::Item::Enable(bool enable /*= true*/)
 {
@@ -511,8 +561,105 @@ bool SavePresetDialog::enable_ok_btn() const
     return true;
 }
 
+#ifdef PREFLIGHT_TEST_HOOKS
+void SavePresetDialog::set_first_item_name_for_test(const std::string &name)
+{
+    if (!m_items.empty())
+        m_items.front()->set_name_for_test(name);
+}
+
+std::string SavePresetDialog::first_item_verdict_for_test() const
+{
+    if (m_items.empty())
+        return std::string();
+    switch (m_items.front()->verdict_for_test())
+    {
+    case Item::ValidationType::Valid:
+        return "valid";
+    case Item::ValidationType::Warning:
+        return "warning";
+    case Item::ValidationType::NoValid:
+        break;
+    }
+    return "invalid";
+}
+
+std::string SavePresetDialog::first_item_info_for_test() const
+{
+    return m_items.empty() ? std::string() : m_items.front()->info_for_test();
+}
+
+std::vector<SavePresetDialog::ItemForTest> SavePresetDialog::items_for_test() const
+{
+    std::vector<ItemForTest> items;
+    for (const Item *item : m_items)
+    {
+        const Preset::Type type = item->type();
+        const std::string type_name = type == Preset::TYPE_PRINT      ? "print"
+                                      : type == Preset::TYPE_FILAMENT ? "filament"
+                                      : type == Preset::TYPE_PRINTER  ? "printer"
+                                                                      : std::to_string(int(type));
+        const Item::ValidationType verdict = item->verdict_for_test();
+        items.push_back({type_name, item->text_for_test(),
+                         verdict == Item::ValidationType::Valid     ? "valid"
+                         : verdict == Item::ValidationType::Warning ? "warning"
+                                                                    : "invalid",
+                         item->info_for_test()});
+    }
+    return items;
+}
+
+SavePresetDialog::PhPrinterPartForTest SavePresetDialog::ph_printer_part_for_test() const
+{
+    PhPrinterPartForTest part;
+    part.shown = m_label != nullptr && m_label->IsShown();
+    part.chosen = m_action == ChangePreset ? "change"
+                  : m_action == AddPreset  ? "add"
+                  : m_action == Switch     ? "switch"
+                                           : "undef";
+    if (m_radio_sizer != nullptr)
+        if (wxSizerItem *sizer_item = m_radio_sizer->GetItem(size_t(0)); sizer_item && sizer_item->GetSizer())
+            for (wxSizerItem *choice : sizer_item->GetSizer()->GetChildren())
+                if (choice->GetWindow() != nullptr)
+                    part.labels.push_back(into_u8(choice->GetWindow()->GetLabel()));
+    return part;
+}
+#endif
+
+namespace
+{
+// Save forms of a printer preset built while the selected physical printer is selected with another preset. Registered
+// when the first form with a printer item is built, so the exit block lists it at zero from then on
+std::atomic<uint64_t> &ph_printer_withheld_counter()
+{
+    static std::atomic<uint64_t> &counter = ::Luminary::DbgCounters::inst().reg("SAVE_FORM_PH_PRINTER_WITHHELD", true);
+    return counter;
+}
+
+// Whether the selected physical printer is selected with the printer preset this form saves: the selected preset
+// of the bundle the form was given, the application's when it was given none
+bool saves_ph_printer_preset(const PresetBundle *form_bundle)
+{
+    const PresetBundle &app_bundle = *wxGetApp().preset_bundle;
+    const PresetBundle &bundle = form_bundle != nullptr ? *form_bundle : app_bundle;
+    return app_bundle.physical_printers.has_selection() &&
+           app_bundle.physical_printers.get_selected_printer_preset_name() ==
+               bundle.printers.get_selected_preset_name();
+}
+} // namespace
+
 void SavePresetDialog::add_info_for_edit_ph_printer(wxBoxSizer *sizer)
 {
+    std::atomic<uint64_t> &withheld = ph_printer_withheld_counter();
+    // The part speaks about the selected physical printer, so it is built only when that printer is selected with the
+    // preset this form saves. Otherwise the form asks for the name alone and changes no physical printer
+    if (!saves_ph_printer_preset(m_preset_bundle))
+    {
+        if (wxGetApp().preset_bundle->physical_printers.has_selection())
+            withheld.fetch_add(1, std::memory_order_relaxed);
+        return;
+    }
+
     PhysicalPrinterCollection &printers = wxGetApp().preset_bundle->physical_printers;
     m_ph_printer_name = printers.get_selected_printer_name();
     m_old_preset_name = printers.get_selected_printer_preset_name();
@@ -549,6 +696,14 @@ void SavePresetDialog::add_info_for_edit_ph_printer(wxBoxSizer *sizer)
 
 void SavePresetDialog::update_info_for_edit_ph_printer(const std::string &preset_name)
 {
+    // A form without the physical printer part sizes as one whose part is hidden
+    if (m_label == nullptr)
+    {
+        int em = wxGetApp().em_unit();
+        this->SetMinSize(wxSize(10 * em, 5 * em));
+        return;
+    }
+
     bool show = wxGetApp().preset_bundle->physical_printers.has_selection() && m_old_preset_name != preset_name;
 
     m_label->Show(show);
@@ -571,7 +726,7 @@ void SavePresetDialog::update_info_for_edit_ph_printer(const std::string &preset
 
             wxString choices[] = {format_wxstr(_L("Change \"%1%\" to \"%2%\" for this physical printer \"%3%\""),
                                                m_old_preset_name, preset_name, m_ph_printer_name),
-                                  format_wxstr(_L("Add \"%1%\" as a next preset for the the physical printer \"%2%\""),
+                                  format_wxstr(_L("Add \"%1%\" as another preset for the physical printer \"%2%\""),
                                                preset_name, m_ph_printer_name),
                                   format_wxstr(_L("Just switch to \"%1%\" preset"), preset_name)};
 

@@ -40,8 +40,13 @@ ObjectLayerPerimeters get_perimeters(SpanOfConstPtrs<PrintObject> objects, const
         throw_if_canceled();
 
         const std::vector<Geometry::Extrusions> extrusions{Geometry::get_extrusions(print_object->layers())};
+        // The slicer shrinks the first layer by the object's own Elephant foot compensation, only where the object
+        // has no raft; its outline is grown back by the same amount so that it meets the painted faces again.
+        const PrintObjectConfig &object_config{print_object->config()};
+        const double elephant_foot_compensation{
+            object_config.raft_layers.value == 0 ? object_config.elefant_foot_compensation.value : 0.};
         const Perimeters::LayerInfos layer_infos{
-            Perimeters::get_layer_infos(print_object->layers(), params.perimeter.elephant_foot_compensation)};
+            Perimeters::get_layer_infos(print_object->layers(), elephant_foot_compensation)};
         const std::vector<Geometry::BoundedPolygons> projected{
             Geometry::project_to_geometry(extrusions, params.max_distance)};
         Perimeters::LayerPerimeters perimeters{
@@ -179,15 +184,10 @@ ObjectSeams precalculate_seams(const Params &params, ObjectLayerPerimeters &&sea
     return result;
 }
 
-Params Placer::get_params(const DynamicPrintConfig &config)
+Params Placer::get_params()
 {
     Params params{};
 
-    params.perimeter.elephant_foot_compensation = config.opt_float("elefant_foot_compensation");
-    if (config.opt_int("raft_layers") > 0)
-    {
-        params.perimeter.elephant_foot_compensation = 0.0;
-    }
     params.random_seed = 1653710332u;
 
     // Hardcoded value - removed UI slider as it was not helpful for painted seams
@@ -199,8 +199,6 @@ Params Placer::get_params(const DynamicPrintConfig &config)
     params.perimeter.convex_threshold = Luminary::Geometry::deg2rad(10.0);
     params.perimeter.concave_threshold = Luminary::Geometry::deg2rad(15.0);
 
-    params.staggered_inner_seams = config.opt_bool("staggered_inner_seams");
-
     params.max_nearest_detour = 1.0;
     params.rear_tolerance = 1.0;
     params.rear_y_offset = 20;
@@ -208,8 +206,9 @@ Params Placer::get_params(const DynamicPrintConfig &config)
     params.max_distance = 5.0;
     params.perimeter.oversampling_max_distance = 0.2;
     params.perimeter.embedding_threshold = 0.5;
-    // Read value from global storage (set by UI)
-    params.perimeter.painting_radius = SeamGlobalParams::getSeamDetectionRadius();
+    // A perimeter point counts as painted within 0.05 mm of the seam paint. The value is fixed, so a project's painted
+    // seams land in the same place on every machine and in the console.
+    params.perimeter.painting_radius = 0.05;
     params.perimeter.simplification_epsilon = 0.001;
     params.perimeter.smooth_angle_arm_length = 0.5;
     params.perimeter.sharp_angle_arm_length = 0.25;
@@ -575,8 +574,8 @@ std::pair<SeamChoice, std::size_t> place_seam_near(const std::vector<Perimeters:
 
     // A painted perimeter seams on the paint centerline, as in aligned mode, not at the painted
     // point nearest the previous position: that let the seam wander across the stroke's width.
-    // The column is the centerline filtered across the layers; a perimeter outside any column
-    // (a painted object with fewer than five painted layers) takes its own run midpoint.
+    // The column is the centerline filtered across each stroke's layers; a painted perimeter
+    // outside any column takes its own run midpoint.
     if (choice_index < columns.size() && columns[choice_index])
     {
         return {Seams::Aligned::choose_column_seam(layer_perimeters[choice_index].perimeter, *columns[choice_index],
@@ -635,6 +634,8 @@ boost::variant<Point, Scarf::Scarf> Placer::place_seam(const Layer *layer, const
     // Object layer IDs are incremented by the number of raft layers.
     assert(layer->id() >= po->slicing_parameters().raft_layers());
     const size_t layer_index = layer->id() - po->slicing_parameters().raft_layers();
+    // Staggered inner seams is the object's own setting
+    const bool staggered_inner_seams{po->config().staggered_inner_seams.value};
 
     if (po->config().seam_position.value == spNearest)
     {
@@ -653,7 +654,7 @@ boost::variant<Point, Scarf::Scarf> Placer::place_seam(const Layer *layer, const
         const auto [seam_choice, perimeter_index] = place_seam_near(perimeters, columns, loop, last_pos,
                                                                     this->params.max_nearest_detour);
         return finalize_seam_position(loop, region, seam_choice, perimeters[perimeter_index].perimeter,
-                                      this->params.staggered_inner_seams, flipped);
+                                      staggered_inner_seams, flipped);
     }
     else
     {
@@ -677,15 +678,14 @@ boost::variant<Point, Scarf::Scarf> Placer::place_seam(const Layer *layer, const
                 const SeamPerimeterChoice &seam_perimeter_choice{
                     seams_on_perimeters[0].perimeter.is_hole ? seams_on_perimeters[1] : seams_on_perimeters[0]};
                 return finalize_seam_position(loop, region, seam_perimeter_choice.choice,
-                                              seam_perimeter_choice.perimeter, this->params.staggered_inner_seams,
-                                              flipped);
+                                              seam_perimeter_choice.perimeter, staggered_inner_seams, flipped);
             }
         }
 
         const SeamPerimeterChoice &seam_perimeter_choice{
             choose_closest_seam(seams_on_perimeters, Geometry::to_polygon(loop))};
         return finalize_seam_position(loop, region, seam_perimeter_choice.choice, seam_perimeter_choice.perimeter,
-                                      this->params.staggered_inner_seams, flipped);
+                                      staggered_inner_seams, flipped);
     }
 }
 } // namespace Luminary::Seams

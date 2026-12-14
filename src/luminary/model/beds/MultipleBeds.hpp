@@ -86,7 +86,6 @@ public:
     int get_last_hovered_bed() const { return m_last_hovered_bed; }
 
     void update_shown_beds(Model &model, const BuildVolume &build_volume, bool only_remove = false);
-    bool rearrange_after_load(Model &model, const BuildVolume &build_volume);
     void set_loading_project_flag(bool project) { m_loading_project = project; }
     bool get_loading_project_flag() const { return m_loading_project; }
 
@@ -119,7 +118,6 @@ private:
     std::array<int, MAX_NUMBER_OF_BEDS> m_occupied_beds_cache;
     int m_last_hovered_bed = -1;
     BoundingBoxf m_build_volume_bb;
-    bool m_legacy_layout = false;
     bool m_loading_project = false;
 
     bool m_autoslicing = false;

@@ -13,6 +13,7 @@
 #include <stddef.h>
 #include <map>
 #include <string>
+#include <string_view>
 #include <array>
 #include <vector>
 #include <cstddef>
@@ -29,6 +30,29 @@ class GCodeGenerator;
 class Layer;
 struct PerExtruderAdjustments;
 class PrintConfig;
+
+// The machine state the fan spin-up ramp splits a move from. An axis is known only after a line set it to an
+// absolute value; a line the buffer cannot account for makes it unknown again.
+struct FanRampShadow
+{
+    float x = 0.f;
+    float y = 0.f;
+    float z = 0.f;
+    float e = 0.f;
+    bool x_known = false;
+    bool y_known = false;
+    bool z_known = false;
+    bool e_known = false;
+    // G91 is in force: axis words are relative and are not tracked
+    bool relative_xyz = false;
+    // The E mode in force (M82 / M83) is the configured one
+    bool e_mode_configured = true;
+};
+
+// Does a fan line of custom G-code (M106 or M107 at the line start, the line without its newline) name a fan
+// other than the part cooling fan: a P word whose value is not the number zero. Always false on Mach3 and
+// Machinekit, where P is the fan speed.
+bool fan_line_names_other_fan(std::string_view line, GCodeFlavor flavor);
 
 // A standalone G-code filter, to control cooling of the print.
 // The G-code is processed per layer. Once a layer is collected, fan start / stop commands are edited
@@ -99,6 +123,14 @@ private:
 
     // Initialize fan ramp estimators from config
     void init_fan_ramp_estimators();
+
+    // Advance m_ramp_shadow over one G-code line (its newline excluded) or over a run of lines
+    void advance_ramp_shadow(std::string_view line);
+    void advance_ramp_shadow_over(const char *begin, const char *end);
+    // Carried across layers: between two resets every line of the print passes through the buffer
+    FanRampShadow m_ramp_shadow;
+    // The extrusion axis letter, 0 when the flavor extrudes nothing
+    char m_extrusion_axis = 'E';
 };
 
 } // namespace Luminary

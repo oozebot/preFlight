@@ -136,7 +136,6 @@ static Sequential::PrinterGeometry get_printer_geometry(const ConfigBase &config
             coord_t r = scaled(std::max(0.1, config.opt_float("extruder_clearance_radius")));
             coord_t h = scaled(std::max(0.1, config.opt_float("extruder_clearance_height")));
             double bed_x = bv.bounding_volume2d().size().x();
-            double bed_y = bv.bounding_volume2d().size().y();
             slices.push_back(ExtruderSlice{
                 0, CONVEX, {{{-5000000, -5000000}, {5000000, -5000000}, {5000000, 5000000}, {-5000000, 5000000}}}});
             slices.push_back(ExtruderSlice{1000000, BOX, {{{-r, -r}, {r, -r}, {r, r}, {-r, r}}}});
@@ -269,7 +268,7 @@ void SeqArrange::process_seq_arrange(std::function<void(int)> progress_fn)
                                    });
             assert(it != m_plates.end());
             size_t plate_id = it - m_plates.begin();
-            if (expected_plate != -1 && expected_plate != plate_id)
+            if (expected_plate != -1 && size_t(expected_plate) != plate_id)
                 throw ExceptionCannotApplySeqArrange();
             expected_plate = otp.glued_to_next ? plate_id : -1;
         }
@@ -307,7 +306,7 @@ void SeqArrange::apply_seq_arrange(Model &model) const
         for (const Sequential::ScheduledObject &object : plate.scheduled_objects)
             for (ModelObject *mo : model.objects)
                 for (ModelInstance *mi : mo->instances)
-                    if (mi->id().id == object.id)
+                    if (mi->id().id == size_t(object.id))
                     {
                         move_data_all.push_back({object, size_t(real_bed), mo});
                         mi->set_offset(Vec3d(unscaled(object.x) + bed_offset.x(), unscaled(object.y) + bed_offset.y(),
@@ -389,18 +388,15 @@ std::optional<std::pair<std::string, std::string>> check_seq_conflict(const Mode
     Sequential::ScheduledPlate plate;
     for (const ModelObject *mo : model.objects)
     {
-        int inst_id = -1;
         for (const ModelInstance *mi : mo->instances)
         {
-            ++inst_id;
-
             auto it = s_multiple_beds.get_inst_map().find(mi->id());
             if (it == s_multiple_beds.get_inst_map().end() || it->second != s_multiple_beds.get_active_bed())
                 continue;
 
             // Is this instance in objects to print? It may be unprintable or something.
-            auto it2 = std::find_if(objects.begin(), objects.end(),
-                                    [&mi](const Sequential::ObjectToPrint &otp) { return otp.id == mi->id().id; });
+            auto it2 = std::find_if(objects.begin(), objects.end(), [&mi](const Sequential::ObjectToPrint &otp)
+                                    { return size_t(otp.id) == mi->id().id; });
             if (it2 == objects.end())
                 continue;
 
@@ -418,9 +414,9 @@ std::optional<std::pair<std::string, std::string>> check_seq_conflict(const Mode
         for (const ModelObject *mo : model.objects)
             for (const ModelInstance *mi : mo->instances)
             {
-                if (mi->id().id == conflict->first)
+                if (mi->id().id == size_t(conflict->first))
                     names.first = mo->name;
-                if (mi->id().id == conflict->second)
+                if (mi->id().id == size_t(conflict->second))
                     names.second = mo->name;
             }
         return names;

@@ -4,6 +4,7 @@
 ///|/
 #include "TD1SSensor.hpp"
 #include "Serial.hpp"
+#include "luminary/platform/concurrency/Thread.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -50,7 +51,7 @@ void TD1SSensor::start(ReadingCallback callback)
     m_alive = std::make_shared<std::atomic<bool>>(true);
     m_dialog_active = std::make_shared<std::atomic<bool>>(false);
 
-    m_thread = std::thread(&TD1SSensor::monitor_thread_func, this);
+    m_thread = start_thread("pf_td1s", [this]() { monitor_thread_func(); });
 }
 
 void TD1SSensor::stop()

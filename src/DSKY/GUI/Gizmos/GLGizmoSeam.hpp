@@ -30,6 +30,16 @@ protected:
 
     wxString handle_snapshot_action_name(bool control_down, Button button_down) const override;
 
+    // The brush paints a straightened seam when Straighten is ticked, a freehand one otherwise; a
+    // line is always straightened.
+    TriangleStateType get_left_button_state_type() const override
+    {
+        return m_straighten ? TriangleStateType::ENFORCER : TriangleStateType::SEAM_FREEHAND;
+    }
+    TriangleStateType get_line_left_button_state_type() const override { return TriangleStateType::ENFORCER; }
+    ColorRGBA get_cursor_sphere_left_button_color() const override;
+    ColorRGBA get_line_preview_left_color() const override;
+
     std::string get_gizmo_entering_text() const override { return _u8L("Entering Seam painting"); }
     std::string get_gizmo_leaving_text() const override { return _u8L("Leaving Seam painting"); }
     std::string get_action_snapshot_name() const override { return _u8L("Paint-on seam editing"); }
@@ -52,8 +62,9 @@ private:
     }
     void on_shutdown() override;
 
-    // Seam detection parameter
-    float m_seam_detection = 0.05f; // Detection radius in mm (0.01-1.00)
+    // Brush paints straightened seam paint (fitted to straight segments across the layers) instead
+    // of freehand paint.
+    bool m_straighten = false;
 
     // This map holds all translated description texts, so they can be easily referenced during layout calculations
     // etc. When language changes, GUI is recreated and this class constructed again, so the change takes effect.
@@ -61,4 +72,3 @@ private:
 };
 
 } // namespace DSKY
-

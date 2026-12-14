@@ -205,6 +205,10 @@ struct GLGizmoSVG::GuiCfg : public ::GuiCfg
 
 bool GLGizmoSVG::create_volume(ModelVolumeType volume_type, const Vec2d &mouse_pos)
 {
+    // Refused while a calibration test is open, before the file dialog
+    if (wxGetApp().plater()->calibration_refuses("svg_at"))
+        return false;
+
     CreateVolumeParams input = create_input(volume_type);
     if (!input.data)
         return false; // Uninterpretable svg
@@ -213,6 +217,10 @@ bool GLGizmoSVG::create_volume(ModelVolumeType volume_type, const Vec2d &mouse_p
 
 bool GLGizmoSVG::create_volume(ModelVolumeType volume_type)
 {
+    // Refused while a calibration test is open, before the file dialog
+    if (wxGetApp().plater()->calibration_refuses("svg"))
+        return false;
+
     CreateVolumeParams input = create_input(volume_type);
     if (!input.data)
         return false; // Uninterpretable svg
@@ -221,6 +229,10 @@ bool GLGizmoSVG::create_volume(ModelVolumeType volume_type)
 
 bool GLGizmoSVG::create_volume(std::string_view svg_file, ModelVolumeType volume_type)
 {
+    // Refused while a calibration test is open
+    if (wxGetApp().plater()->calibration_refuses("svg_file"))
+        return false;
+
     CreateVolumeParams input = create_input(volume_type, svg_file);
     if (!input.data)
         return false; // Uninterpretable svg
@@ -229,6 +241,10 @@ bool GLGizmoSVG::create_volume(std::string_view svg_file, ModelVolumeType volume
 
 bool GLGizmoSVG::create_volume(std::string_view svg_file, const Vec2d &mouse_pos, ModelVolumeType volume_type)
 {
+    // Refused while a calibration test is open: a dropped SVG adds nothing
+    if (wxGetApp().plater()->calibration_refuses("svg_file_at"))
+        return false;
+
     CreateVolumeParams input = create_input(volume_type, svg_file);
     if (!input.data)
         return false; // Uninterpretable svg
@@ -1837,7 +1853,9 @@ void GLGizmoSVG::draw_filename()
             wxString dlg_file = from_u8(get_file_name(((!svg.path.empty()) ? svg.path : svg.path_in_3mf))) + ".svg";
             wxFileDialog dlg(parent, dlg_title, last_used_directory, dlg_file, wildcard,
                              wxFD_SAVE | wxFD_OVERWRITE_PROMPT);
-            if (dlg.ShowModal() == wxID_OK)
+            // A calibration file is never written over
+            if (dlg.ShowModal() == wxID_OK &&
+                !wxGetApp().plater()->refuses_calibration_target(into_path(dlg.GetPath())))
             {
                 last_used_directory = dlg.GetDirectory();
                 std::string out_path_str(into_u8(dlg.GetPath()));

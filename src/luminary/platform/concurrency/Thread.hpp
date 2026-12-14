@@ -12,6 +12,7 @@
 #include <tbb/enumerable_thread_specific.h>
 #include <oneapi/tbb/task_scheduler_observer.h>
 #include <boost/thread/thread.hpp>
+#include <cstddef>
 #include <utility>
 #include <string>
 #include <thread>
@@ -69,23 +70,77 @@ std::optional<std::string> get_current_thread_name();
 // Also it sets locale of the worker threads to "C" for the G-code generator to produce "." as a decimal separator.
 void name_tbb_thread_pool_threads_set_locale();
 
+// Registers the calling TBB worker with the crash report as "pf_tbb" and gives it the stack guarantee, once per
+// thread. A thread named already keeps its name.
+void register_tbb_worker_thread();
+
+// A thread's name, copied into the new thread by a starter. It keeps at most 15 characters, the most a POSIX thread
+// name can hold, and cuts a longer name there.
+struct ThreadName
+{
+    explicit ThreadName(const char *name) noexcept
+    {
+        std::size_t i = 0;
+        for (; name != nullptr && name[i] != '\0' && i + 1 < sizeof(text); ++i)
+            text[i] = name[i];
+        text[i] = '\0';
+    }
+    char text[16];
+};
+
+// Every thread preFlight starts is started by start_thread or create_thread. The new thread's first statement
+// registers it with the crash report under `name` (set_current_thread_name claims its activity slot, then its stack
+// guarantee), so a fault on it waits for the UI's recovery and its row in the report shows the name. Then it runs
+// `fn`, which takes no argument. `name` starts with pf_ and has at most 15 characters, and the thread keeps a copy.
 template<class Fn>
-inline boost::thread create_thread(boost::thread::attributes &attrs, Fn &&fn)
+std::thread start_thread(const char *name, Fn &&fn)
+{
+    return std::thread(
+        [thread_name = ThreadName(name), fn = std::forward<Fn>(fn)]() mutable
+        {
+            set_current_thread_name(thread_name.text);
+            fn();
+        });
+}
+
+// Starts a boost::thread the same way, with the stack size of a TBB worker.
+template<class Fn>
+inline boost::thread create_thread(const char *name, boost::thread::attributes &attrs, Fn &&fn)
 {
     // Duplicating the stack allocation size of Thread Building Block worker
     // threads of the thread pool: allocate 4MB on a 64bit system, allocate 2MB
     // on a 32bit system by default.
 
     attrs.set_stack_size((sizeof(void *) == 4) ? (2048 * 1024) : (4096 * 1024));
-    return boost::thread{attrs, std::forward<Fn>(fn)};
+    return boost::thread{attrs, [thread_name = ThreadName(name), fn = std::forward<Fn>(fn)]() mutable
+                         {
+                             set_current_thread_name(thread_name.text);
+                             fn();
+                         }};
 }
 
 template<class Fn>
-inline boost::thread create_thread(Fn &&fn)
+inline boost::thread create_thread(const char *name, Fn &&fn)
 {
     boost::thread::attributes attrs;
-    return create_thread(attrs, std::forward<Fn>(fn));
+    return create_thread(name, attrs, std::forward<Fn>(fn));
 }
+
+// Registers each TBB worker that enters the arena of the thread that constructs it with the crash report, once per
+// worker, so a fault on a worker of a parallel loop that runs outside a slice waits for the UI's recovery. It sets no
+// locale and no QoS, so it may observe the UI thread's arena. Every thread that runs parallel loops outside a slice
+// holds one while it runs them.
+class TBBWorkerRegistrar : public tbb::task_scheduler_observer
+{
+public:
+    TBBWorkerRegistrar() { this->observe(true); }
+    ~TBBWorkerRegistrar() override { this->observe(false); }
+    void on_scheduler_entry(bool is_worker) override
+    {
+        if (is_worker)
+            register_tbb_worker_thread();
+    }
+};
 
 class ThreadData
 {

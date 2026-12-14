@@ -44,6 +44,10 @@ public:
     // When process_layer is called for the first layer, then LayerResult::make_nop_layer_result() is returned.
     LayerResult process_layer(LayerResult &&input);
 
+    // Sets the extruder in use before the first layer: the print's first tool is selected outside
+    // the layers this filter reads.
+    void set_current_extruder(size_t extruder_id);
+
 private:
     void process_layer(const std::string &gcode);
 
@@ -89,8 +93,8 @@ private:
     std::vector<float> m_filament_crossections;
 
     // Internal data.
-    // X,Y,Z,E,F
-    float m_current_pos[5];
+    // X,Y,Z,E,F. Double, because a float holds the E total of a long print only in steps of up to 1/32 mm.
+    double m_current_pos[5];
     size_t m_current_extruder;
     GCodeExtrusionRole m_current_extrusion_role;
     // Set only for external and internal perimeters. The external perimeter has value 0, the first internal perimeter has 1, and so on.
@@ -138,20 +142,20 @@ private:
 
         float dist_xy2() const
         {
-            return (pos_end[0] - pos_start[0]) * (pos_end[0] - pos_start[0]) +
-                   (pos_end[1] - pos_start[1]) * (pos_end[1] - pos_start[1]);
+            return float((pos_end[0] - pos_start[0]) * (pos_end[0] - pos_start[0]) +
+                         (pos_end[1] - pos_start[1]) * (pos_end[1] - pos_start[1]));
         }
         float dist_xyz2() const
         {
-            return (pos_end[0] - pos_start[0]) * (pos_end[0] - pos_start[0]) +
-                   (pos_end[1] - pos_start[1]) * (pos_end[1] - pos_start[1]) +
-                   (pos_end[2] - pos_start[2]) * (pos_end[2] - pos_start[2]);
+            return float((pos_end[0] - pos_start[0]) * (pos_end[0] - pos_start[0]) +
+                         (pos_end[1] - pos_start[1]) * (pos_end[1] - pos_start[1]) +
+                         (pos_end[2] - pos_start[2]) * (pos_end[2] - pos_start[2]));
         }
         float dist_xy() const { return sqrt(dist_xy2()); }
         float dist_xyz() const { return sqrt(dist_xyz2()); }
-        float dist_e() const { return fabs(pos_end[3] - pos_start[3]); }
+        float dist_e() const { return float(fabs(pos_end[3] - pos_start[3])); }
 
-        float feedrate() const { return pos_end[4]; }
+        float feedrate() const { return float(pos_end[4]); }
         float time() const { return dist_xyz() / feedrate(); }
         float time_inv() const { return feedrate() / dist_xyz(); }
         float volumetric_correction_avg() const
@@ -186,8 +190,8 @@ private:
         bool dirty = false;
 
         // X,Y,Z,E,F. Storing the state of the currently active extruder only.
-        float pos_start[5];
-        float pos_end[5];
+        double pos_start[5];
+        double pos_end[5];
         // Was the axis found on the G-code line? X,Y,Z,E,F
         bool pos_provided[5];
 
@@ -213,8 +217,8 @@ private:
 
         bool adjustable_flow = false;
 
-        void update_end_position(const float *position_end, const bool *position_provided_original);
-        void update_end_position(const float *position_start, const float *position_end, float t,
+        void update_end_position(const double *position_end, const bool *position_provided_original);
+        void update_end_position(const double *position_start, const double *position_end, float t,
                                  const bool *position_provided_original);
     };
 

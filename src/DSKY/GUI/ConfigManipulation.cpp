@@ -4,6 +4,7 @@
 ///|/ preFlight is based on PrusaSlicer and released under AGPLv3 or higher
 ///|/
 #include "ConfigManipulation.hpp"
+#include "CalibrationFields.hpp"
 #include "I18N.hpp"
 #include "GUI_App.hpp"
 #include "format.hpp"
@@ -11,11 +12,14 @@
 #include "luminary/presets/bundle/PresetBundle.hpp"
 #include "luminary/layer/settings_spec/SettingsSpec.hpp"
 #include "MsgDialog.hpp"
+#include "GuiBudget.hpp"
 
 #include <cmath>
 #include <map>
 #include <set>
 #include <string>
+#include <utility>
+#include <vector>
 #include <wx/msgdlg.h>
 
 namespace DSKY
@@ -76,8 +80,13 @@ void ConfigManipulation::toggle_field(const std::string &opt_key, const bool tog
 // its extruder (-1 for a row that is not per extruder) and, when disabled, the reason.
 void ConfigManipulation::toggle_rule_states(unsigned preset, DynamicPrintConfig *config, size_t extruders_count)
 {
-    for (const ToggleState &state : apply_toggle_rules(preset, *config, extruders_count))
+    const std::vector<ToggleState> states = apply_toggle_rules(preset, *config, extruders_count);
+    for (const ToggleState &state : states)
         toggle_field(state.key, state.enabled, state.extruder, state.enabled ? wxString() : _(state.reason));
+    // The fields an open calibration test controls, merged after the rules
+    merge_calibration_fields(CalibrationFieldsPass::Tab, preset, states,
+                             [this](const std::string &key, int extruder, bool enabled, const wxString &reason)
+                             { toggle_field(key, enabled, extruder, reason); });
 }
 
 std::optional<DynamicPrintConfig> handle_automatic_extrusion_widths(const DynamicPrintConfig &config,
@@ -154,7 +163,7 @@ std::optional<DynamicPrintConfig> handle_automatic_extrusion_widths(const Dynami
 }
 
 void ConfigManipulation::update_print_fff_config(DynamicPrintConfig *config, const bool is_global_config,
-                                                 const std::string &changed_opt_key)
+                                                 const std::string &changed_opt_key, const ConfigOption *previous_value)
 {
     //! Temporary workaround for the correct updates of the TextCtrl (like "layer_height"):
     // KillFocus() for the wxSpinCtrl use CallAfter function. So,
@@ -183,32 +192,6 @@ void ConfigManipulation::update_print_fff_config(DynamicPrintConfig *config, con
                                                                "nozzle_diameter"};
     bool should_validate_extrusion_widths = changed_opt_key.empty() || extrusion_width_keys.count(changed_opt_key) > 0;
 
-    // layer_height shouldn't be equal to zero
-    if (config->opt_float("layer_height") < EPSILON)
-    {
-        const wxString msg_text = _(L("Layer height is not valid.\n\nThe layer height will be reset to 0.01."));
-        MessageDialog dialog(m_msg_dlg_parent, msg_text, _(L("Layer height")), wxICON_WARNING | wxOK);
-        DynamicPrintConfig new_conf = *config;
-        is_msg_dlg_already_exist = true;
-        dialog.ShowModal();
-        new_conf.set_key_value("layer_height", new ConfigOptionFloat(0.01));
-        apply(config, &new_conf);
-        is_msg_dlg_already_exist = false;
-    }
-
-    if (config->option<ConfigOptionFloatOrPercent>("first_layer_height")->value < EPSILON)
-    {
-        const wxString msg_text = _(
-            L("First layer height is not valid.\n\nThe first layer height will be reset to 0.01."));
-        MessageDialog dialog(m_msg_dlg_parent, msg_text, _(L("First layer height")), wxICON_WARNING | wxOK);
-        DynamicPrintConfig new_conf = *config;
-        is_msg_dlg_already_exist = true;
-        dialog.ShowModal();
-        new_conf.set_key_value("first_layer_height", new ConfigOptionFloatOrPercent(0.01, false));
-        apply(config, &new_conf);
-        is_msg_dlg_already_exist = false;
-    }
-
     // Layer height must stay below the nozzle diameter. A typo such as "25"
     // instead of "0.25" otherwise reaches the flow math, where width - height*0.2146 goes
     // negative and throws FlowErrorNegativeSpacing deep inside slicing/preview. Clamp here.
@@ -224,19 +207,83 @@ void ConfigManipulation::update_print_fff_config(DynamicPrintConfig *config, con
     }
     const double safe_layer_height = 0.5 * max_nozzle_diam;
 
-    if (config->opt_float("layer_height") > max_nozzle_diam)
+    // A rejected edit puts back the value it replaced when that one passes the same checks, as Undo would;
+    // without one (a preset load, a nozzle change) the key takes the reset value the message names.
+    auto valid_height = [max_nozzle_diam](const ConfigOption &option)
     {
-        const wxString msg_text =
-            wxString::Format(_L("Layer height must be smaller than the nozzle diameter (%.2f mm).\n\nThe layer "
-                                "height will be reset to %.2f."),
-                             max_nozzle_diam, safe_layer_height);
-        MessageDialog dialog(m_msg_dlg_parent, msg_text, _L("Layer height"), wxICON_WARNING | wxOK);
+        if (const auto *height = dynamic_cast<const ConfigOptionFloatOrPercent *>(&option))
+            return height->value >= EPSILON && (height->percent || height->value <= max_nozzle_diam);
+        if (const auto *height = dynamic_cast<const ConfigOptionFloat *>(&option))
+            return height->value >= EPSILON && height->value <= max_nozzle_diam;
+        return false;
+    };
+    auto previous_of = [&](const std::string &key) -> const ConfigOption *
+    {
+        return changed_opt_key == key && previous_value != nullptr && valid_height(*previous_value) ? previous_value
+                                                                                                    : nullptr;
+    };
+    // The value put back as its field shows it, with the language's decimal separator
+    auto shown_text = [](const ConfigOption &option) -> wxString
+    {
+        if (const auto *height = dynamic_cast<const ConfigOptionFloatOrPercent *>(&option))
+            return double_to_string(height->value) + (height->percent ? "%" : "");
+        if (const auto *height = dynamic_cast<const ConfigOptionFloat *>(&option))
+            return double_to_string(height->value);
+        return from_u8(option.serialize());
+    };
+    auto reject = [&](const std::string &key, const wxString &title, const wxString &msg_text, ConfigOption *put)
+    {
+        MessageDialog dialog(m_msg_dlg_parent, msg_text, title, wxICON_WARNING | wxOK);
         DynamicPrintConfig new_conf = *config;
         is_msg_dlg_already_exist = true;
         dialog.ShowModal();
-        new_conf.set_key_value("layer_height", new ConfigOptionFloat(safe_layer_height));
+        new_conf.set_key_value(key, put);
         apply(config, &new_conf);
         is_msg_dlg_already_exist = false;
+    };
+
+    // layer_height shouldn't be equal to zero
+    if (config->opt_float("layer_height") < EPSILON)
+    {
+        if (const ConfigOption *previous = previous_of("layer_height"))
+            reject("layer_height", _L("Layer height"),
+                   wxString::Format(_L("Layer height is not valid.\n\nThe layer height will be put back to %s."),
+                                    shown_text(*previous)),
+                   previous->clone());
+        else
+            reject("layer_height", _L("Layer height"),
+                   _(L("Layer height is not valid.\n\nThe layer height will be reset to 0.01.")),
+                   new ConfigOptionFloat(0.01));
+    }
+
+    if (config->option<ConfigOptionFloatOrPercent>("first_layer_height")->value < EPSILON)
+    {
+        if (const ConfigOption *previous = previous_of("first_layer_height"))
+            reject("first_layer_height", _L("First layer height"),
+                   wxString::Format(
+                       _L("First layer height is not valid.\n\nThe first layer height will be put back to %s."),
+                       shown_text(*previous)),
+                   previous->clone());
+        else
+            reject("first_layer_height", _L("First layer height"),
+                   _(L("First layer height is not valid.\n\nThe first layer height will be reset to 0.01.")),
+                   new ConfigOptionFloatOrPercent(0.01, false));
+    }
+
+    if (config->opt_float("layer_height") > max_nozzle_diam)
+    {
+        if (const ConfigOption *previous = previous_of("layer_height"))
+            reject("layer_height", _L("Layer height"),
+                   wxString::Format(_L("Layer height must be smaller than the nozzle diameter (%.2f mm).\n\nThe "
+                                       "layer height will be put back to %s."),
+                                    max_nozzle_diam, shown_text(*previous)),
+                   previous->clone());
+        else
+            reject("layer_height", _L("Layer height"),
+                   wxString::Format(_L("Layer height must be smaller than the nozzle diameter (%.2f mm).\n\nThe "
+                                       "layer height will be reset to %.2f."),
+                                    max_nozzle_diam, safe_layer_height),
+                   new ConfigOptionFloat(safe_layer_height));
     }
 
     // Only an absolute first layer height can blow up the flow math; a percentage is relative
@@ -244,17 +291,18 @@ void ConfigManipulation::update_print_fff_config(DynamicPrintConfig *config, con
     if (auto *flh_opt = config->option<ConfigOptionFloatOrPercent>("first_layer_height");
         flh_opt && !flh_opt->percent && flh_opt->value > max_nozzle_diam)
     {
-        const wxString msg_text =
-            wxString::Format(_L("First layer height must be smaller than the nozzle diameter (%.2f mm).\n\nThe "
-                                "first layer height will be reset to %.2f."),
-                             max_nozzle_diam, safe_layer_height);
-        MessageDialog dialog(m_msg_dlg_parent, msg_text, _L("First layer height"), wxICON_WARNING | wxOK);
-        DynamicPrintConfig new_conf = *config;
-        is_msg_dlg_already_exist = true;
-        dialog.ShowModal();
-        new_conf.set_key_value("first_layer_height", new ConfigOptionFloatOrPercent(safe_layer_height, false));
-        apply(config, &new_conf);
-        is_msg_dlg_already_exist = false;
+        if (const ConfigOption *previous = previous_of("first_layer_height"))
+            reject("first_layer_height", _L("First layer height"),
+                   wxString::Format(_L("First layer height must be smaller than the nozzle diameter (%.2f mm).\n\n"
+                                       "The first layer height will be put back to %s."),
+                                    max_nozzle_diam, shown_text(*previous)),
+                   previous->clone());
+        else
+            reject("first_layer_height", _L("First layer height"),
+                   wxString::Format(_L("First layer height must be smaller than the nozzle diameter (%.2f mm).\n\n"
+                                       "The first layer height will be reset to %.2f."),
+                                    max_nozzle_diam, safe_layer_height),
+                   new ConfigOptionFloatOrPercent(safe_layer_height, false));
     }
 
     // Helper lambda to clamp overlap values and warn user (uses WarningDialog style)
@@ -363,7 +411,7 @@ void ConfigManipulation::update_print_fff_config(DynamicPrintConfig *config, con
             wxString msg_text = wxString::Format(_L("%s %s.\n\nThe value has been set to %s."), label, limit_desc,
                                                  new_value_str);
 
-            WarningDialog dialog(m_msg_dlg_parent, msg_text, _L("Parameter validation") + ": " + opt_key, wxOK);
+            WarningDialog dialog(m_msg_dlg_parent, msg_text, _L("Parameter validation") + ": " + label, wxOK);
             DynamicPrintConfig new_conf = *config;
             new_conf.set_key_value(opt_key, new ConfigOptionFloatOrPercent(new_value, new_percent));
             is_msg_dlg_already_exist = true;
@@ -400,6 +448,9 @@ void ConfigManipulation::update_print_fff_config(DynamicPrintConfig *config, con
     // State for "Yes to All" / "No to All" across all extrusion width validations
     bool approve_all_widths = false;
     bool reset_all_widths = false;
+    // Widths to store after every width has been asked about, each with its new value. Storing one at once
+    // reloads the Print Settings page, which starts the questions again and loses a "to All" answer.
+    std::vector<std::pair<std::string, double>> new_widths;
 
     // Helper lambda to validate extrusion width against its corresponding nozzle
     auto validate_extrusion_width =
@@ -453,12 +504,7 @@ void ConfigManipulation::update_print_fff_config(DynamicPrintConfig *config, con
         if (width_mm < 0.001)
         {
             if (width_opt->value != 0.0)
-            {
-                // Update UI to show 0
-                DynamicPrintConfig new_conf = *config;
-                new_conf.set_key_value(width_key, new ConfigOptionFloatOrPercent(0.0, false));
-                apply(config, &new_conf);
-            }
+                new_widths.emplace_back(width_key, 0.0);
             return;
         }
 
@@ -545,8 +591,8 @@ void ConfigManipulation::update_print_fff_config(DynamicPrintConfig *config, con
                 ID_NO_TO_ALL
             };
 
-            wxDialog dialog(m_msg_dlg_parent, wxID_ANY, _L("Parameter validation") + ": " + width_key,
-                            wxDefaultPosition, wxDefaultSize, wxDEFAULT_DIALOG_STYLE);
+            wxDialog dialog(m_msg_dlg_parent, wxID_ANY, _L("Parameter validation") + ": " + label, wxDefaultPosition,
+                            wxDefaultSize, wxDEFAULT_DIALOG_STYLE);
             wxBoxSizer *sizer = new wxBoxSizer(wxVERTICAL);
             wxBoxSizer *btn_sizer = new wxBoxSizer(wxHORIZONTAL);
 
@@ -575,7 +621,16 @@ void ConfigManipulation::update_print_fff_config(DynamicPrintConfig *config, con
             dialog.CenterOnParent();
 
             is_msg_dlg_already_exist = true;
+#ifdef PREFLIGHT_TEST_HOOKS
+            // The test hooks' switch declines the question without showing it, as it does a message dialog's
+            int result = wxID_NO;
+            if (auto_dismiss_dialogs())
+                GuiBudget::dialog_dismissed(into_u8(dialog.GetTitle()) + " | " + into_u8(msg_text), true);
+            else
+                result = dialog.ShowModal();
+#else
             int result = dialog.ShowModal();
+#endif
             is_msg_dlg_already_exist = false;
 
             if (result == ID_YES_TO_ALL)
@@ -605,9 +660,7 @@ void ConfigManipulation::update_print_fff_config(DynamicPrintConfig *config, con
             // User rejected - reset to nozzle diameter
             s_approved_narrow_widths.erase(width_key);
             s_approved_wide_widths.erase(width_key);
-            DynamicPrintConfig new_conf = *config;
-            new_conf.set_key_value(width_key, new ConfigOptionFloatOrPercent(nozzle_diam, false));
-            apply(config, &new_conf);
+            new_widths.emplace_back(width_key, nozzle_diam);
         }
     };
 
@@ -629,6 +682,16 @@ void ConfigManipulation::update_print_fff_config(DynamicPrintConfig *config, con
                              _L("Support material interface extrusion width").ToStdString());
     validate_extrusion_width("bridge_extrusion_width", "perimeter_extruder",
                              _L("Bridge extrusion width").ToStdString());
+
+    // Stored in one step after the last question. The reload this starts checks every width again on the new
+    // values, which are now in range or approved.
+    if (!new_widths.empty())
+    {
+        DynamicPrintConfig new_conf = *config;
+        for (const auto &[width_key, width_mm] : new_widths)
+            new_conf.set_key_value(width_key, new ConfigOptionFloatOrPercent(width_mm, false));
+        apply(config, &new_conf);
+    }
 
     double fill_density = config->option<ConfigOptionPercent>("fill_density")->value;
 
@@ -688,9 +751,9 @@ void ConfigManipulation::update_print_fff_config(DynamicPrintConfig *config, con
                  config->opt_int("support_material_interface_extruder") != 0))
             {
                 wxString msg_text = _(
-                    L("The Wipe Tower currently supports the non-soluble supports only "
-                      "if they are printed with the current extruder without triggering a tool change. "
-                      "(both support_material_extruder and support_material_interface_extruder need to be set to 0)."));
+                    L("The Wipe Tower only supports non-soluble supports "
+                      "if they are printed with the current extruder without a tool change. "
+                      "Both Support material extruder and Support material interface extruder must be set to 0."));
                 if (is_global_config)
                     msg_text += "\n\n" + _(L("Shall I adjust those settings in order to enable the Wipe Tower?"));
                 MessageDialog dialog(m_msg_dlg_parent, msg_text, _(L("Wipe Tower")),

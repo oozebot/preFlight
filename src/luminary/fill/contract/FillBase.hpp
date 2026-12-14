@@ -26,6 +26,7 @@
 #include <cstdarg>
 #include <cstddef>
 #include <cstdio>
+#include <functional>
 
 #include "luminary/core/Prelude.hpp"
 #include "luminary/core/diagnostics/DebugOutput.hpp"
@@ -123,10 +124,27 @@ public:
     // in unscaled coordinates
     coordf_t spacing;
 
-    // For bridges: original flow width (bridge diameter), independent of line spacing.
+    // For bridges: the bridging flow's width, independent of line spacing.
     // For non-bridges: same as spacing.
     // Decouples line-to-line spacing from boundary offset for bridges.
     coordf_t bounding_width;
+
+    // Unscaled: the bridging flow's width on a surface filled as Bridge infill, and 0 on every other surface. The
+    // line filler fits a bridge's strands to the region from it.
+    coordf_t bridge_strand_width{0};
+    // On a surface filled as Bridge infill, returns the bodies of the layer's walls that touch a box, each path by its
+    // own width. Empty on every other surface. The line filler calls it only to measure a bridge's reach into its
+    // walls.
+    std::function<Polygons(const BoundingBox &)> bridge_walls_near;
+    // Written by the line filler on a bridge surface; the caller resets them before every call.
+    // Unscaled: the width the strands are drawn at where the surface kept its fit, and 0 where it did not.
+    coordf_t bridge_fitted_width{0};
+    // The fitted width over the bridging flow's width where the fit scales the strands' flow with their width, and 1
+    // everywhere else.
+    double bridge_flow_factor{1.};
+    // True where the fitted strands stop short of the region's edges on purpose, so the gap pass leaves the bands at
+    // the walls open.
+    bool bridge_fit_short{false};
 
     // infill / perimeter overlap, in unscaled coordinates
     coordf_t overlap;

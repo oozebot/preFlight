@@ -4,11 +4,14 @@
 ///|/
 #include <string>
 
+#include <boost/algorithm/string/predicate.hpp>
 #include <boost/filesystem.hpp>
+#include <boost/log/trivial.hpp>
 #include <boost/nowide/iostream.hpp>
 #include <boost/nowide/cstdlib.hpp>
 
 #include "CLI.hpp"
+#include "luminary/core/diagnostics/DebugCounters.hpp"
 // is_gcode_file, which this file reached transitively until Slicing.hpp stopped carrying the
 // Utils.hpp umbrella.
 #include "luminary/platform/files/FileIO.hpp"
@@ -17,6 +20,16 @@
 
 namespace Luminary::CLI
 {
+
+#ifndef _WIN32
+std::string gcodeviewer_start_name(const char *argv0)
+{
+    if (argv0 == nullptr)
+        return std::string();
+    const std::string name = boost::filesystem::path(argv0).filename().string();
+    return boost::algorithm::iends_with(name, "gcodeviewer") ? name : std::string();
+}
+#endif // _WIN32
 
 bool init_gui_params(DSKY::GUI_InitParams &gui_params, int argc, char **argv, Data &cli)
 {
@@ -42,8 +55,7 @@ bool init_gui_params(DSKY::GUI_InitParams &gui_params, int argc, char **argv, Da
     else
     {
         // On Unix systems, the preFlight binary may be symlinked to give the application a different meaning.
-        gui_params.start_as_gcodeviewer =
-            boost::algorithm::iends_with(boost::filesystem::path(argv[0]).filename().string(), "gcodeviewer");
+        gui_params.start_as_gcodeviewer = !gcodeviewer_start_name(argv[0]).empty();
     }
 #endif // _WIN32
 
@@ -89,14 +101,18 @@ bool init_gui_params(DSKY::GUI_InitParams &gui_params, int argc, char **argv, Da
 
     if (cli.misc_config.has("delete-after-load"))
     {
-        gui_params.delete_after_load = true;
+        // An explicit 0 or false keeps the files; any other value deletes them
+        const std::string value = cli.misc_config.opt_string("delete-after-load");
+        gui_params.delete_after_load = value != "0" && !boost::iequals(value, "false");
     }
 
     if (!gui_params.start_as_gcodeviewer && !cli.input_config.has("load"))
     {
-        // Read input file(s) if any and check if can start GcodeViewer
+        // Read input file(s) if any and check if can start GcodeViewer. A name the file system refuses to examine
+        // does not exist.
+        boost::system::error_code ec;
         if (cli.input_files.size() == 1 && is_gcode_file(cli.input_files[0]) &&
-            boost::filesystem::exists(cli.input_files[0]))
+            boost::filesystem::exists(cli.input_files[0], ec))
             gui_params.start_as_gcodeviewer = true;
     }
 
@@ -111,7 +127,18 @@ bool init_gui_params(DSKY::GUI_InitParams &gui_params, int argc, char **argv, Da
         gui_params.extra_config = cli.overrides_config;
 
     if (cli.input_config.has("load"))
-        gui_params.load_configs = cli.input_config.option<ConfigOptionStrings>("load")->values;
+    {
+        // With --ignore-nonexistent-config a --load name that names nothing is not handed to the window
+        const bool ignore_nonexistent = cli.misc_config.has("ignore_nonexistent_config") &&
+                                        cli.misc_config.opt_bool("ignore_nonexistent_config");
+        for (const std::string &name : cli.input_config.option<ConfigOptionStrings>("load")->values)
+        {
+            boost::system::error_code ec;
+            if (ignore_nonexistent && !boost::filesystem::exists(name, ec))
+                continue;
+            gui_params.load_configs.push_back(name);
+        }
+    }
 
     for (const std::string &file : cli.input_files)
     {
@@ -142,29 +169,15 @@ int start_gui_with_params(DSKY::GUI_InitParams &params)
         return 1;
     }
 #endif // some linux / unix system
+    // The window writes its command line settings into the printer's settings with no load, so a z_offset there
+    // would stand beside the printer's build plates. It is dropped: the installed build plate's offset applies.
+    if (!params.start_as_gcodeviewer && params.extra_config.erase("z_offset"))
+    {
+        DBG_COUNT_LOAD("Z_OFFSET_OPTION_IGNORED");
+        BOOST_LOG_TRIVIAL(warning) << "The z_offset command line option is not used when the application window "
+                                      "starts: the installed build plate's Z offset applies";
+    }
     return DSKY::GUI_Run(params);
-}
-
-int start_as_gcode_viewer(DSKY::GUI_InitParams &gui_params)
-{
-    if (gui_params.input_files.size() > 1)
-    {
-        boost::nowide::cerr << "You can open only one .gcode file at a time in GCodeViewer" << std::endl;
-        return 1;
-    }
-
-    if (!gui_params.input_files.empty())
-    {
-        const std::string &file = gui_params.input_files[0];
-        if (!is_gcode_file(file) || !boost::filesystem::exists(file))
-        {
-            boost::nowide::cerr << "Input file isn't a .gcode file or doesn't exist. GCodeViewer can't be start."
-                                << std::endl;
-            return 1;
-        }
-    }
-
-    return start_gui_with_params(gui_params);
 }
 
 } // namespace Luminary::CLI

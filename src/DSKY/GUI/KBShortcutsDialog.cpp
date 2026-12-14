@@ -102,6 +102,25 @@ void KBShortcutsDialog::fill_shortcuts()
     const std::string &ctrl = DSKY::shortkey_ctrl_prefix();
     const std::string &alt = DSKY::shortkey_alt_prefix();
 
+    // Shown by the editor and the G-code viewer; each places the page in its own order.
+    Shortcuts preview_shortcuts = {
+        {L("Arrow Up"), L("Vertical slider - Move active thumb Up")},
+        {L("Arrow Down"), L("Vertical slider - Move active thumb Down")},
+        {L("Arrow Left"), L("Horizontal slider - Move active thumb Left")},
+        {L("Arrow Right"), L("Horizontal slider - Move active thumb Right")},
+        {ctrl + L("Any arrow"), L("Move slider 2x faster")},
+        {std::string("Shift+") + L("Any arrow"), L("Move slider 4x faster")},
+        {ctrl + "Shift+" + L("Any arrow"), L("Move slider 8x faster")},
+        {"W", L("Vertical slider - Move active thumb Up")},
+        {"S", L("Vertical slider - Move active thumb Down")},
+        {"A", L("Horizontal slider - Move active thumb Left")},
+        {"D", L("Horizontal slider - Move active thumb Right")},
+        {"X", L("On/Off one layer mode of the vertical slider")},
+        {"C", L("Show/Hide G-code window")},
+        {L("Shift+Mouse wheel"), L("Zooms the point under the cursor")},
+        {L("Alt+Middle mouse button"), L("Center view and orbit pivot on the point under the cursor")},
+    };
+
     if (wxGetApp().is_editor())
     {
         Shortcuts commands_shortcuts = {// File
@@ -145,8 +164,7 @@ void KBShortcutsDialog::fill_shortcuts()
                                         {ctrl + "J", L("Print host upload queue")},
                                         {ctrl + "Shift+" + "I", L("Open new instance")},
                                         // View
-                                        {ctrl + "E", L("Show/Hide object/instance labels")},
-                                        {ctrl + "L", L("Show/Hide legend in preview")},
+                                        {ctrl + "Shift+" + "E", L("Show/Hide object/instance labels")},
         // Configuration
 #ifdef __APPLE__
                                         {ctrl + ",", L("Preferences")},
@@ -158,7 +176,7 @@ void KBShortcutsDialog::fill_shortcuts()
 
         m_full_shortcuts.push_back({{_L("Commands"), ""}, commands_shortcuts});
 
-        Shortcuts plater_shortcuts = {
+        Shortcuts prepare_shortcuts = {
             {"0", L("Iso view")},
             {"1", L("Top view")},
             {"2", L("Bottom view")},
@@ -185,7 +203,7 @@ void KBShortcutsDialog::fill_shortcuts()
             {"S", L("Gizmo scale")},
             {"R", L("Gizmo rotate")},
             {"C", L("Gizmo cut")},
-            {"F", L("Gizmo Place face on bed")},
+            {"F", L("Gizmo Place face on build plate")},
             {"H", L("Gizmo FDM paint-on fuzzy skin")},
             {"L", L("Gizmo FDM paint-on supports")},
             {"P", L("Gizmo FDM paint-on seam")},
@@ -193,10 +211,11 @@ void KBShortcutsDialog::fill_shortcuts()
             {"T", L("Gizmo Text emboss / engrave")},
             {"Esc", L("Unselect gizmo or clear selection")},
             {"K", L("Change camera type (perspective, orthographic)")},
-            {"B", L("Zoom to Bed")},
+            {"B", L("Zoom to plate")},
             {"Z", L("Zoom to selected object\nor all objects in scene, if none selected")},
             {"I", L("Zoom in")},
             {"O", L("Zoom out")},
+            {L("Shift+Mouse wheel"), L("Zooms the point under the cursor")},
             {L("Alt+Middle mouse button"), L("Center view and orbit pivot on the point under the cursor")},
             {"Tab", L("Switch between Editor/Preview")},
             {"Shift+Tab", L("Collapse/Expand the sidebar")},
@@ -212,7 +231,8 @@ void KBShortcutsDialog::fill_shortcuts()
 #endif // _WIN32
         };
 
-        m_full_shortcuts.push_back({{_L("Plater"), ""}, plater_shortcuts});
+        m_full_shortcuts.push_back({{_L("Prepare"), ""}, prepare_shortcuts});
+        m_full_shortcuts.push_back({{_L("Preview"), ""}, preview_shortcuts});
 
         Shortcuts gizmos_shortcuts = {
             {ctrl, L("All gizmos: Rotate - left mouse button; Pan - right mouse button")},
@@ -248,25 +268,8 @@ void KBShortcutsDialog::fill_shortcuts()
         };
 
         m_full_shortcuts.push_back({{_L("Commands"), ""}, commands_shortcuts});
+        m_full_shortcuts.push_back({{_L("Preview"), ""}, preview_shortcuts});
     }
-
-    Shortcuts preview_shortcuts = {
-        {L("Arrow Up"), L("Vertical slider - Move active thumb Up")},
-        {L("Arrow Down"), L("Vertical slider - Move active thumb Down")},
-        {L("Arrow Left"), L("Horizontal slider - Move active thumb Left")},
-        {L("Arrow Right"), L("Horizontal slider - Move active thumb Right")},
-        {ctrl + L("Any arrow"), L("Move slider 2x faster")},
-        {std::string("Shift+") + L("Any arrow"), L("Move slider 4x faster")},
-        {ctrl + "Shift+" + L("Any arrow"), L("Move slider 8x faster")},
-        {"W", L("Vertical slider - Move active thumb Up")},
-        {"S", L("Vertical slider - Move active thumb Down")},
-        {"A", L("Horizontal slider - Move active thumb Left")},
-        {"D", L("Horizontal slider - Move active thumb Right")},
-        {"X", L("On/Off one layer mode of the vertical slider")},
-        {"C", L("Show/Hide G-code window")},
-    };
-
-    m_full_shortcuts.push_back({{_L("Preview"), ""}, preview_shortcuts});
 
     Shortcuts layers_slider_shortcuts = {
         {L("Arrow Up"), L("Move active thumb Up")},

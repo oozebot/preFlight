@@ -10,7 +10,7 @@
 namespace DoubleSlider
 {
 
-class DSForGcode : public Manager<unsigned int>
+class DSForGcode final : public Manager<unsigned int>
 {
 public:
     DSForGcode() : Manager<unsigned int>() {}
@@ -21,6 +21,9 @@ public:
     ~DSForGcode() {}
 
     void Render(const int canvas_width, const int canvas_height, float extra_scale = 1.f, float offset = 0.f) override;
+    // Where Render() puts the slider in a canvas of this size, past the left_inset pixels a floating panel covers
+    void get_layout(int canvas_width, int canvas_height, float extra_scale, float left_inset, ImVec2 &pos,
+                    ImVec2 &size) const;
 
     void set_render_as_disabled(bool value) { m_render_as_disabled = value; }
     bool is_rendering_as_disabled() const { return m_render_as_disabled; }
@@ -33,4 +36,3 @@ private:
 };
 
 } // namespace DoubleSlider
-

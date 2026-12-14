@@ -1,0 +1,415 @@
+--- a/src/tbbmalloc_proxy/proxy.cpp
++++ b/src/tbbmalloc_proxy/proxy.cpp
+@@ -347,6 +347,8 @@
+ 
+ #include <stdio.h>
+ #include <string.h>
++#include <errno.h>
++#include <malloc.h>
+ 
+ #include "function_replacement.h"
+ 
+@@ -486,10 +488,10 @@
+     if (ReplacementIsPossible(#CRT_VER #dbgsuffix ".dll")) {                                      \
+       __TBB_ORIG_ALLOCATOR_REPLACEMENT_CALL_ENTRY(CRT_VER,free,dbgsuffix)                         \
+       __TBB_ORIG_ALLOCATOR_REPLACEMENT_CALL_ENTRY(CRT_VER,_msize,dbgsuffix)                       \
+-      __TBB_ORIG_ALLOCATOR_REPLACEMENT_CALL_ENTRY_NO_FALLBACK(CRT_VER,realloc,dbgsuffix)          \
++      __TBB_ORIG_ALLOCATOR_REPLACEMENT_CALL_ENTRY_REDIRECT(CRT_VER,realloc,owned_realloc,dbgsuffix) \
+       __TBB_ORIG_ALLOCATOR_REPLACEMENT_CALL_ENTRY(CRT_VER,_aligned_free,dbgsuffix)                \
+       __TBB_ORIG_ALLOCATOR_REPLACEMENT_CALL_ENTRY(CRT_VER,_aligned_msize,dbgsuffix)               \
+-      __TBB_ORIG_ALLOCATOR_REPLACEMENT_CALL_ENTRY_NO_FALLBACK(CRT_VER,_aligned_realloc,dbgsuffix) \
++      __TBB_ORIG_ALLOCATOR_REPLACEMENT_CALL_ENTRY_REDIRECT(CRT_VER,_aligned_realloc,owned__aligned_realloc,dbgsuffix) \
+     } else                                                                                        \
+         SkipReplacement(#CRT_VER #dbgsuffix ".dll");
+ 
+@@ -607,6 +609,245 @@
+     { "_expand",  (FUNCPTR)safer_expand, FRR_IGNORE },
+ };
+ 
++/*** ucrtbase.dll only: the entries tbbmalloc cannot serve ***/
++
++// A block is released, sized and resized by the heap that owns it. _aligned_offset_malloc,
++// _aligned_offset_realloc, _aligned_recalloc, _aligned_offset_recalloc and _recalloc return a block of
++// the C runtime heap, laid out as the runtime lays it out, so that the kept _aligned_free, _aligned_msize,
++// free and _msize read it as they read a block made before the replacement. realloc and _aligned_realloc
++// keep a C runtime heap block on that heap.
++
++static const char ucrtbase_dll[] = "ucrtbase.dll";
++
++// Calls of the routines below and the blocks they make. Word 0 holds the number of words after it.
++enum ProxyCounter {
++    counter_aligned_offset_malloc = 1,     // calls of _aligned_offset_malloc
++    counter_aligned_offset_realloc = 2,    // calls of _aligned_offset_realloc
++    counter_aligned_recalloc = 3,          // calls of _aligned_recalloc
++    counter_aligned_offset_recalloc = 4,   // calls of _aligned_offset_recalloc
++    counter_recalloc = 5,                  // calls of _recalloc
++    counter_realloc_crt_block = 6,         // calls of realloc given a C runtime heap block
++    counter_aligned_realloc_crt_block = 7, // calls of _aligned_realloc given a C runtime heap block
++    counter_moved_to_crt = 8,              // blocks moved from tbbmalloc to the C runtime heap
++    counter_raw_up_to_1024 = 9,            // raw blocks of an aligned block, total size up to 1024
++    counter_raw_up_to_8128 = 10,           // total size above 1024 and up to 8128
++    counter_raw_above_8128 = 11            // total size above 8128
++};
++
++extern "C" {
++__declspec(dllexport) volatile __int64 TBB_malloc_proxy_counters[12] = {11};
++}
++
++static void count_event(ProxyCounter word)
++{
++    InterlockedIncrement64(&TBB_malloc_proxy_counters[word]);
++}
++
++// The C runtime heap's own entries, taken from ucrtbase.dll by the dry run before any write; never replaced
++typedef void *(*crt_malloc_base_func)(size_t);
++typedef void *(*crt_realloc_base_func)(void *, size_t);
++static crt_malloc_base_func crt_malloc_base = nullptr;
++static crt_realloc_base_func crt_realloc_base = nullptr;
++
++// tbbmalloc's size of a block, 0 when tbbmalloc does not own it; errno is left as it was
++static size_t tbb_size(void *block)
++{
++    const int saved = errno;
++    const size_t n = __TBB_malloc_safer_msize(block, nullptr);
++    if (!n)
++        errno = saved;
++    return n;
++}
++
++// The layout of an aligned block of the C runtime: the raw block's address is stored in the pointer-sized
++// word below the user pointer rounded down to pointer alignment, gap bytes keep that word aligned.
++static size_t aligned_mask(size_t alignment)
++{
++    return (alignment > sizeof(void *) ? alignment : sizeof(void *)) - 1;
++}
++
++static size_t aligned_gap(size_t offset)
++{
++    return (0 - offset) & (sizeof(void *) - 1);
++}
++
++static UINT_PTR raw_of(const void *block)
++{
++    return *(const UINT_PTR *)((((UINT_PTR)block) & ~(UINT_PTR)(sizeof(void *) - 1)) - sizeof(void *));
++}
++
++// The runtime's argument check: the handler is called after errno is set
++static bool aligned_args_valid(size_t size, size_t alignment, size_t offset)
++{
++    if (alignment && !(alignment & (alignment - 1)) && (offset == 0 || offset < size))
++        return true;
++    errno = EINVAL;
++    _invalid_parameter_noinfo();
++    return false;
++}
++
++static void *crt_aligned_offset_malloc(size_t size, size_t alignment, size_t offset)
++{
++    if (!aligned_args_valid(size, alignment, offset))
++        return nullptr;
++    const size_t mask = aligned_mask(alignment);
++    const size_t gap = aligned_gap(offset);
++    const size_t nonuser = sizeof(void *) + gap + mask;
++    const size_t total = nonuser + size;
++    if (total < size) {
++        errno = ENOMEM;
++        return nullptr;
++    }
++    void *raw = crt_malloc_base(total);
++    if (!raw)
++        return nullptr; // the runtime has set errno
++    count_event(total <= 1024 ? counter_raw_up_to_1024 : total <= 8128 ? counter_raw_up_to_8128 : counter_raw_above_8128);
++    const UINT_PTR user = ((((UINT_PTR)raw) + nonuser + offset) & ~(UINT_PTR)mask) - offset;
++    ((UINT_PTR *)(user - gap))[-1] = (UINT_PTR)raw;
++    return (void *)user;
++}
++
++static void *crt_aligned_offset_realloc(void *block, size_t size, size_t alignment, size_t offset)
++{
++    if (!block)
++        return crt_aligned_offset_malloc(size, alignment, offset);
++    if (!size) {
++        // released before the arguments are checked, as the runtime does
++        __TBB_malloc_safer__aligned_free_ucrtbase(block);
++        return nullptr;
++    }
++    if (!aligned_args_valid(size, alignment, offset))
++        return nullptr;
++    if (sizeof(void *) + aligned_gap(offset) + aligned_mask(alignment) + size < size) {
++        errno = ENOMEM;
++        return nullptr;
++    }
++    // The bytes to copy: tbbmalloc's size of its block, or what is left of the runtime's raw block
++    const size_t own = tbb_size(block);
++    size_t avail = own;
++    if (!own) {
++        const UINT_PTR raw = raw_of(block);
++        avail = orig__msize_ucrtbase((void *)raw) - ((UINT_PTR)block - raw);
++    }
++    void *fresh = crt_aligned_offset_malloc(size, alignment, offset);
++    if (!fresh)
++        return nullptr; // the block is untouched
++    memcpy(fresh, block, avail < size ? avail : size);
++    __TBB_malloc_safer__aligned_free_ucrtbase(block);
++    if (own)
++        count_event(counter_moved_to_crt);
++    return fresh;
++}
++
++static void *crt_aligned_offset_recalloc(void *block, size_t count, size_t size, size_t alignment, size_t offset)
++{
++    if (count && size > _HEAP_MAXREQ / count) {
++        errno = ENOMEM;
++        return nullptr;
++    }
++    const size_t n = count * size;
++    // The zero fill starts at the old block's size: tbbmalloc's slot, or the runtime's _aligned_msize
++    size_t start = 0;
++    if (block) {
++        const size_t own = tbb_size(block);
++        start = own ? own : orig__aligned_msize_ucrtbase(block, alignment, offset);
++    }
++    void *p = crt_aligned_offset_realloc(block, n, alignment, offset);
++    if (p && start < n)
++        memset((char *)p + start, 0, n - start);
++    return p;
++}
++
++static void *crt_recalloc(void *block, size_t count, size_t size)
++{
++    if (count && size > _HEAP_MAXREQ / count) {
++        errno = ENOMEM;
++        return nullptr;
++    }
++    const size_t n = count * size;
++    const size_t own = block ? tbb_size(block) : 0;
++    if (!own) {
++        // NULL or the runtime's block: the runtime's own steps
++        const size_t old = block ? orig__msize_ucrtbase(block) : 0;
++        void *p = crt_realloc_base(block, n);
++        if (p && old < n)
++            memset((char *)p + old, 0, n - old);
++        return p;
++    }
++    if (!n) {
++        scalable_free(block);
++        return nullptr;
++    }
++    void *p = crt_realloc_base(nullptr, n);
++    if (!p)
++        return nullptr; // the block is untouched
++    memcpy(p, block, own < n ? own : n);
++    if (own < n)
++        memset((char *)p + own, 0, n - own);
++    scalable_free(block);
++    count_event(counter_moved_to_crt);
++    return p;
++}
++
++// realloc and _aligned_realloc: a C runtime heap block stays on that heap; NULL and tbbmalloc's blocks as before
++static void *__TBB_malloc_safer_owned_realloc_ucrtbase(void *block, size_t size)
++{
++    if (block && !tbb_size(block)) {
++        count_event(counter_realloc_crt_block);
++        return crt_realloc_base(block, size);
++    }
++    return __TBB_malloc_safer_realloc_ucrtbase(block, size);
++}
++
++static void *__TBB_malloc_safer_owned__aligned_realloc_ucrtbase(void *block, size_t size, size_t alignment)
++{
++    if (block && !tbb_size(block)) {
++        count_event(counter_aligned_realloc_crt_block);
++        return crt_aligned_offset_realloc(block, size, alignment, 0);
++    }
++    return __TBB_malloc_safer__aligned_realloc_ucrtbase(block, size, alignment);
++}
++
++// The five entries: each counts its call, then runs the shared routine
++static void *ucrtbase_aligned_offset_malloc(size_t size, size_t alignment, size_t offset)
++{
++    count_event(counter_aligned_offset_malloc);
++    return crt_aligned_offset_malloc(size, alignment, offset);
++}
++
++static void *ucrtbase_aligned_offset_realloc(void *block, size_t size, size_t alignment, size_t offset)
++{
++    count_event(counter_aligned_offset_realloc);
++    return crt_aligned_offset_realloc(block, size, alignment, offset);
++}
++
++static void *ucrtbase_aligned_recalloc(void *block, size_t count, size_t size, size_t alignment)
++{
++    count_event(counter_aligned_recalloc);
++    return crt_aligned_offset_recalloc(block, count, size, alignment, 0);
++}
++
++static void *ucrtbase_aligned_offset_recalloc(void *block, size_t count, size_t size, size_t alignment, size_t offset)
++{
++    count_event(counter_aligned_offset_recalloc);
++    return crt_aligned_offset_recalloc(block, count, size, alignment, offset);
++}
++
++static void *ucrtbase_recalloc(void *block, size_t count, size_t size)
++{
++    count_event(counter_recalloc);
++    return crt_recalloc(block, count, size);
++}
++
++// Replaced in ucrtbase.dll only, without a kept original; a missing export refuses the module
++FRDATA ucrtbase_routines_to_replace[] = {
++    { "_aligned_offset_malloc", (FUNCPTR)ucrtbase_aligned_offset_malloc, FRR_FAIL },
++    { "_aligned_offset_realloc", (FUNCPTR)ucrtbase_aligned_offset_realloc, FRR_FAIL },
++    { "_aligned_recalloc", (FUNCPTR)ucrtbase_aligned_recalloc, FRR_FAIL },
++    { "_aligned_offset_recalloc", (FUNCPTR)ucrtbase_aligned_offset_recalloc, FRR_FAIL },
++    { "_recalloc", (FUNCPTR)ucrtbase_recalloc, FRR_FAIL },
++};
++
+ FRDATA cxx_routines_to_replace[] = {
+ #if _WIN64
+     { "??2@YAPEAX_K@Z", (FUNCPTR)operator_new, FRR_FAIL },
+@@ -730,6 +971,83 @@
+     return true;
+ }
+ 
++// True when addr is the entry of a function the replacement is about to write a jump into
++static bool IsEntryToReplace(HMODULE module, const void *addr, const char *const *storedFuncName)
++{
++    for (int i=0; storedFuncName[i]; i++)
++        if ((const void *)GetProcAddress(module, storedFuncName[i]) == addr)
++            return true;
++    for (size_t i = 0; i < arrayLength(c_routines_to_replace); i++)
++        if ((const void *)GetProcAddress(module, c_routines_to_replace[i]._func) == addr)
++            return true;
++    for (size_t i = 0; i < arrayLength(ucrtbase_routines_to_replace); i++)
++        if ((const void *)GetProcAddress(module, ucrtbase_routines_to_replace[i]._func) == addr)
++            return true;
++    const char *keptIfKnownFuncName[] = {"_o_free", "_free_base", 0};
++    for (int i=0; keptIfKnownFuncName[i]; i++)
++        if (IsPrologueKnownNoLog(keptIfKnownFuncName[i], known_bytecodes, module) &&
++            (const void *)GetProcAddress(module, keptIfKnownFuncName[i]) == addr)
++            return true;
++    return false;
++}
++
++// The replacements call the C runtime heap's own entry helperName: it must exist, and neither it nor the
++// target of its single near jump may be an entry that is about to be replaced.
++static bool TakeHelper(const unicode_char_t *dllName, HMODULE module, const char *helperName,
++                       const char *const *storedFuncName, FARPROC *helper)
++{
++    FARPROC entry = GetProcAddress(module, helperName);
++    if (!entry)
++        return RefuseReplacement(dllName, helperName, "helper missing");
++    void *target = RelJumpTarget((void *)entry);
++    if (IsEntryToReplace(module, (const void *)entry, storedFuncName) ||
++        (target && IsEntryToReplace(module, target, storedFuncName)))
++        return RefuseReplacement(dllName, helperName, "helper is a replaced entry");
++    *helper = entry;
++    return true;
++}
++
++// The replacements lay an aligned block out as the module's own _aligned_offset_malloc does. Before any
++// write, blocks of that routine, still the module's own, are read with the same arithmetic and then sized
++// by the module's _msize and _aligned_msize; any difference refuses the module.
++static bool AlignedLayoutIsKnown(const unicode_char_t *dllName, HMODULE module)
++{
++    typedef void *(*offset_malloc_func)(size_t, size_t, size_t);
++    typedef size_t (*msize_func)(void *);
++    typedef size_t (*aligned_msize_func)(void *, size_t, size_t);
++    typedef void (*aligned_free_func)(void *);
++
++    offset_malloc_func offsetMalloc = (offset_malloc_func)GetProcAddress(module, "_aligned_offset_malloc");
++    msize_func moduleMsize = (msize_func)GetProcAddress(module, "_msize");
++    aligned_msize_func alignedMsize = (aligned_msize_func)GetProcAddress(module, "_aligned_msize");
++    aligned_free_func alignedFree = (aligned_free_func)GetProcAddress(module, "_aligned_free");
++    if (!offsetMalloc || !moduleMsize || !alignedMsize || !alignedFree)
++        return RefuseReplacement(dllName, "_aligned_offset_malloc", "aligned probe block not allocated");
++
++    // (size, alignment, offset)
++    static const size_t probe[3][3] = { {40, 16, 0}, {100, 64, 8}, {300, 4096, 5} };
++    for (size_t i = 0; i < sizeof(probe) / sizeof(probe[0]); i++) {
++        const size_t size = probe[i][0];
++        const size_t alignment = probe[i][1];
++        const size_t offset = probe[i][2];
++        void *block = offsetMalloc(size, alignment, offset);
++        if (!block)
++            return RefuseReplacement(dllName, "_aligned_offset_malloc", "aligned probe block not allocated");
++        const UINT_PTR user = (UINT_PTR)block;
++        const UINT_PTR mask = aligned_mask(alignment);
++        const UINT_PTR nonuser = sizeof(void *) + aligned_gap(offset) + mask;
++        const UINT_PTR raw = raw_of(block);
++        // Arithmetic first, so that the sizing calls are given only a raw block found where it must be
++        bool known = raw < user && user - raw <= nonuser && user == ((raw + nonuser + offset) & ~mask) - offset;
++        if (known)
++            known = moduleMsize((void *)raw) >= nonuser + size && alignedMsize(block, alignment, offset) == size;
++        alignedFree(block);
++        if (!known)
++            return RefuseReplacement(dllName, "_aligned_offset_malloc", "aligned layout not recognized");
++    }
++    return true;
++}
++
+ // A required function that cannot be replaced after earlier ones in the same module already
+ // were leaves the process with a split allocator, which is why ReplaceFunctionWithStore aborts.
+ // This dry-runs every replacement the module is about to receive (the same functions as
+@@ -753,6 +1071,11 @@
+         if (!ProbeReplacement(dllName, module, c_routines_to_replace[i]._func, c_routines_to_replace[i]._on_error))
+             return false;
+ 
++    if (strcmp(dllName, ucrtbase_dll) == 0)
++        for (size_t i = 0; i < arrayLength(ucrtbase_routines_to_replace); i++)
++            if (!ProbeReplacement(ucrtbase_dll, module, ucrtbase_routines_to_replace[i]._func, ucrtbase_routines_to_replace[i]._on_error))
++                return false;
++
+     if (strcmp(dllName, "ucrtbase.dll") == 0) {
+         if (!ProbeReplacement(dllName, module, "_o_free", FRR_IGNORE))
+             return false;
+@@ -781,6 +1104,19 @@
+     if (!KeptMsizeAgrees(dllName, module))
+         return false;
+ 
++    if (strcmp(dllName, ucrtbase_dll) == 0) {
++        // The helpers the ucrtbase.dll routines call, then the aligned layout those routines write
++        FARPROC mallocBase = nullptr;
++        FARPROC reallocBase = nullptr;
++        if (!TakeHelper(dllName, module, "_malloc_base", storedFuncName, &mallocBase) ||
++            !TakeHelper(dllName, module, "_realloc_base", storedFuncName, &reallocBase))
++            return false;
++        crt_malloc_base = (crt_malloc_base_func)mallocBase;
++        crt_realloc_base = (crt_realloc_base_func)reallocBase;
++        if (!AlignedLayoutIsKnown(dllName, module))
++            return false;
++    }
++
+     return true;
+ }
+ 
+@@ -822,6 +1158,15 @@
+     abort();
+ }
+ 
++// False for a module the dry run refused (SkipReplacement) or that is not in modules_to_replace
++static bool ModuleTakesReplacement(const char *name)
++{
++    for (size_t i = 0; i < arrayLength(modules_to_replace); i++)
++        if (!strcmp(modules_to_replace[i].name, name))
++            return modules_to_replace[i].doFuncReplacement;
++    return false;
++}
++
+ void doMallocReplacement()
+ {
+     // Replace functions and keep backup of original code (separate for each runtime)
+@@ -865,6 +1210,12 @@
+             ReplaceFunctionWithStore( modules_to_replace[j].name, cxx_routines_to_replace[i]._func, cxx_routines_to_replace[i]._fptr, nullptr, nullptr,  cxx_routines_to_replace[i]._on_error );
+         }
+     }
++
++    // The ucrtbase.dll routines call its kept _msize and _aligned_msize, stored above; they are written only
++    // when the dry run accepted ucrtbase.dll
++    if (ModuleTakesReplacement(ucrtbase_dll))
++        for (size_t i = 0; i < arrayLength(ucrtbase_routines_to_replace); i++)
++            ReplaceFunctionWithStore( ucrtbase_dll, ucrtbase_routines_to_replace[i]._func, ucrtbase_routines_to_replace[i]._fptr, nullptr, nullptr,  ucrtbase_routines_to_replace[i]._on_error );
+ }
+ 
+ // Runs the replacement once. Returns 1 when ucrtbase.dll received it, 0 when it was skipped

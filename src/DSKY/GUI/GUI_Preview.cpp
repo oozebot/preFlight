@@ -8,6 +8,7 @@
 //#include "stdlib.h"
 #include "luminary/core/Prelude.hpp"
 #include "luminary/layer/model/Layer.hpp"
+#include "luminary/platform/concurrency/Thread.hpp"
 #include "GUI_Preview.hpp"
 #include "GUI_App.hpp"
 #include "GUI.hpp"
@@ -90,7 +91,8 @@ static void release_preview_data_async(GCodeProcessorResult &result)
     result.lines_ends.shrink_to_fit();
     try
     {
-        std::thread(
+        start_thread(
+            "pf_preview_free",
             [moves = std::move(moves), lines_ends = std::move(lines_ends)]() mutable
             {
                 const auto free_start = std::chrono::steady_clock::now();
@@ -346,6 +348,7 @@ bool Preview::init(wxWindow *parent, Bed3D &bed, Model *model)
     // The layers slider column is on the right unless the legacy layout moves it to the left.
     m_canvas->set_right_margin_fn(
         [this]() { return wxGetApp().legacy_prepare_layout() ? 0.0f : get_layers_slider_width(true); });
+    m_canvas->set_moves_slider_rect_fn([this](const GLCanvas3D &canvas) { return get_moves_slider_rect(canvas); });
     m_canvas->allow_multisample(OpenGLManager::can_multisample());
     m_canvas->set_config(m_config);
     m_canvas->set_model(model);
@@ -418,13 +421,35 @@ void Preview::load_print(bool keep_z_range)
     Layout();
 }
 
+void Preview::hold_layers()
+{
+    // The slider shows no layers while a reslice runs; a hold taken before it started stays.
+    if (!m_layers_slider->IsShown() || m_layers_slider->GetMaxPos() == 0)
+        return;
+    LayerHold hold;
+    hold.low_at_min = m_layers_slider->IsLowerAtMin();
+    hold.high_at_max = m_layers_slider->IsHigherAtMax();
+    if (!hold.low_at_min)
+        hold.z_low = m_layers_slider->GetValueAtPos(m_layers_slider->GetLowerPos() - 1);
+    if (!hold.high_at_max)
+    {
+        const int pos_high = m_layers_slider->GetHigherPos();
+        hold.z_high = pos_high == 0 ? -1. : m_layers_slider->GetValueAtPos(pos_high - 1);
+    }
+    m_layer_hold = hold;
+    m_show_full_object = false;
+}
+
+void Preview::release_layers()
+{
+    m_layer_hold.reset();
+    m_show_full_object = true;
+}
+
 void Preview::reload_print()
 {
     if (!IsShown())
         return;
-
-    // Remember current layer position so we can restore it after reslice
-    m_last_layer_pos = m_layers_slider->GetHigherPos();
 
     m_loaded = false;
     load_print();
@@ -469,6 +494,19 @@ float Preview::get_moves_slider_height() const
     if (!s_multiple_beds.is_autoslicing() && m_moves_slider && m_moves_slider->IsShown())
         return m_moves_slider->GetHeight();
     return 0.0f;
+}
+
+std::optional<ViewButton::SliderRect> Preview::get_moves_slider_rect(const GLCanvas3D &canvas) const
+{
+    if (s_multiple_beds.is_autoslicing() || !m_moves_slider || !m_moves_slider->IsShown())
+        return std::nullopt;
+    // The place render_sliders() gives the slider, worked out here because the sliders are drawn later in the frame
+    const Size cnv_size = canvas.get_canvas_size();
+    ImVec2 pos;
+    ImVec2 size;
+    m_moves_slider->get_layout(cnv_size.get_width() - static_cast<int>(canvas.get_right_inset()), cnv_size.get_height(),
+                               cnv_size.get_scale_factor(), canvas.get_left_inset(), pos, size);
+    return ViewButton::SliderRect{pos.x, pos.x + size.x, pos.y};
 }
 
 float Preview::get_layers_slider_width(bool disregard_visibility) const
@@ -540,12 +578,15 @@ void Preview::create_sliders()
                          wxGetApp().app_config->get_bool("show_ruler_bg_in_dbl_slider");
     m_layers_slider->show_ruler(show_ruler, show_ruler_bg);
 
+    // Sequential as the scene's print is: the plater's answer, or the preset's while the plater is being built
+    const Plater *plater = wxGetApp().plater();
     m_layers_slider->SetDrawMode(
-        wxGetApp().preset_bundle->prints.get_edited_preset().config.opt_bool("complete_objects"));
+        plater != nullptr ? plater->scene_complete_objects()
+                          : wxGetApp().preset_bundle->prints.get_edited_preset().config.opt_bool("complete_objects"));
 
     m_layers_slider->set_callback_on_thumb_move([this]() -> void { Preview::on_layers_slider_scroll_changed(); });
 
-    m_layers_slider->set_callback_on_change_app_config([this](const std::string &key, const std::string &val) -> void
+    m_layers_slider->set_callback_on_change_app_config([](const std::string &key, const std::string &val) -> void
                                                        { wxGetApp().app_config->set(key, val); });
 
     if (wxGetApp().is_editor())
@@ -554,7 +595,16 @@ void Preview::create_sliders()
             [this]() -> void
             {
                 Model &model = wxGetApp().plater()->model();
-                model.custom_gcode_per_print_z() = m_layers_slider->GetTicksValues();
+                // Ticks that differ from the model's are refused while a calibration test is open, and the slider
+                // shows the model's again; equal ones, as a load hands them, go on as before
+                const CustomGCode::Info ticks = m_layers_slider->GetTicksValues();
+                if (ticks != model.custom_gcode_per_print_z() &&
+                    wxGetApp().plater()->calibration_refuses("slider_ticks"))
+                {
+                    m_layers_slider->SetTicksValues(model.custom_gcode_per_print_z());
+                    return;
+                }
+                model.custom_gcode_per_print_z() = ticks;
                 m_schedule_background_process();
 
                 m_keep_current_preview_type = false;
@@ -698,6 +748,18 @@ void Preview::create_sliders()
     m_moves_slider->Hide();
 }
 
+// The index of the layer nearest z in a sorted, non-empty vector; a tie goes to the lower layer.
+static int nearest_layer_idx(const std::vector<double> &zs, const double z)
+{
+    const auto it_h = std::lower_bound(zs.begin(), zs.end(), z);
+    if (it_h == zs.begin())
+        return 0;
+    if (it_h == zs.end())
+        return int(zs.size() - 1);
+    const auto it_l = std::prev(it_h);
+    return int((*it_h - z < z - *it_l) ? it_h - zs.begin() : it_l - zs.begin());
+}
+
 // Find an index of a value in a sorted vector, which is in <z-eps, z+eps>.
 // Returns -1 if there is no such member.
 static int find_close_layer_idx(const std::vector<double> &zs, double &z, double eps)
@@ -751,16 +813,19 @@ void Preview::check_layers_slider_values(std::vector<CustomGCode::Item> &ticks_f
 
 void Preview::update_layers_slider(const std::vector<double> &layers_z, bool keep_z_range)
 {
-    // Save the initial slider span.
-    double z_low = m_layers_slider->GetLowerValue();
-    double z_high = m_layers_slider->GetHigherValue();
+    // Save the initial slider span. Position N shows the layers up to the slider value N-1 and
+    // position 0 the empty bed, so the top position is the slider's value count.
+    const int pos_low = m_layers_slider->GetLowerPos();
+    const int pos_high = m_layers_slider->GetHigherPos();
+    double z_low = m_layers_slider->GetValueAtPos(pos_low - 1);
+    double z_high = m_layers_slider->GetValueAtPos(pos_high - 1);
     bool was_empty = m_layers_slider->GetMaxPos() == 0;
 
     bool force_sliders_full_range = was_empty;
     if (!keep_z_range)
     {
-        bool span_changed = layers_z.empty() || std::abs(layers_z.back() - m_layers_slider->GetMaxValue()) >
-                                                    CustomGCode::epsilon() /*1e-6*/;
+        const double z_top = m_layers_slider->GetValueAtPos(m_layers_slider->GetMaxPos() - 1);
+        bool span_changed = layers_z.empty() || std::abs(layers_z.back() - z_top) > CustomGCode::epsilon() /*1e-6*/;
         force_sliders_full_range |= span_changed;
     }
     bool snap_to_min = force_sliders_full_range || m_layers_slider->IsLowerAtMin();
@@ -796,29 +861,44 @@ void Preview::update_layers_slider(const std::vector<double> &layers_z, bool kee
     int idx_high = m_layers_slider->GetMaxPos();
     if (!layers_z.empty())
     {
-        if (!snap_to_min)
+        if (m_layer_hold)
         {
-            int idx_new = find_close_layer_idx(layers_z, z_low, CustomGCode::epsilon() /*1e-6*/);
-            if (idx_new != -1)
-                idx_low = idx_new;
+            // A reslice started from the Preview: each thumb goes to the layer nearest the height it showed,
+            // and a thumb at its end stays there, so a taller or shorter print still shows whole.
+            if (!m_layer_hold->low_at_min)
+                idx_low = nearest_layer_idx(layers_z, m_layer_hold->z_low) + 1;
+            if (!m_layer_hold->high_at_max)
+                idx_high = m_layer_hold->z_high < 0. ? 0 : nearest_layer_idx(layers_z, m_layer_hold->z_high) + 1;
+            idx_low = std::min(idx_low, idx_high);
         }
-        if (!snap_to_max)
+        else if (!m_show_full_object)
         {
-            int idx_new = find_close_layer_idx(layers_z, z_high, CustomGCode::epsilon() /*1e-6*/);
-            if (idx_new != -1)
-                idx_high = idx_new;
+            // The same layers shown again keep the thumbs. Layer i is shown at position i + 1. A lower thumb
+            // that does not snap is above position 0, so z_low is a layer height.
+            if (!snap_to_min)
+            {
+                int idx_new = find_close_layer_idx(layers_z, z_low, CustomGCode::epsilon() /*1e-6*/);
+                if (idx_new != -1)
+                    idx_low = idx_new + 1;
+            }
+            if (!snap_to_max)
+            {
+                // A higher thumb on the empty bed stays there.
+                if (pos_high == 0)
+                    idx_high = 0;
+                else if (int idx_new = find_close_layer_idx(layers_z, z_high, CustomGCode::epsilon() /*1e-6*/);
+                         idx_new != -1)
+                    idx_high = idx_new + 1;
+            }
         }
-    }
-    // Restore layer position after reslice (clamped to new layer count)
-    if (m_last_layer_pos > 0)
-    {
-        idx_high = std::min(m_last_layer_pos, m_layers_slider->GetMaxPos());
-        m_last_layer_pos = -1;
+        m_layer_hold.reset();
+        m_show_full_object = false;
     }
     m_layers_slider->SetSelectionSpan(idx_low, idx_high);
     m_layers_slider->SetTicksValues(ticks_info_from_model);
 
-    bool sequential_print = wxGetApp().preset_bundle->prints.get_edited_preset().config.opt_bool("complete_objects");
+    // Sequential as the scene's print is: with a calibration test open, its print's value
+    bool sequential_print = wxGetApp().plater()->scene_complete_objects();
     m_layers_slider->SetDrawMode(sequential_print);
     m_layers_slider->SetLayersTimes(m_canvas->get_gcode_layers_times_cache(),
                                     active_gcode_result()->print_statistics.modes.front().time);

@@ -238,6 +238,9 @@ namespace libvgcode
     "    // Its shadow lookup is taken off the bead surface: from the centre line, pushed out along the\n"            \
     "    // wall's normal on the side the camera sees by half the bead width plus a margin, the wall's\n"             \
     "    // slope from the offset to the bead above. That normal also gives the wall's key light share.\n"            \
+    "    // With another wall beside the bead on that side, the point would lie inside it and the bead would be\n"    \
+    "    // drawn in shadow: the point is then kept at least past that wall's top, or its bottom for a camera\n"      \
+    "    // below. It still lies under whatever covers the two beads.\n"                                              \
     "    vec3 sh_pos = pos;\n"                                                                                        \
     "    vec3 sh_eye_n = seg_eye_normal;\n"                                                                           \
     "    if (!is_cap && abs(dot(line_dir, UP)) <= 0.1 && (pf_flags_of(id) & 1) != 0) {\n"                             \
@@ -245,6 +248,10 @@ namespace libvgcode
     "      vec3 sh_n = normalize(cross(line_dir, sh_up));\n"                                                          \
     "      if (dot(sh_n, view_right_sign * line_right_dir) < 0.0) sh_n = -sh_n;\n"                                    \
     "      sh_pos = endpoint_pos + sh_n * (0.5 * height_width_angle.y + shadow_offset_margin);\n"                     \
+    "      if ((pf_flags_of(id_b) & (view_right_sign > 0.0 ? 4 : 8)) != 0) {\n"                                       \
+    "        float clear_z = endpoint_pos.z + view_top_sign * (0.5 * height_width_angle.x + shadow_offset_margin);\n" \
+    "        sh_pos.z = view_top_sign > 0.0 ? max(sh_pos.z, clear_z) : min(sh_pos.z, clear_z);\n"                     \
+    "      }\n"                                                                                                       \
     "      sh_eye_n = (view_matrix * vec4(sh_n, 0.0)).xyz;\n"                                                         \
     "    }\n"                                                                                                         \
     "    shadow_coord = shadow_vp * vec4(sh_pos, 1.0);\n"                                                             \
@@ -293,11 +300,11 @@ namespace libvgcode
     "  fragment_color = vec4(rgb, 1.0);\n"                                                             \
     "}\n"
 
-static const char *Segments_Vertex_Shader =
+static const char *const Segments_Vertex_Shader =
     VGCODE_GLSL_VERSION VGCODE_SEGMENTS_VS_DECLS VGCODE_SEGMENTS_VISIBLE_VS_DECLS VGCODE_SEGMENTS_VS_BODY
         VGCODE_SEGMENTS_VISIBLE_VS_COLOR VGCODE_SEGMENTS_VISIBLE_VS_SHADOW VGCODE_SEGMENTS_VISIBLE_VS_END;
 
-static const char *Segments_Fragment_Shader = VGCODE_GLSL_VERSION VGCODE_SEGMENTS_VISIBLE_FS_INPUTS
+static const char *const Segments_Fragment_Shader = VGCODE_GLSL_VERSION VGCODE_SEGMENTS_VISIBLE_FS_INPUTS
     VGCODE_SEGMENTS_VISIBLE_FS_BEGIN VGCODE_SEGMENTS_VISIBLE_FS_END;
 
 // Visible segments program with the toolpath prefilter. Wall beads are shaded with the box average, across the line,
@@ -305,7 +312,7 @@ static const char *Segments_Fragment_Shader = VGCODE_GLSL_VERSION VGCODE_SEGMENT
 // near level for every wall bead, and up to steep views from above for beads whose two ends both found a wall
 // neighbour one layer up or down at load. The viewer draws with it only in frames where some visible toolpath can be
 // seen in that range; its vertex and fragment shaders are the plain program's plus the prefilter statements.
-static const char *Segments_PF_Vertex_Shader =
+static const char *const Segments_PF_Vertex_Shader =
     VGCODE_GLSL_VERSION VGCODE_SEGMENTS_VS_DECLS VGCODE_SEGMENTS_VISIBLE_VS_DECLS
     "uniform vec2 pf_viewport_px;\n"
     "uniform float pf_width;\n"
@@ -378,18 +385,22 @@ static const char *Segments_PF_Vertex_Shader =
     "      bool cam_above = camera_position.z >= endpoint_pos.z;\n"
     "      float bead_top = endpoint_pos.z + 0.5 * height_width_angle.x;\n"
     "      bool covered = cam_above ? bead_top < pf_top_z - 0.25 * height_width_angle.x : bead_top > pf_bottom_z + 0.25 * height_width_angle.x;\n"
-    "      vec3 stp = height_width_angle.x * UP + (found ? pf_offset_of(id) : vec3(0.0));\n"
+    "      // A segment whose bead above or below does not continue its surface (flag 16 on its end vertex) is\n"
+    "      // no layer of a stacked wall, and a profile repeated at the step to that bead draws thin dark lines\n"
+    "      // along it. Its strength is set from the plain layer step and its own profile is averaged alone.\n"
+    "      bool alone = (pf_flags_of(id_b) & 16) != 0;\n"
+    "      vec3 stp = height_width_angle.x * UP + ((found && !alone) ? pf_offset_of(id) : vec3(0.0));\n"
     "      if (!cam_above) stp = -stp;\n"
     "      vec3 cs = pf_px(endpoint_pos + stp);\n"
     "      float s = (covered && cs.z > 0.0) ? dot(cs.xy - c0.xy, nn) : 1e6;\n"
     "      pf_tf = vec4(vec3(ta, tm, tb) * c0.z, dot(cv.xy - c0.xy, nn) * cv.z);\n"
-    "      pf_ls = vec4(la, lm, lb, s * c0.z);\n"
+    "      pf_ls = vec4(la, lm, lb, (alone ? 1e6 : s) * c0.z);\n"
     "      // Strength fades out with the view elevation of the bead and with the on-screen layer pitch.\n"
     "      pf_bf.w = fade * (1.0 - smoothstep(pf_fade_pitch.x, pf_fade_pitch.y, abs(s)));\n"
     "    }\n"
     "  }\n" VGCODE_SEGMENTS_VISIBLE_VS_END;
 
-static const char *Segments_PF_Fragment_Shader = VGCODE_GLSL_VERSION VGCODE_SEGMENTS_VISIBLE_FS_INPUTS
+static const char *const Segments_PF_Fragment_Shader = VGCODE_GLSL_VERSION VGCODE_SEGMENTS_VISIBLE_FS_INPUTS
     "uniform float pf_width;\n"
     "in vec4 pf_tf;\n"
     "in vec4 pf_ls;\n"
@@ -414,8 +425,8 @@ static const char *Segments_PF_Fragment_Shader = VGCODE_GLSL_VERSION VGCODE_SEGM
     "    if (t.x > t.y) { t.xy = t.yx; l.xy = l.yx; }\n"
     "    vec3 band = vec3(t.x, t.z, 1e6);\n"
     "    // A covered bead's span repeats at its step. An uncovered bead's step of 1e6 px fades its strength to 0, so it\n"
-    "    // is not filtered; between a covered and an uncovered end the interpolated step can still pass 1e5 px, and the\n"
-    "    // bead is then averaged alone.\n"
+    "    // is not filtered. A step of 1e5 px or more with some strength (an unmatched bead, or one between a covered\n"
+    "    // and an uncovered end) averages the bead alone.\n"
     "    if (abs(s) < 1e5) {\n"
     "      float v0 = s >= 0.0 ? t.x : max(t.x, t.z + s);\n"
     "      float v1 = s >= 0.0 ? min(t.z, t.x + s) : t.z;\n"
@@ -441,11 +452,11 @@ static const char *Segments_PF_Fragment_Shader = VGCODE_GLSL_VERSION VGCODE_SEGM
 // Scene-pass G-buffer variant: the eye-space normal encoded to [0, 1]; depth comes from the target's depth
 // attachment. Alpha marks geometry (the target clears to 0): toolpath pixels are marked 2/3 so SSAO can tell them
 // from meshes and the bed, which write 1; a >= 0.5 still tests for geometry, and RGB10_A2 stores 2/3 exactly.
-static const char *Segments_GBuffer_Vertex_Shader = VGCODE_GLSL_VERSION VGCODE_SEGMENTS_VS_DECLS
+static const char *const Segments_GBuffer_Vertex_Shader = VGCODE_GLSL_VERSION VGCODE_SEGMENTS_VS_DECLS
     "out vec3 gbuf_eye_normal;\n" VGCODE_SEGMENTS_VS_BODY "  gbuf_eye_normal = seg_eye_normal;\n"
     "}\n";
 
-static const char *Segments_GBuffer_Fragment_Shader = VGCODE_GLSL_VERSION
+static const char *const Segments_GBuffer_Fragment_Shader = VGCODE_GLSL_VERSION
     "in vec3 gbuf_eye_normal;\n"
     "out vec4 fragment_color;\n"
     "void main() {\n"
@@ -454,34 +465,35 @@ static const char *Segments_GBuffer_Fragment_Shader = VGCODE_GLSL_VERSION
 
 // Shadow map pass: depth only. The imposter geometry and clip distance of the visible program, no colour, lighting,
 // shadow or prefilter work; the shadow target has no colour attachment.
-static const char *Segments_Depth_Vertex_Shader = VGCODE_GLSL_VERSION VGCODE_SEGMENTS_VS_DECLS VGCODE_SEGMENTS_VS_BODY
-    "}\n";
+static const char *const Segments_Depth_Vertex_Shader =
+    VGCODE_GLSL_VERSION VGCODE_SEGMENTS_VS_DECLS VGCODE_SEGMENTS_VS_BODY "}\n";
 
-static const char *Segments_Depth_Fragment_Shader = VGCODE_GLSL_VERSION "void main() {\n"
-                                                                        "}\n";
+static const char *const Segments_Depth_Fragment_Shader = VGCODE_GLSL_VERSION "void main() {\n"
+                                                                              "}\n";
 
 // Visibility probe: the depth-only geometry writing each fragment's id (read per drawn instance from
 // instance_id_tex) plus one (0 is the target's clear value, no segment) to an unsigned integer target.
-static const char *Segments_Id_Vertex_Shader = VGCODE_GLSL_VERSION VGCODE_SEGMENTS_VS_DECLS
+static const char *const Segments_Id_Vertex_Shader = VGCODE_GLSL_VERSION VGCODE_SEGMENTS_VS_DECLS
     "uniform usamplerBuffer instance_id_tex;\n"
     "flat out uint seg_id;\n" VGCODE_SEGMENTS_VS_BODY "  seg_id = texelFetch(instance_id_tex, gl_InstanceID).r;\n"
     "}\n";
 
-static const char *Segments_Id_Fragment_Shader = VGCODE_GLSL_VERSION "flat in uint seg_id;\n"
-                                                                     "out uint fragment_id;\n"
-                                                                     "void main() {\n"
-                                                                     "  fragment_id = seg_id + 1u;\n"
-                                                                     "}\n";
+static const char *const Segments_Id_Fragment_Shader = VGCODE_GLSL_VERSION "flat in uint seg_id;\n"
+                                                                           "out uint fragment_id;\n"
+                                                                           "void main() {\n"
+                                                                           "  fragment_id = seg_id + 1u;\n"
+                                                                           "}\n";
 
 // Occlusion culling: the fullscreen triangle of the depth pyramid's passes and of the depth merge, its corners in
 // attribute 0
-static const char *Occlusion_Fullscreen_Vertex_Shader = VGCODE_GLSL_VERSION "in vec2 corner;\n"
-                                                                            "void main() {\n"
-                                                                            "  gl_Position = vec4(corner, 0.0, 1.0);\n"
-                                                                            "}\n";
+static const char *const Occlusion_Fullscreen_Vertex_Shader = VGCODE_GLSL_VERSION
+    "in vec2 corner;\n"
+    "void main() {\n"
+    "  gl_Position = vec4(corner, 0.0, 1.0);\n"
+    "}\n";
 
 // Occlusion culling: level 0 of the depth pyramid, each texel the depth target's
-static const char *Occlusion_Copy_Fragment_Shader = VGCODE_GLSL_VERSION
+static const char *const Occlusion_Copy_Fragment_Shader = VGCODE_GLSL_VERSION
     "uniform sampler2D depth_tex;\n"
     "out vec4 result;\n"
     "void main() {\n"
@@ -492,7 +504,7 @@ static const char *Occlusion_Copy_Fragment_Shader = VGCODE_GLSL_VERSION
 // select (lod 0 reads it). Each texel holds the largest of the source texels in columns 2x and 2x + 1, through the
 // source's last column for the last column, and in rows 2y and 2y + 1, through the source's last row for the last row;
 // a first index past the source is clamped to its last (build_depth_pyramid's rule).
-static const char *Occlusion_Reduce_Fragment_Shader = VGCODE_GLSL_VERSION
+static const char *const Occlusion_Reduce_Fragment_Shader = VGCODE_GLSL_VERSION
     "uniform sampler2D source_tex;\n"
     "uniform ivec2 source_size;\n"
     "uniform ivec2 target_size;\n"
@@ -522,7 +534,7 @@ static const char *Occlusion_Reduce_Fragment_Shader = VGCODE_GLSL_VERSION
 // each only when its byte at chunk_flag_offset + i in flags_tex (it holds an enabled sub-cell) is set; stage 1 the
 // sub-cell boxes, each only when its own flag and its chunk's result are set. A box at the largest float on an axis,
 // or NaN, is unbounded and passes.
-static const char *Occlusion_Test_Vertex_Shader = VGCODE_GLSL_VERSION
+static const char *const Occlusion_Test_Vertex_Shader = VGCODE_GLSL_VERSION
     "uniform mat4 view_proj;\n"
     "uniform vec2 viewport_size;\n"
     "uniform ivec2 viewport_texels;\n"
@@ -713,22 +725,22 @@ static const char *Occlusion_Test_Vertex_Shader = VGCODE_GLSL_VERSION
     "  gl_PointSize = 1.0;\n"
     "}\n";
 
-static const char *Occlusion_Test_Fragment_Shader = VGCODE_GLSL_VERSION "flat in float visible;\n"
-                                                                        "out vec4 result;\n"
-                                                                        "void main() {\n"
-                                                                        "  result = vec4(visible);\n"
-                                                                        "}\n";
+static const char *const Occlusion_Test_Fragment_Shader = VGCODE_GLSL_VERSION "flat in float visible;\n"
+                                                                              "out vec4 result;\n"
+                                                                              "void main() {\n"
+                                                                              "  result = vec4(visible);\n"
+                                                                              "}\n";
 
 // Occlusion culling: the depth target's value as the fragment's depth, for the caller's depth-only target; the target
 // texel is the fragment's position within the caller's viewport (its lower left corner at viewport_origin)
-static const char *Occlusion_Merge_Fragment_Shader = VGCODE_GLSL_VERSION
+static const char *const Occlusion_Merge_Fragment_Shader = VGCODE_GLSL_VERSION
     "uniform sampler2D depth_tex;\n"
     "uniform ivec2 viewport_origin;\n"
     "void main() {\n"
     "  gl_FragDepth = texelFetch(depth_tex, ivec2(gl_FragCoord.xy) - viewport_origin, 0).r;\n"
     "}\n";
 
-static const char *Options_Vertex_Shader = VGCODE_GLSL_VERSION
+static const char *const Options_Vertex_Shader = VGCODE_GLSL_VERSION
     "const vec3  light_top_dir = vec3(-0.4574957, 0.4574957, 0.7624929);\n"
     "const float light_top_diffuse = 0.6 * 0.8;\n"
     "const float light_top_specular = 0.6 * 0.125;\n"
@@ -781,14 +793,14 @@ static const char *Options_Vertex_Shader = VGCODE_GLSL_VERSION
     "  gl_Position = projection_matrix * vec4(eye_position, 1.0);\n"
     "}\n";
 
-static const char *Options_Fragment_Shader = VGCODE_GLSL_VERSION "in vec3 color;\n"
-                                                                 "out vec4 fragment_color;\n"
-                                                                 "void main() {\n"
-                                                                 "  fragment_color = vec4(color, 1.0);\n"
-                                                                 "}\n";
+static const char *const Options_Fragment_Shader = VGCODE_GLSL_VERSION "in vec3 color;\n"
+                                                                       "out vec4 fragment_color;\n"
+                                                                       "void main() {\n"
+                                                                       "  fragment_color = vec4(color, 1.0);\n"
+                                                                       "}\n";
 
 #if VGCODE_ENABLE_COG_AND_TOOL_MARKERS
-static const char *Cog_Marker_Vertex_Shader = VGCODE_GLSL_VERSION
+static const char *const Cog_Marker_Vertex_Shader = VGCODE_GLSL_VERSION
     "const vec3  light_top_dir = vec3(-0.4574957, 0.4574957, 0.7624929);\n"
     "const float light_top_diffuse = 0.6 * 0.8;\n"
     "const float light_top_specular = 0.6 * 0.125;\n"
@@ -819,7 +831,7 @@ static const char *Cog_Marker_Vertex_Shader = VGCODE_GLSL_VERSION
     "  gl_Position = projection_matrix * vec4(eye_position, 1.0);\n"
     "}\n";
 
-static const char *Cog_Marker_Fragment_Shader = VGCODE_GLSL_VERSION
+static const char *const Cog_Marker_Fragment_Shader = VGCODE_GLSL_VERSION
     "const vec3 BLACK = vec3(0.05);\n"
     "const vec3 WHITE = vec3(0.95);\n"
     "uniform vec3 world_center_position;\n"
@@ -833,7 +845,7 @@ static const char *Cog_Marker_Fragment_Shader = VGCODE_GLSL_VERSION
     "  out_color = intensity * vec4(color, 1.0);\n"
     "}\n";
 
-static const char *Tool_Marker_Vertex_Shader = VGCODE_GLSL_VERSION
+static const char *const Tool_Marker_Vertex_Shader = VGCODE_GLSL_VERSION
     "const vec3  light_top_dir = vec3(-0.4574957, 0.4574957, 0.7624929);\n"
     "const float light_top_diffuse = 0.6 * 0.8;\n"
     "const float light_top_specular = 0.6 * 0.125;\n"
@@ -865,11 +877,11 @@ static const char *Tool_Marker_Vertex_Shader = VGCODE_GLSL_VERSION
     "  gl_Position = projection_matrix * vec4(eye_position, 1.0);\n"
     "}\n";
 
-static const char *Tool_Marker_Fragment_Shader = VGCODE_GLSL_VERSION "in vec4 color;\n"
-                                                                     "out vec4 fragment_color;\n"
-                                                                     "void main() {\n"
-                                                                     "  fragment_color = color;\n"
-                                                                     "}\n";
+static const char *const Tool_Marker_Fragment_Shader = VGCODE_GLSL_VERSION "in vec4 color;\n"
+                                                                           "out vec4 fragment_color;\n"
+                                                                           "void main() {\n"
+                                                                           "  fragment_color = color;\n"
+                                                                           "}\n";
 #endif // VGCODE_ENABLE_COG_AND_TOOL_MARKERS
 
 } // namespace libvgcode

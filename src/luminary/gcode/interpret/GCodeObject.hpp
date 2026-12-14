@@ -72,6 +72,17 @@ public:
     }
 
     const std::string &text_buffer() const { return m_text_buffer; }
+
+    // Writes bytes over the text from pos on, the text's size unchanged. False, with nothing written, where they do
+    // not fit inside the text.
+    bool overwrite(size_t pos, std::string_view bytes)
+    {
+        if (pos > m_text_buffer.size() || bytes.size() > m_text_buffer.size() - pos)
+            return false;
+        m_text_buffer.replace(pos, bytes.size(), bytes.data(), bytes.size());
+        return true;
+    }
+
     const std::vector<GCodeObjectLine> &lines() const { return m_lines; }
     std::vector<GCodeObjectLine> &lines() { return m_lines; }
 

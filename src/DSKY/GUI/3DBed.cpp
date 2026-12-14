@@ -260,7 +260,7 @@ void Bed3D::render(GLCanvas3D &canvas, const Transform3d &view_matrix, const Tra
 
         for (int i : beds_to_render)
         {
-            if (i + 1 >= m_digits_models.size())
+            if (size_t(i + 1) >= m_digits_models.size())
                 break;
 
             double size_x = std::max(10., std::min(bb.size().x(), bb.size().y()) * 0.11);
@@ -441,7 +441,6 @@ void Bed3D::init_gridlines()
     {
         Vec3f start(unscale<float>(l.a.x()), unscale<float>(l.a.y()), GROUND_Z);
         Vec3f end(unscale<float>(l.b.x()), unscale<float>(l.b.y()), GROUND_Z);
-        float distance = (end - start).norm();
 
         // Use coordinates relative to bed minimum so pattern is independent of origin setting
         bool is_vertical = std::abs(start.x() - end.x()) < 0.01f;

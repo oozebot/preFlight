@@ -69,12 +69,7 @@ bool GLGizmoColorMixing::on_init()
     // Color-coded direction hints
     m_desc["paint_caption"] = _u8L("Left mouse button") + ": ";
     m_desc["paint_action"] = _u8L("Paint color");
-    m_desc["erase_caption"] =
-#ifdef __APPLE__
-        _u8L("Cmd + Left mouse button") + ": ";
-#else
-        _u8L("Ctrl + Left mouse button") + ": ";
-#endif
+    m_desc["erase_caption"] = _u8L("Shift + Left mouse button") + ": ";
     m_desc["erase_action"] = _u8L("Remove color");
     m_desc["alt_caption"] = _u8L("Alt + Mouse wheel") + ": ";
     m_desc["alt_brush"] = _u8L("Change brush size");
@@ -365,8 +360,8 @@ void GLGizmoColorMixing::update_model_object() const
             m_parent.get_notification_manager()->push_notification(
                 _u8L("Color mixing painted. Blends look best on near-vertical walls. Top surfaces, "
                      "steep overhangs, and the base layers may show a single filament rather than the "
-                     "blended target. Base layer behavior is configurable in Print Settings -> Layer "
-                     "height."));
+                     "blended target. The base layers are set by Color mixing base layers and Color mixing "
+                     "base filament in Print Settings > Layers and perimeters."));
             m_parent.app_config()->set("color_mixing_warning_shown", "1");
         }
     }
@@ -490,7 +485,7 @@ void GLGizmoColorMixing::on_render_input_window(float x, float y, float bottom_l
     // --- Color-coded direction hints ---
     {
         float caption_max = 0.f;
-        for (const std::string &t : {"paint", "erase", "pick", "alt"})
+        for (const std::string t : {"paint", "erase", "pick", "alt"})
             caption_max = std::max(caption_max, ImGuiPureWrap::calc_text_size(m_desc[t + "_caption"]).x);
         caption_max += m_imgui->scaled(1.f);
 

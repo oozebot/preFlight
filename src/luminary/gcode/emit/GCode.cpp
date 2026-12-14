@@ -30,6 +30,11 @@
 #include "GCode.hpp"
 #include "luminary/core/diagnostics/DebugCounters.hpp"
 #include "luminary/gcode/interpret/GCodeObject.hpp"
+// The realised-value check of a calibration test, the refusal it throws, and the test's two comment lines.
+#include "luminary/calibration/Calibration.hpp"
+#include "luminary/calibration/CalibrationCodes.hpp"
+#include "luminary/calibration/CalibrationRuns.hpp"
+#include "luminary/calibration/CalibrationSeamLine.hpp"
 
 #ifdef _WIN32
 #include <malloc.h> // For _heapmin()
@@ -38,7 +43,10 @@
 #include "luminary/toolpath/extrusion/ExtrusionEntity.hpp"
 #include "luminary/geometry/hull/ConvexHull.hpp"
 #include "LabelObjects.hpp"
+#include "OverhangRoles.hpp"
 #include "PrintExtents.hpp"
+#include "SeamGap.hpp"
+#include "SpeedLimits.hpp"
 #include "luminary/config/thumbnails/Thumbnails.hpp"
 #include "luminary/layer/wipe_tower/WipeTower.hpp"
 #include "luminary/gcode/wipe_tower/WipeTowerIntegration.hpp"
@@ -48,6 +56,7 @@
 #include "luminary/geometry/contours/Polygon.hpp"
 
 #include "luminary/config/catalog/PrintConfig.hpp"
+#include "luminary/config/catalog/MachineLimits.hpp"
 #include "luminary/toolpath/ordering/ShortestPath.hpp"
 #include "luminary/toolpath/travel/TravelOptimization.hpp"
 #include "luminary/layer/print/Print.hpp"
@@ -69,7 +78,6 @@
 #include <list>      // std::list, which the precompiled header had been supplying
 #include <math.h>
 #include <optional>
-#include <set>
 #include <string>
 #include <string_view>
 
@@ -148,25 +156,145 @@ static bool custom_gcode_changes_tool(const std::string &custom_gcode, const std
     return ok;
 }
 
+bool ooze_prevention_cools_tool(const ConfigOptionIntsNullable &idle_temperature, const int standby_temperature_delta,
+                                const unsigned int tool)
+{
+    return !idle_temperature.is_nil(tool) || standby_temperature_delta != 0;
+}
+
+std::vector<unsigned int> sequential_ordering_extruders(
+    const std::vector<const void *> &objects, const std::function<ToolOrderingSummary(size_t, unsigned int)> &build)
+{
+    std::vector<unsigned int> result;
+    unsigned int previous = static_cast<unsigned int>(-1);
+    bool have = false;
+    const void *built_object = nullptr;
+    unsigned int built_with = static_cast<unsigned int>(-1);
+    ToolOrderingSummary summary;
+    for (size_t i = 0; i < objects.size(); ++i)
+    {
+        // The same object built after the same tool has the same ordering.
+        if (!(have && objects[i] == built_object && previous == built_with))
+        {
+            summary = build(i, previous);
+            built_object = objects[i];
+            built_with = previous;
+            have = true;
+        }
+        // An ordering that prints nothing leaves the tool the next one is built after unchanged.
+        if (summary.first == static_cast<unsigned int>(-1))
+            continue;
+        result.insert(result.end(), summary.all.begin(), summary.all.end());
+        previous = summary.last;
+    }
+    std::sort(result.begin(), result.end());
+    result.erase(std::unique(result.begin(), result.end()), result.end());
+    return result;
+}
+
+std::vector<unsigned int> sequential_writer_extruders(std::vector<unsigned int> named,
+                                                      const std::vector<unsigned int> &ordering,
+                                                      std::vector<unsigned int> *added)
+{
+    std::sort(named.begin(), named.end());
+    named.erase(std::unique(named.begin(), named.end()), named.end());
+    std::vector<unsigned int> extra;
+    for (const unsigned int tool : ordering)
+        if (!std::binary_search(named.begin(), named.end(), tool))
+            extra.push_back(tool);
+    std::sort(extra.begin(), extra.end());
+    extra.erase(std::unique(extra.begin(), extra.end()), extra.end());
+    std::vector<unsigned int> result = named;
+    result.insert(result.end(), extra.begin(), extra.end());
+    std::sort(result.begin(), result.end());
+    if (added != nullptr)
+        *added = std::move(extra);
+    return result;
+}
+
+unsigned int first_extruder_not_in(const std::vector<unsigned int> &list, const std::vector<unsigned int> &tools)
+{
+    for (const unsigned int tool : tools)
+        if (!std::binary_search(list.begin(), list.end(), tool))
+            return tool;
+    return static_cast<unsigned int>(-1);
+}
+
+PrintAccelerationGap print_acceleration_gap(const Print &print)
+{
+    bool at_zero = !(print.default_object_config().default_acceleration.value > 0);
+    bool above_zero = !at_zero;
+    // Each object's config holds its own value where it has one, else the project's
+    for (const PrintObject *object : print.objects())
+    {
+        if (object->config().default_acceleration.value > 0)
+            above_zero = true;
+        else
+            at_zero = true;
+    }
+    if (!at_zero)
+        return PrintAccelerationGap::None;
+    return above_zero ? PrintAccelerationGap::Part : PrintAccelerationGap::Whole;
+}
+
+PrintAccelerationGap refused_travel_acceleration(const Print &print)
+{
+    const PrintConfig &config = print.config();
+    if (GCodeWriter::supports_separate_travel_acceleration(config.gcode_flavor.value))
+        return PrintAccelerationGap::None;
+    if (!(config.travel_acceleration.value > 0) && !(config.travel_short_distance_acceleration.value > 0))
+        return PrintAccelerationGap::None;
+    return print_acceleration_gap(print);
+}
+
+// A sequential print selects the tools of its orderings, so each of them needs its own entry in the writer: a
+// tool without one would be printed from another tool's entry or read past the writer's list.
+static void throw_if_ordering_tool_not_in_writer(const GCodeWriter &writer, const ToolOrdering &ordering)
+{
+    std::vector<unsigned int> ids;
+    ids.reserve(writer.extruders().size());
+    for (const Extruder &extruder : writer.extruders())
+        ids.push_back(extruder.id());
+    if (first_extruder_not_in(ids, ordering.all_extruders()) != static_cast<unsigned int>(-1))
+    {
+        DBG_COUNT("SEQUENTIAL_ORDERING_TOOL_NOT_IN_WRITER");
+        throw Luminary::RuntimeError(
+            Luminary::format(_u8L("Internal error: %1%"), "SEQUENTIAL_ORDERING_TOOL_NOT_IN_WRITER"));
+    }
+}
+
 std::string OozePrevention::pre_toolchange(GCodeGenerator &gcodegen)
 {
     std::string gcode;
 
     unsigned int extruder_id = gcodegen.writer().extruder()->id();
     const ConfigOptionIntsNullable &filament_idle_temp = gcodegen.config().idle_temperature;
+    const int standby_delta = gcodegen.config().standby_temperature_delta.value;
+    if (!ooze_prevention_cools_tool(filament_idle_temp, standby_delta, extruder_id))
+        return gcode;
+    // A print temperature of 0 leaves the temperature to the user, and the reheat skips such a tool, so it is
+    // not cooled either.
+    const int print_temp = this->_get_temp(gcodegen);
+    if (print_temp <= 0)
+    {
+        DBG_COUNT("OOZE_COOLDOWN_SKIPPED_NO_TEMPERATURE");
+        return gcode;
+    }
     if (filament_idle_temp.is_nil(extruder_id))
     {
         // There is no idle temperature defined in filament settings.
         // Use the delta value from print config.
-        if (gcodegen.config().standby_temperature_delta.value != 0)
+        const int standby_temp = print_temp + standby_delta;
+        // A delta that reaches 0 or below gives no temperature to write.
+        if (standby_temp <= 0)
         {
-            // we assume that heating is always slower than cooling, so no need to block
-            gcode += gcodegen.writer().set_temperature(this->_get_temp(gcodegen) +
-                                                           gcodegen.config().standby_temperature_delta.value,
-                                                       false, extruder_id);
-            gcode.pop_back();
-            gcode += " ;cooldown\n"; // this is a marker for GCodeProcessor, so it can supress the commands when needed
+            DBG_COUNT("OOZE_COOLDOWN_SKIPPED_NO_TEMPERATURE");
+            return gcode;
         }
+        // we assume that heating is always slower than cooling, so no need to block
+        gcode += gcodegen.writer().set_temperature(standby_temp, false, extruder_id);
+        gcode.pop_back();
+        gcode += " ;cooldown\n"; // this is a marker for GCodeProcessor, so it can supress the commands when needed
     }
     else
     {
@@ -181,9 +309,32 @@ std::string OozePrevention::pre_toolchange(GCodeGenerator &gcodegen)
 
 std::string OozePrevention::post_toolchange(GCodeGenerator &gcodegen)
 {
-    return (gcodegen.config().standby_temperature_delta.value != 0)
-               ? gcodegen.writer().set_temperature(this->_get_temp(gcodegen), true, gcodegen.writer().extruder()->id())
-               : std::string();
+    const unsigned int id = gcodegen.writer().extruder()->id();
+    const int standby_delta = gcodegen.config().standby_temperature_delta.value;
+    // Only a tool that ooze prevention cooled is heated again.
+    if (!ooze_prevention_cools_tool(gcodegen.config().idle_temperature, standby_delta, id))
+        return std::string();
+    const int temp = this->_get_temp(gcodegen);
+    // A print temperature of 0 leaves the temperature to the user; S0 would switch the heater off.
+    if (temp <= 0)
+    {
+        DBG_COUNT("OOZE_REHEAT_SKIPPED_NO_TEMPERATURE");
+        return std::string();
+    }
+    std::string gcode;
+    const GCodeFlavor flavor = gcodegen.config().gcode_flavor.value;
+    if (flavor == gcfMakerWare || flavor == gcfSailfish)
+    {
+        // These flavours have no command that waits for a temperature, so the reheat is set without a wait.
+        gcode = gcodegen.writer().set_temperature(temp, false, id);
+        DBG_COUNT("OOZE_REHEAT_WITHOUT_WAIT_COMMAND");
+    }
+    else
+        gcode = gcodegen.writer().set_temperature(temp, true, id);
+    // With the delta at 0 the tool was cooled to its idle temperature.
+    if (!gcode.empty() && standby_delta == 0)
+        DBG_COUNT("OOZE_REHEAT_FOR_IDLE_TEMPERATURE");
+    return gcode;
 }
 
 int OozePrevention::_get_temp(const GCodeGenerator &gcodegen) const
@@ -457,7 +608,7 @@ GCodeGenerator::ObjectsLayerToPrint GCodeGenerator::collect_layers_to_print(cons
             Luminary::format(_u8L("Object name: %1%"), object.model_object()->name) + "\n\n" +
             _u8L(
                 "Make sure the object is printable. This is usually caused by negligibly small extrusions or by a faulty model. "
-                "Try to repair the model or change its orientation on the bed.");
+                "Try to repair the model or change its orientation on the build plate.");
 
         const_cast<Print *>(object.print())->active_step_add_warning(PrintStateBase::WarningLevel::CRITICAL, warning);
     }
@@ -677,6 +828,59 @@ GCodeGenerator::GCodeGenerator(const Print *print)
 {
 }
 
+double GCodeGenerator::banded(CalibrationStateId id, double configured) const
+{
+    const std::optional<double> value = m_calibration_state ? m_calibration_state->value(id) : std::nullopt;
+    return value.value_or(configured);
+}
+
+// mm: how far a wipe along a wall of a calibration test that sets the retraction by band may run. 0.8 of the body's
+// shortest straight stretch from a seam spot, less the outer wall's width of the test's object as it prints, not under
+// 0, so the wipe stops short of the corner and the travel after it leaves the object outward.
+static std::optional<double> calibration_wipe_limit(const Print &print, const Calibration &calibration)
+{
+    const std::optional<double> stretch = calibration.resolved().wipe_stretch;
+    if (!stretch.has_value())
+        return std::nullopt;
+    for (const PrintObject *object : print.objects())
+    {
+        const ModelObject *model_object = object->model_object();
+        if (model_object == nullptr || !calibration.owns(model_object->id()) || object->num_printing_regions() == 0)
+            continue;
+        const double width = object->printing_region(0)
+                                 .flow(*object, frExternalPerimeter, object->config().layer_height.value, false)
+                                 .width();
+        return std::max(0., 0.8 * (*stretch - width));
+    }
+    // No object of the test prints, so no wipe of it is held
+    DBG_COUNT("CAL_STATE_GUARD");
+    dbg_log(DBG_PERIMETERS, 0., "CALSTATE", "state=%s why=wipe_no_object", calibration.resolved().swept.c_str());
+    return std::nullopt;
+}
+
+// Gives the extruder of a calibration test the value its state holds on the layer about to be written: none on the
+// object's first layer and on a ridge's layers, so the configuration's. Nothing for a print with no such test.
+static void begin_calibration_layer(std::optional<CalibrationBandState> &state, const Print &print, GCodeWriter &writer,
+                                    const Layer *object_layer, bool first_layer)
+{
+    if (!state.has_value() || print.model().calibration() == nullptr)
+        return;
+    state->begin_layer(object_layer != nullptr ? std::optional<double>(object_layer->slice_z) : std::nullopt,
+                       first_layer);
+    const int test_extruder = print.model().calibration()->resolved().extruder;
+    Extruder *extruder = writer.extruder();
+    if (extruder == nullptr || int(extruder->id()) != test_extruder)
+    {
+        // The check before slicing refuses a test that prints with more than one extruder
+        DBG_COUNT("CAL_STATE_TOOL_GUARD");
+        dbg_log(DBG_PERIMETERS, 0., "CALSTATE", "tool=%d why=not_the_test_tool",
+                extruder != nullptr ? int(extruder->id()) : -1);
+        return;
+    }
+    extruder->set_retract_length(state->value(CalibrationStateId::RetractionLength));
+    extruder->set_retract_speed(state->value(CalibrationStateId::RetractionSpeed));
+}
+
 void GCodeGenerator::do_export(Print *print, const char *path, GCodeProcessorResult *result,
                                ThumbnailsGeneratorCallback thumbnail_cb)
 {
@@ -785,6 +989,34 @@ void GCodeGenerator::do_export(Print *print, const char *path, GCodeProcessorRes
     // Post-process the G-code to update time stamps.
     m_processor.finalize(true);
     gx_timer.stage("gcode: processor.finalize");
+
+    // The realised check's warning of this export; none for a print with no calibration
+    print->set_calibration_realised_warning(std::nullopt);
+
+    // A calibration test is refused when its finished text does not print a band's value, or cannot be read for it:
+    // the caller's result keeps nothing of this export
+    if (print->model().calibration() != nullptr)
+    {
+        const GCodeObject *finished = m_processor.get_result().gcode_object;
+        const std::string_view text = finished != nullptr ? std::string_view(finished->text_buffer())
+                                                          : std::string_view();
+        std::optional<CalibrationCause> warning;
+        if (std::optional<CalibrationCause> cause = check_calibration_realised(*print, text, &warning);
+            cause.has_value())
+        {
+            if (result != nullptr)
+                result->reset();
+            // The check refuses with one of its two codes
+            if (cause->code == CalibrationCode::realised_mismatch)
+                DBG_COUNT("CAL_REALISED_MISMATCH");
+            else
+                DBG_COUNT("CAL_REALISED_UNREADABLE");
+            const std::string sentence = calibration_refusal_text(*cause);
+            throw CalibrationRefused(std::move(*cause), sentence);
+        }
+        print->set_calibration_realised_warning(std::move(warning));
+    }
+
     //    DoExport::update_print_estimated_times_stats(m_processor, print->print_statistics());
     DoExport::update_print_estimated_stats(m_processor, m_writer.extruders(), print->print_statistics());
     if (result != nullptr)
@@ -856,6 +1088,10 @@ std::vector<const PrintInstance *> chain_print_object_instances(const Print &pri
         }
     }
     std::vector<size_t> ordered = chain_points(object_reference_points);
+    // Every layer prints the instances in this one order, so each keeps one full tour between its layers,
+    // and the last instance of a layer is followed by the first of the next: shortened as a closed tour,
+    // the order brings the last instance back beside the first instead of across the plate.
+    improve_closed_tour(object_reference_points, ordered);
     std::vector<const PrintInstance *> out;
     out.reserve(instances.size());
     for (size_t idx : ordered)
@@ -989,9 +1225,6 @@ static std::string update_print_stats_and_format_filament_stats(
     return filament_stats_string_out;
 }
 } // namespace DoExport
-
-static double effective_max_print_speed(const FullPrintConfig &config, int extruder_id);
-static double effective_max_volumetric_flow(const FullPrintConfig &config, int extruder_id);
 
 // Produce a vector of PrintObjects in the order of their respective ModelObjects in print.model().
 std::vector<const PrintInstance *> sort_object_instances_by_model_order(const Print &print)
@@ -1163,6 +1396,7 @@ void GCodeGenerator::_do_export(Print &print, GCodeOutputStream &file, Thumbnail
     m_last_layer_z = 0.f;
     m_max_layer_z = 0.f;
     m_last_width = 0.f;
+    m_assumed_start_z.reset();
     m_last_region_area = 0.f;
     m_last_fill_pattern = -1;
 
@@ -1200,6 +1434,33 @@ void GCodeGenerator::_do_export(Print &print, GCodeOutputStream &file, Thumbnail
 
     m_enable_cooling_markers = true;
     this->apply_print_config(print.config());
+    // On a firmware with one acceleration command a travel's value stays in force for the extrusions after it. A
+    // travel acceleration is written only where a print acceleration is written before every extrusion: where Default
+    // acceleration is above 0 for the project and for every object. A refused travel acceleration is counted and
+    // warned about here, outside the text-only blocks below, so that a binary export does it too.
+    m_writer.allow_shared_travel_acceleration(print_acceleration_gap(print) == PrintAccelerationGap::None);
+    switch (refused_travel_acceleration(print))
+    {
+    case PrintAccelerationGap::Whole:
+        DBG_COUNT("TRAVEL_ACCEL_NOT_WRITTEN_WHOLE");
+        print.active_step_add_warning(
+            PrintStateBase::WarningLevel::NON_CRITICAL,
+            _u8L("Travel acceleration is not in use. This printer's firmware uses a combined acceleration for "
+                 "printing and travel. Default acceleration is currently set to 0, so the printer's own acceleration "
+                 "is used throughout. To use Travel acceleration, set Default acceleration as well."));
+        break;
+    case PrintAccelerationGap::Part:
+        DBG_COUNT("TRAVEL_ACCEL_NOT_WRITTEN_PART");
+        print.active_step_add_warning(
+            PrintStateBase::WarningLevel::NON_CRITICAL,
+            _u8L("Travel acceleration is not in use. This printer's firmware uses a combined acceleration for "
+                 "printing and travel, and Default acceleration is set to 0. To use Travel acceleration, set Default "
+                 "acceleration above 0 for the print and for all objects that have an override value."));
+        break;
+    case PrintAccelerationGap::None:
+        break;
+    }
+    m_project_flow_ratio = print.default_region_config().print_flow_ratio.value;
 
     print.throw_if_canceled();
 
@@ -1240,6 +1501,24 @@ void GCodeGenerator::_do_export(Print &print, GCodeOutputStream &file, Thumbnail
         }
     }
 
+    // A calibration test's id and version, then its run's line with ten zeros, which the export or the send that
+    // takes the run's number writes over; in text and in binary mode, for no other print
+    if (const CalibrationPtr &calibration = print.model().calibration(); calibration != nullptr)
+    {
+        file.write(calibration_gcode_mark(*calibration));
+        // The test's schedule writes its value on each layer; none for a test that sweeps no action
+        m_calibration_schedule = CalibrationSchedule::make(calibration, print.config().gcode_flavor);
+        // The value a test sets by band on each layer, and how far its wipe along a wall may run
+        m_calibration_state = CalibrationBandState::make(calibration);
+        m_calibration_wipe_limit = m_calibration_state ? calibration_wipe_limit(print, *calibration) : std::nullopt;
+    }
+    else
+    {
+        m_calibration_schedule.reset();
+        m_calibration_state.reset();
+        m_calibration_wipe_limit.reset();
+    }
+
     if (!export_to_binary_gcode)
     {
         // if exporting gcode in ascii format, generate the thumbnails here
@@ -1266,7 +1545,8 @@ void GCodeGenerator::_do_export(Print &print, GCodeOutputStream &file, Thumbnail
         }
     }
 
-    // Write notes (content of the Print Settings tab -> Notes)
+    // Write notes (content of the Print Settings tab -> Notes); empty notes write no line
+    if (!print.config().notes.value.empty())
     {
         std::list<std::string> lines;
         try
@@ -1290,36 +1570,8 @@ void GCodeGenerator::_do_export(Print &print, GCodeOutputStream &file, Thumbnail
     }
     print.throw_if_canceled();
 
-    // Write some terse information on the slicing parameters.
-    const PrintObject *first_object = print.objects().front();
-    const double layer_height = first_object->config().layer_height.value;
     assert(!print.config().first_layer_height.percent);
     const double first_layer_height = print.config().first_layer_height.value;
-    if (!export_to_binary_gcode)
-    {
-        for (size_t region_id = 0; region_id < print.num_print_regions(); ++region_id)
-        {
-            const PrintRegion &region = print.get_print_region(region_id);
-            file.write_format("; external perimeters extrusion width = %.2fmm\n",
-                              region.flow(*first_object, frExternalPerimeter, layer_height).width());
-            file.write_format("; perimeters extrusion width = %.2fmm\n",
-                              region.flow(*first_object, frPerimeter, layer_height).width());
-            file.write_format("; infill extrusion width = %.2fmm\n",
-                              region.flow(*first_object, frInfill, layer_height).width());
-            file.write_format("; solid infill extrusion width = %.2fmm\n",
-                              region.flow(*first_object, frSolidInfill, layer_height).width());
-            file.write_format("; top infill extrusion width = %.2fmm\n",
-                              region.flow(*first_object, frTopSolidInfill, layer_height).width());
-            if (print.has_support_material())
-                file.write_format("; support material extrusion width = %.2fmm\n",
-                                  support_material_flow(first_object).width());
-            if (first_object->config().first_layer_extrusion_width.value > 0)
-                file.write_format("; first layer extrusion width = %.2fmm\n",
-                                  region.flow(*first_object, frPerimeter, first_layer_height, true).width());
-            file.write_format("\n");
-        }
-        print.throw_if_canceled();
-    }
 
     // adds tags for time estimators
     if (print.config().remaining_times.value)
@@ -1332,6 +1584,9 @@ void GCodeGenerator::_do_export(Print &print, GCodeOutputStream &file, Thumbnail
     // Prepare the helper object for replacing placeholders in custom G-code and output filename.
     m_placeholder_parser_integration.parser = print.placeholder_parser();
     m_placeholder_parser_integration.parser.update_timestamp();
+    // In custom G-code, z_offset is the whole offset applied to the print (the printer's plus the
+    // installed bed type's), so a start G-code written before bed types existed keeps its meaning
+    m_placeholder_parser_integration.parser.set("z_offset", this->total_z_offset());
     m_placeholder_parser_integration.context.rng = std::mt19937(
         std::chrono::high_resolution_clock::now().time_since_epoch().count());
     // Enable passing global variables between PlaceholderParser invocations.
@@ -1346,6 +1601,7 @@ void GCodeGenerator::_do_export(Print &print, GCodeOutputStream &file, Thumbnail
     bool has_wipe_tower = false;
     std::vector<const PrintInstance *> print_object_instances_ordering;
     std::vector<const PrintInstance *>::const_iterator print_object_instance_sequential_active;
+    m_sequential_unnamed_tools.clear();
     if (print.config().complete_objects.value)
     {
         // Order object instances for sequential print.
@@ -1365,8 +1621,36 @@ void GCodeGenerator::_do_export(Print &print, GCodeOutputStream &file, Thumbnail
             // No object to print was found, cancel the G-code export.
             throw Luminary::SlicingError(_u8L("No extrusions were generated for objects."));
         // We don't allow switching of extruders per layer by Model::custom_gcode_per_print_z in sequential mode.
-        // Use the extruder IDs collected from Regions.
-        this->set_extruders(print.extruders());
+        // The writer holds the tools the regions name and every tool the orderings of the print select, so a tool
+        // that an ordering takes for what a layer holds and no region names still has its own entry.
+        std::vector<const void *> objects;
+        objects.reserve(print_object_instances_ordering.size());
+        for (const PrintInstance *instance : print_object_instances_ordering)
+            objects.push_back(instance->print_object);
+        const auto build = [&print_object_instances_ordering](size_t i, unsigned int previous_tool)
+        {
+            const ToolOrdering ordering(*print_object_instances_ordering[i]->print_object, previous_tool);
+            return ToolOrderingSummary{ordering.first_extruder(), ordering.last_extruder(), ordering.all_extruders()};
+        };
+        const std::vector<unsigned int> named = print.extruders();
+        std::vector<unsigned int> unnamed;
+        const std::vector<unsigned int> selected = sequential_ordering_extruders(objects, build);
+        std::vector<unsigned int> writer_tools = sequential_writer_extruders(named, selected, &unnamed);
+        for (size_t i = 0; i < unnamed.size(); ++i)
+            DBG_COUNT("SEQUENTIAL_TOOL_NOT_NAMED");
+        // Validation refuses the wipe tower in a sequential print whose regions name more than one tool; a print
+        // whose orderings select more than one tool is refused the same way, as no tower is built in a sequential
+        // print.
+        if (print.has_wipe_tower() && selected.size() > 1)
+        {
+            DBG_COUNT("SEQUENTIAL_WIPE_TOWER_REFUSED");
+            throw Luminary::SlicingError(
+                _u8L("The Wipe Tower is currently not supported for multimaterial sequential prints."));
+        }
+        this->set_extruders(writer_tools);
+        m_sequential_unnamed_tools = unnamed;
+        DBG_COUNT_ADD("SEQUENTIAL_WRITER_TOOLS", writer_tools.size());
+        throw_if_ordering_tool_not_in_writer(m_writer, tool_ordering);
     }
     else
     {
@@ -1407,6 +1691,8 @@ void GCodeGenerator::_do_export(Print &print, GCodeOutputStream &file, Thumbnail
 
     m_cooling_buffer = make_unique<CoolingBuffer>(*this);
     m_cooling_buffer->set_current_extruder(initial_extruder_id);
+    if (m_pressure_equalizer)
+        m_pressure_equalizer->set_current_extruder(initial_extruder_id);
 
     // Emit machine envelope limits for the Marlin firmware.
     this->print_machine_envelope(file, print);
@@ -1505,7 +1791,8 @@ void GCodeGenerator::_do_export(Print &print, GCodeOutputStream &file, Thumbnail
         print.throw_if_canceled();
     };
 
-    const Seams::Params params{Seams::Placer::get_params(print.full_print_config())};
+    // A calibration test's print finds its seam line's paint within the test's own reach
+    const Seams::Params params{calibration_seam_params(Seams::Placer::get_params(), print.model())};
     pf_export.stage("  export: init (config/tool ordering)");
 
     m_seam_placer.init(print.objects(), params, throw_if_canceled_func);
@@ -1539,6 +1826,7 @@ void GCodeGenerator::_do_export(Print &print, GCodeOutputStream &file, Thumbnail
                 if (new_extruder_id == (unsigned int) -1)
                     // Skip this object.
                     continue;
+                throw_if_ordering_tool_not_in_writer(m_writer, tool_ordering);
                 initial_extruder_id = new_extruder_id;
                 final_extruder_id = tool_ordering.last_extruder();
                 assert(final_extruder_id != (unsigned int) -1);
@@ -1614,6 +1902,8 @@ void GCodeGenerator::_do_export(Print &print, GCodeOutputStream &file, Thumbnail
             Vec3d new_position = this->writer().get_position();
             new_position.z() = first_layer_height;
             this->writer().update_position(new_position);
+            // The wipe tower sets the Z, so the first travel takes it as known.
+            m_assumed_start_z.reset();
 
             if (print.config().single_extruder_multi_material_priming)
             {
@@ -1667,6 +1957,8 @@ void GCodeGenerator::_do_export(Print &print, GCodeOutputStream &file, Thumbnail
                 // Because CoolingBuffer doesn't process the priming of extruders, set the current extruder
                 // to the actual first printing extruder (that is also the last primed extruder).
                 m_cooling_buffer->set_current_extruder(first_printing_extruder_after_priming);
+                if (m_pressure_equalizer)
+                    m_pressure_equalizer->set_current_extruder(first_printing_extruder_after_priming);
             }
             print.throw_if_canceled();
         }
@@ -1682,9 +1974,30 @@ void GCodeGenerator::_do_export(Print &print, GCodeOutputStream &file, Thumbnail
     }
     pf_export.stage("  export: process_layers (pipeline)");
 
+    // Counts the colour changes still waiting: no extrusion followed them, so they were never written
+    if (!m_held_color_changes.empty())
+    {
+        DBG_COUNT_ADD("COLOR_CHANGE_HELD_LATE", m_held_color_changes.size());
+        m_held_color_changes.clear();
+    }
+
+    // The test's value ends with its last layer, so the print's last retraction is the configuration's
+    if (m_calibration_state)
+    {
+        file.write(m_calibration_state->end());
+        if (Extruder *extruder = m_writer.extruder(); extruder != nullptr)
+        {
+            extruder->set_retract_length(std::nullopt);
+            extruder->set_retract_speed(std::nullopt);
+        }
+    }
+
     // Write end commands to file.
     file.write(this->retract_and_wipe());
     file.write(m_writer.set_fan(0));
+    // The schedule ends before the end G-code, so that G-code is written as typed
+    if (m_calibration_schedule)
+        file.write(m_calibration_schedule->end());
 
     // adds tag for processor
     file.write_format(";%s%s\n", GCodeProcessor::reserved_tag(GCodeProcessor::ETags::Role).c_str(),
@@ -1694,7 +2007,7 @@ void GCodeGenerator::_do_export(Print &print, GCodeOutputStream &file, Thumbnail
     {
         DynamicConfig config;
         config.set_key_value("layer_num", new ConfigOptionInt(m_layer_index));
-        config.set_key_value("layer_z", new ConfigOptionFloat(m_writer.get_position().z() - m_config.z_offset.value));
+        config.set_key_value("layer_z", new ConfigOptionFloat(m_writer.get_position().z() - this->total_z_offset()));
         config.set_key_value("max_layer_z", new ConfigOptionFloat(m_max_layer_z));
         if (print.config().single_extruder_multi_material)
         {
@@ -1869,7 +2182,7 @@ void GCodeGenerator::process_layers(const Print &print, const ToolOrdering &tool
         pipeline_t0 = std::chrono::steady_clock::now();
     auto elapsed = [&pipeline_t0]() -> double
     {
-        if constexpr (PERF_TIMING)
+        if (PERF_TIMING)
             return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - pipeline_t0).count();
         return 0.0;
     };
@@ -1896,7 +2209,7 @@ void GCodeGenerator::process_layers(const Print &print, const ToolOrdering &tool
             {
                 print.throw_if_canceled();
                 size_t idx = layer_to_print_idx++;
-                if constexpr (PERF_TIMING)
+                if (PERF_TIMING)
                     if (idx < 5 || idx % 20 == 0 || idx == layers_to_print.size() - 1)
                         fprintf(stderr, "[TIMELINE] L%03zu smooth   ENTER  @ %7.1fms\n", idx, elapsed());
                 if (layers_to_print.size() > 0)
@@ -1905,7 +2218,7 @@ void GCodeGenerator::process_layers(const Print &print, const ToolOrdering &tool
                     if (progress != last_progress)
                     {
                         last_progress = progress;
-                        if constexpr (PERF_TIMING)
+                        if (PERF_TIMING)
                         {
                             auto tss0 = std::chrono::steady_clock::now();
                             const_cast<Print &>(print).set_status(progress, progress_message);
@@ -1922,7 +2235,7 @@ void GCodeGenerator::process_layers(const Print &print, const ToolOrdering &tool
                 for (const ObjectLayerToPrint &l : layers_to_print[idx].second)
                     GCodeGenerator::smooth_path_interpolate(l, print.config(), smooth_path_cache);
                 t_smooth.add(ts0, std::chrono::steady_clock::now());
-                if constexpr (PERF_TIMING)
+                if (PERF_TIMING)
                     if (idx < 5 || idx % 20 == 0 || idx == layers_to_print.size() - 1)
                         fprintf(stderr, "[TIMELINE] L%03zu smooth   EXIT   @ %7.1fms\n", idx, elapsed());
                 return {idx, std::move(smooth_path_cache)};
@@ -1940,7 +2253,7 @@ void GCodeGenerator::process_layers(const Print &print, const ToolOrdering &tool
             }
             else
             {
-                if constexpr (PERF_TIMING)
+                if (PERF_TIMING)
                     if (layer_to_print_idx < 5 || layer_to_print_idx % 20 == 0 ||
                         layer_to_print_idx == layers_to_print.size() - 1)
                         fprintf(stderr, "[TIMELINE] L%03zu generate ENTER  @ %7.1fms\n", layer_to_print_idx, elapsed());
@@ -1955,7 +2268,7 @@ void GCodeGenerator::process_layers(const Print &print, const ToolOrdering &tool
                                                   &layer == &layers_to_print.back(), &print_object_instances_ordering,
                                                   size_t(-1));
                 t_generator.add(tg0, std::chrono::steady_clock::now());
-                if constexpr (PERF_TIMING)
+                if (PERF_TIMING)
                     if (layer_to_print_idx < 5 || layer_to_print_idx % 20 == 0 ||
                         layer_to_print_idx == layers_to_print.size() - 1)
                         fprintf(stderr, "[TIMELINE] L%03zu generate EXIT   @ %7.1fms\n", layer_to_print_idx, elapsed());
@@ -1994,13 +2307,13 @@ void GCodeGenerator::process_layers(const Print &print, const ToolOrdering &tool
             if (in.nop_layer_result)
                 return in.gcode;
             size_t idx = cooling_layer_idx++;
-            if constexpr (PERF_TIMING)
+            if (PERF_TIMING)
                 if (idx < 5 || idx % 20 == 0 || idx == layers_to_print.size() - 1)
                     fprintf(stderr, "[TIMELINE] L%03zu cooling  ENTER  @ %7.1fms\n", idx, elapsed());
             auto tc0 = std::chrono::steady_clock::now();
             auto result = cooling_buffer->process_layer(std::move(in.gcode), in.layer_id, in.cooling_buffer_flush);
             t_cooling.add(tc0, std::chrono::steady_clock::now());
-            if constexpr (PERF_TIMING)
+            if (PERF_TIMING)
                 if (idx < 5 || idx % 20 == 0 || idx == layers_to_print.size() - 1)
                     fprintf(stderr, "[TIMELINE] L%03zu cooling  EXIT   @ %7.1fms\n", idx, elapsed());
             return result;
@@ -2014,13 +2327,13 @@ void GCodeGenerator::process_layers(const Print &print, const ToolOrdering &tool
         [&output_stream, &t_output, &elapsed, &output_layer_idx, &layers_to_print](std::string s)
         {
             size_t idx = output_layer_idx++;
-            if constexpr (PERF_TIMING)
+            if (PERF_TIMING)
                 if (idx < 5 || idx % 20 == 0 || idx == layers_to_print.size() - 1)
                     fprintf(stderr, "[TIMELINE] L%03zu output   ENTER  @ %7.1fms\n", idx, elapsed());
             auto to0 = std::chrono::steady_clock::now();
             output_stream.write(s);
             t_output.add(to0, std::chrono::steady_clock::now());
-            if constexpr (PERF_TIMING)
+            if (PERF_TIMING)
                 if (idx < 5 || idx % 20 == 0 || idx == layers_to_print.size() - 1)
                     fprintf(stderr, "[TIMELINE] L%03zu output   EXIT   @ %7.1fms\n", idx, elapsed());
         });
@@ -2223,6 +2536,8 @@ std::string GCodeGenerator::placeholder_parser_process(const std::string &name, 
             // Update G-code writer.
             m_writer.update_position({pos[0], pos[1], pos[2]});
             this->last_position = this->gcode_to_point({pos[0], pos[1]});
+            // A position reported by custom G-code is known to the first travel.
+            m_assumed_start_z.reset();
         }
 
         for (const Extruder &e : m_writer.extruders())
@@ -2241,6 +2556,9 @@ std::string GCodeGenerator::placeholder_parser_process(const std::string &name, 
             }
         }
 
+        // While a calibration's bands print, the user's commands for the swept state are left out
+        if (m_calibration_schedule)
+            output = m_calibration_schedule->without_commands(std::move(output), name);
         return output;
     }
     catch (std::runtime_error &err)
@@ -2341,49 +2659,50 @@ static bool custom_gcode_sets_temperature(const std::string &gcode, const int mc
 void GCodeGenerator::print_machine_envelope(GCodeOutputStream &file, const Print &print)
 {
     const GCodeFlavor flavor = print.config().gcode_flavor.value;
+    const MachineLimitsUsage usage = print.config().machine_limits_usage.value;
 
-    // RRF/Rapid manage machine limits via config.g - never emit them to G-code.
-    // Klipper similarly manages limits in printer.cfg.
-    // Only Marlin firmwares use inline machine envelope commands.
-    if (flavor == gcfRepRapFirmware || flavor == gcfRapid || flavor == gcfKlipper)
-        return;
-
-    if ((flavor == gcfMarlinLegacy || flavor == gcfMarlinFirmware) &&
-        print.config().machine_limits_usage.value == MachineLimitsUsage::EmitToGCode)
+    // The limits are written on a Marlin printer with Emit to G-code alone. The other firmwares keep their limits
+    // in their own configuration (config.g, printer.cfg) or have none.
+    if (!machine_limits_written(flavor, usage))
     {
-        file.write_format("M201 X%d Y%d Z%d E%d ; sets maximum accelerations, mm/sec^2\n",
-                          int(print.config().machine_max_acceleration_x.values.front() + 0.5),
-                          int(print.config().machine_max_acceleration_y.values.front() + 0.5),
-                          int(print.config().machine_max_acceleration_z.values.front() + 0.5),
-                          int(print.config().machine_max_acceleration_e.values.front() + 0.5));
-        file.write_format("M203 X%d Y%d Z%d E%d ; sets maximum feedrates, mm/sec\n",
-                          int(print.config().machine_max_feedrate_x.values.front() + 0.5),
-                          int(print.config().machine_max_feedrate_y.values.front() + 0.5),
-                          int(print.config().machine_max_feedrate_z.values.front() + 0.5),
-                          int(print.config().machine_max_feedrate_e.values.front() + 0.5));
-
-        if (flavor == gcfMarlinLegacy)
-            // Legacy Marlin uses M204 S[print] T[retract]
-            file.write_format("M204 S%d T%d ; sets acceleration (S) and retract acceleration (T), mm/sec^2\n",
-                              int(print.config().machine_max_acceleration_extruding.values.front() + 0.5),
-                              int(print.config().machine_max_acceleration_retracting.values.front() + 0.5));
-        else
-            // New Marlin uses M204 P[print] R[retract] T[travel]
-            file.write_format("M204 P%d R%d T%d ; sets acceleration (P, T) and retract acceleration (R), mm/sec^2\n",
-                              int(print.config().machine_max_acceleration_extruding.values.front() + 0.5),
-                              int(print.config().machine_max_acceleration_retracting.values.front() + 0.5),
-                              int(print.config().machine_max_acceleration_travel.values.front() + 0.5));
-
-        assert(is_decimal_separator_point());
-        file.write_format("M205 X%.2lf Y%.2lf Z%.2lf E%.2lf ; sets the jerk limits, mm/sec\n",
-                          print.config().machine_max_jerk_x.values.front(),
-                          print.config().machine_max_jerk_y.values.front(),
-                          print.config().machine_max_jerk_z.values.front(),
-                          print.config().machine_max_jerk_e.values.front());
-        file.write_format("M205 S%d T%d ; sets the minimum extruding and travel feed rate, mm/sec\n",
-                          int(print.config().machine_min_extruding_rate.values.front() + 0.5),
-                          int(print.config().machine_min_travel_rate.values.front() + 0.5));
+        // Emit to G-code on a firmware that does not keep it is counted: no limit is written for it
+        if (machine_limits_usage_for(flavor, usage) != usage)
+            DBG_COUNT("MACHINE_LIMITS_EMIT_NOT_WRITTEN");
+        return;
     }
+
+    file.write_format("M201 X%d Y%d Z%d E%d ; sets maximum accelerations, mm/sec^2\n",
+                      int(print.config().machine_max_acceleration_x.values.front() + 0.5),
+                      int(print.config().machine_max_acceleration_y.values.front() + 0.5),
+                      int(print.config().machine_max_acceleration_z.values.front() + 0.5),
+                      int(print.config().machine_max_acceleration_e.values.front() + 0.5));
+    file.write_format("M203 X%d Y%d Z%d E%d ; sets maximum feedrates, mm/sec\n",
+                      int(print.config().machine_max_feedrate_x.values.front() + 0.5),
+                      int(print.config().machine_max_feedrate_y.values.front() + 0.5),
+                      int(print.config().machine_max_feedrate_z.values.front() + 0.5),
+                      int(print.config().machine_max_feedrate_e.values.front() + 0.5));
+
+    if (flavor == gcfMarlinLegacy)
+        // Legacy Marlin uses M204 S[print] T[retract]
+        file.write_format("M204 S%d T%d ; sets acceleration (S) and retract acceleration (T), mm/sec^2\n",
+                          int(print.config().machine_max_acceleration_extruding.values.front() + 0.5),
+                          int(print.config().machine_max_acceleration_retracting.values.front() + 0.5));
+    else
+        // New Marlin uses M204 P[print] R[retract] T[travel]
+        file.write_format("M204 P%d R%d T%d ; sets acceleration (P, T) and retract acceleration (R), mm/sec^2\n",
+                          int(print.config().machine_max_acceleration_extruding.values.front() + 0.5),
+                          int(print.config().machine_max_acceleration_retracting.values.front() + 0.5),
+                          int(print.config().machine_max_acceleration_travel.values.front() + 0.5));
+
+    assert(is_decimal_separator_point());
+    file.write_format("M205 X%.2lf Y%.2lf Z%.2lf E%.2lf ; sets the jerk limits, mm/sec\n",
+                      print.config().machine_max_jerk_x.values.front(),
+                      print.config().machine_max_jerk_y.values.front(),
+                      print.config().machine_max_jerk_z.values.front(),
+                      print.config().machine_max_jerk_e.values.front());
+    file.write_format("M205 S%d T%d ; sets the minimum extruding and travel feed rate, mm/sec\n",
+                      int(print.config().machine_min_extruding_rate.values.front() + 0.5),
+                      int(print.config().machine_min_travel_rate.values.front() + 0.5));
 }
 
 std::string GCodeGenerator::_process_start_gcode(const Print &print, unsigned int current_extruder_id)
@@ -2498,10 +2817,20 @@ void GCodeGenerator::_print_first_layer_extruder_temperatures(GCodeOutputStream 
 
                 if (print.config().ooze_prevention.value && tool_id != first_printing_extruder_id)
                 {
+                    const int first_layer_temp = temp;
                     if (print.config().idle_temperature.is_nil(tool_id))
                         temp += print.config().standby_temperature_delta.value;
                     else
                         temp = print.config().idle_temperature.get_at(tool_id);
+                    // A first layer temperature of 0 leaves the tool to the user, and a standby value of 0 or
+                    // less is no temperature, so no standby command is written for a tool ooze prevention cools.
+                    if (ooze_prevention_cools_tool(print.config().idle_temperature,
+                                                   print.config().standby_temperature_delta.value, tool_id) &&
+                        (first_layer_temp <= 0 || temp <= 0))
+                    {
+                        DBG_COUNT("OOZE_COOLDOWN_SKIPPED_NO_TEMPERATURE");
+                        continue;
+                    }
                 }
 
                 if (temp > 0)
@@ -2556,10 +2885,11 @@ std::vector<GCode::InstanceToPrint> GCodeGenerator::sort_print_object_instances(
 namespace ProcessLayer
 {
 
-static std::string emit_custom_color_change_gcode_per_print_z(
-    GCodeGenerator &gcodegen, const CustomGCode::Item &custom_gcode, unsigned int current_extruder_id,
-    unsigned int first_extruder_id, // ID of the first extruder printing this layer.
-    const PrintConfig &config)
+// current_extruder_id is the extruder loaded where the text is written
+static std::string emit_custom_color_change_gcode_per_print_z(GCodeGenerator &gcodegen,
+                                                              const CustomGCode::Item &custom_gcode,
+                                                              unsigned int current_extruder_id,
+                                                              const PrintConfig &config)
 {
     const bool single_extruder_multi_material = config.single_extruder_multi_material;
     const bool single_extruder_printer = config.nozzle_diameter.size() == 1;
@@ -2586,10 +2916,10 @@ static std::string emit_custom_color_change_gcode_per_print_z(
     DynamicConfig cfg;
     cfg.set_key_value("color_change_extruder", new ConfigOptionInt(color_change_extruder));
     if (single_extruder_multi_material && !single_extruder_printer && color_change_extruder >= 0 &&
-        first_extruder_id != unsigned(color_change_extruder))
+        current_extruder_id != unsigned(color_change_extruder))
     {
-        // On a single extruder multi material printer a colour change for an extruder that is not
-        // printing this layer becomes a pause, so the user can swap that filament.
+        // On a single extruder multi material printer a colour change for a filament that is not loaded
+        // where the text is written becomes a pause, so the user can swap that filament.
         gcode += gcodegen.placeholder_parser_process("pause_print_gcode", config.pause_print_gcode, current_extruder_id,
                                                      &cfg);
         gcode += "\n";
@@ -2597,21 +2927,19 @@ static std::string emit_custom_color_change_gcode_per_print_z(
     }
     else
     {
+        // A firmware colour change returns with the extruder primed. The writer is marked primed before
+        // the script runs, so the script reads no retraction and what it reports stands.
+        gcodegen.writer().extruder()->mark_primed();
         gcode += gcodegen.placeholder_parser_process("color_change_gcode", config.color_change_gcode,
                                                      current_extruder_id, &cfg);
         gcode += "\n";
-        // A firmware colour change returns with the extruder primed. Update the writer's retract
-        // state only; the G-code this call returns is discarded.
-        gcodegen.writer().unretract();
     }
 
     return gcode;
 }
 
 static std::string emit_custom_gcode_per_print_z(GCodeGenerator &gcodegen, const CustomGCode::Item &custom_gcode,
-                                                 unsigned int current_extruder_id,
-                                                 // ID of the first extruder printing this layer.
-                                                 unsigned int first_extruder_id, const PrintConfig &config)
+                                                 unsigned int current_extruder_id, const PrintConfig &config)
 {
     std::string gcode;
 
@@ -2627,8 +2955,7 @@ static std::string emit_custom_gcode_per_print_z(GCodeGenerator &gcodegen, const
     // we should add or not colorprint_change in respect to nozzle_diameter count instead of really used extruders count
     if (color_change || tool_change)
     {
-        gcode += emit_custom_color_change_gcode_per_print_z(gcodegen, custom_gcode, current_extruder_id,
-                                                            first_extruder_id, config);
+        gcode += emit_custom_color_change_gcode_per_print_z(gcodegen, custom_gcode, current_extruder_id, config);
     }
     else
     {
@@ -2887,21 +3214,12 @@ std::pair<GCode::SmoothPath, std::size_t> split_with_seam(const ExtrusionLoop &l
 }
 } // namespace GCode
 
-// Precedence: the object's own override, then the filament's override, then the project value.
-static inline double get_seam_gap_distance_value(const PrintConfig &config, const PrintObjectConfig &object_config,
-                                                 const PrintObjectConfig &default_object_config,
-                                                 const unsigned extruder_id)
+// Whether a loop is the outer wall's: any of its pieces is, so a loop whose first piece is of another
+// role (a width-split or overhang piece) still reads as the outer wall
+static bool is_external_wall_loop(const ExtrusionLoop &loop)
 {
-    const double nozzle_diameter = config.nozzle_diameter.get_at(extruder_id);
-    if (object_config.seam_gap_distance != default_object_config.seam_gap_distance)
-        return object_config.seam_gap_distance.get_abs_value(nozzle_diameter);
-    const FloatOrPercent seam_gap_distance_override = config.filament_seam_gap_distance.get_at(extruder_id);
-    if (!std::isnan(seam_gap_distance_override.value))
-    {
-        return seam_gap_distance_override.get_abs_value(nozzle_diameter);
-    }
-
-    return default_object_config.seam_gap_distance.get_abs_value(nozzle_diameter);
+    return std::any_of(loop.paths.begin(), loop.paths.end(),
+                       [](const ExtrusionPath &path) { return path.role().is_external_perimeter(); });
 }
 
 using GCode::ExtrusionOrder::InstancePoint;
@@ -2989,8 +3307,10 @@ struct SmoothPathGenerator
             // Clip the path to avoid the extruder to get exactly on the first point of the
             // loop; if polyline was shorter than the clipping distance we'd get a null
             // polyline, so we discard it in that case.
-            if (const double extrusion_clipping = get_seam_gap_distance_value(config, object_config,
-                                                                              default_object_config, extruder_id);
+            // The object's own configuration decides the seam gap's precedence; a loop of no object has none.
+            const ModelConfig *object_own = layer != nullptr ? &layer->object()->model_object()->config : nullptr;
+            if (const double extrusion_clipping = seam_gap_distance_value(config, object_own, default_object_config,
+                                                                          extruder_id, is_external_wall_loop(*loop));
                 enable_loop_clipping && extrusion_clipping > 0.)
             {
                 clip_end(result, scaled<double>(extrusion_clipping),
@@ -3197,7 +3517,7 @@ LayerResult GCodeGenerator::process_layer(
         return result;
 
     // Extract 1st object_layer and support_layer of this set of layers with an equal print_z.
-    coordf_t print_z = layer.print_z + m_config.z_offset.value;
+    coordf_t print_z = layer.print_z + this->total_z_offset();
     bool first_layer = layer.id() == 0;
     unsigned int first_extruder_id = layer_tools.extruders.front();
 
@@ -3246,7 +3566,8 @@ LayerResult GCodeGenerator::process_layer(
         m_enable_loop_clipping = !enable;
     }
 
-    const float height = first_layer ? static_cast<float>(print_z) : static_cast<float>(print_z) - m_last_layer_z;
+    // The first layer's height is its own thickness, without the build plate's Z offset under it
+    const float height = first_layer ? static_cast<float>(layer.print_z) : static_cast<float>(print_z) - m_last_layer_z;
 
     s_pl_sort.add(pl_t0, std::chrono::steady_clock::now());
     auto pl_t1 = std::chrono::steady_clock::now();
@@ -3275,6 +3596,9 @@ LayerResult GCodeGenerator::process_layer(
         to_3d(first_segment.point, scaled(print_z + (first_segment.height_fraction - 1.0) * height))};
     const PrintInstance *first_instance{get_first_instance(extrusions, instances_to_print)};
     m_label_objects.update(first_instance);
+
+    // A calibration test's value for this layer, before the layer change, whose retraction is then the new layer's
+    begin_calibration_layer(m_calibration_state, print, m_writer, object_layer, first_layer);
 
     std::string gcode;
     gcode.reserve(16384);
@@ -3357,16 +3681,41 @@ LayerResult GCodeGenerator::process_layer(
         // first_layer_temperature vs. temperature settings.
         for (const Extruder &extruder : m_writer.extruders())
         {
-            if (print.config().single_extruder_multi_material.value || m_ooze_prevention.enable)
+            // A sequential print sets temperatures outside a tool change for the tools its regions name, as the
+            // start block does. A tool no region names is left alone here unless a tool change sets its
+            // temperature (single extruder multi material, or ooze prevention cooling it).
+            if (std::binary_search(m_sequential_unnamed_tools.begin(), m_sequential_unnamed_tools.end(),
+                                   extruder.id()) &&
+                !print.config().single_extruder_multi_material.value &&
+                !(m_ooze_prevention.enable &&
+                  ooze_prevention_cools_tool(print.config().idle_temperature,
+                                             print.config().standby_temperature_delta.value, extruder.id())))
+            {
+                const int temperature = print.config().temperature.get_at(extruder.id());
+                if (temperature > 0 && temperature != print.config().first_layer_temperature.get_at(extruder.id()))
+                    DBG_COUNT("SEQUENTIAL_LAYER_TEMPERATURE_SKIPPED");
+                continue;
+            }
+            const bool active = extruder.id() == m_writer.extruder()->id();
+            if (!active)
             {
                 // In single extruder multi material mode, set the temperature for the current extruder only.
-                // The same applies when ooze prevention is enabled.
-                if (extruder.id() != m_writer.extruder()->id())
+                if (print.config().single_extruder_multi_material.value)
+                    continue;
+                // A tool that ooze prevention cools is heated again when it is next selected.
+                if (m_ooze_prevention.enable &&
+                    ooze_prevention_cools_tool(print.config().idle_temperature,
+                                               print.config().standby_temperature_delta.value, extruder.id()))
                     continue;
             }
             int temperature = print.config().temperature.get_at(extruder.id());
             if (temperature > 0 && (temperature != print.config().first_layer_temperature.get_at(extruder.id())))
+            {
                 gcode += m_writer.set_temperature(temperature, false, extruder.id());
+                // Ooze prevention does not cool this inactive tool, so it is set here as with ooze prevention off.
+                if (m_ooze_prevention.enable && !active)
+                    DBG_COUNT("OOZE_LAYER_TEMPERATURE_FOR_UNCOOLED_TOOL");
+            }
         }
 
         // Bed temperature for layers from the 2nd layer is based on the first printing
@@ -3383,6 +3732,17 @@ LayerResult GCodeGenerator::process_layer(
         // Mark the temperature transition from 1st to 2nd layer to be finished.
         m_second_layer_things_done = true;
     }
+
+    // A calibration test's band command, behind the commands of the layer's start and before its first extrusion
+    if (m_calibration_schedule)
+    {
+        const std::optional<double> slice_z = object_layer != nullptr ? std::optional<double>(object_layer->slice_z)
+                                                                      : std::nullopt;
+        gcode += m_calibration_schedule->at_layer(slice_z, print_z, m_writer, print.config());
+    }
+    // The ;CAL set line of a layer on which a test's value by band changed
+    if (m_calibration_state)
+        gcode += m_calibration_state->at_layer(print_z);
 
     // The obstacle map holds every object on the layer as soon as one object routes around
     // curled overhangs: a travel of that object may cross any of them.
@@ -3416,17 +3776,20 @@ LayerResult GCodeGenerator::process_layer(
         // If we don't need to pick a specific extruder before the color change, we can just emit a custom g-code.
         // Otherwise, we will emit the g-code after picking the specific extruder.
 
-        std::string custom_gcode = ProcessLayer::emit_custom_gcode_per_print_z(*this, *layer_tools.custom_gcode,
-                                                                               m_writer.extruder()->id(),
-                                                                               first_extruder_id, print.config());
         if (layer_tools.custom_gcode->type == CustomGCode::ColorChange)
         {
-            // The color change for this layer is emitted immediately before the first extrusion rather than here.
-            m_pending_pre_extrusion_gcode = custom_gcode;
+            // The colour change waits for the layer's first extrusion, where its script runs and its text is
+            // written, so the script reads and reports the state there.
+            m_held_color_changes.push_back({layer_tools.custom_gcode, m_layer_index});
         }
         else
         {
-            gcode += custom_gcode;
+            // A pause or a custom G-code is for every object, but a printer may skip the lines of a cancelled
+            // object's label. The open label stops here and the layer's first travel or extrusion starts it again.
+            if (print.config().gcode_label_objects.value != LabelObjectsStyle::Disabled)
+                gcode += m_label_objects.maybe_stop_instance();
+            gcode += ProcessLayer::emit_custom_gcode_per_print_z(*this, *layer_tools.custom_gcode,
+                                                                 m_writer.extruder()->id(), print.config());
         }
     }
 
@@ -3451,11 +3814,14 @@ LayerResult GCodeGenerator::process_layer(
         if (has_custom_gcode_to_emit && extruder_id_for_custom_gcode == int(extruder_extrusions.extruder_id))
         {
             assert(m_writer.extruder()->id() == extruder_id_for_custom_gcode);
-            assert(m_pending_pre_extrusion_gcode.empty());
-            // Now we have picked the right extruder, so we can emit the custom g-code.
+            assert(m_held_color_changes.empty());
+            // Now we have picked the right extruder, so we can emit the custom g-code. A colour change is for every
+            // object, but a printer may skip the lines of a cancelled object's label. The open label stops here and
+            // the next extrusion starts it again.
+            if (print.config().gcode_label_objects.value != LabelObjectsStyle::Disabled)
+                gcode += m_label_objects.maybe_stop_instance();
             gcode += ProcessLayer::emit_custom_gcode_per_print_z(*this, *layer_tools.custom_gcode,
-                                                                 m_writer.extruder()->id(), first_extruder_id,
-                                                                 print.config());
+                                                                 m_writer.extruder()->id(), print.config());
         }
 
         if (!extruder_extrusions.skirt.empty() || !extruder_extrusions.brim.empty())
@@ -3477,7 +3843,14 @@ LayerResult GCodeGenerator::process_layer(
             }
 
             const double writer_z{m_writer.get_position().z()};
-            const double previous_z{writer_z <= std::numeric_limits<double>::epsilon() ? print_z : writer_z};
+            const double previous_z{first_travel_start_z(writer_z, m_assumed_start_z, print_z)};
+            if (m_assumed_start_z && *m_assumed_start_z == writer_z &&
+                writer_z > std::numeric_limits<double>::epsilon())
+            {
+                DBG_COUNT("FIRST_TRAVEL_UNKNOWN_Z_POSITIVE_OFFSET");
+            }
+            // The assumed Z serves only the print's first travel.
+            m_assumed_start_z.reset();
 
             gcode += this->travel_to_first_position(first_point - to_3d(shift, 0), previous_z, ExtrusionRole::Mixed,
                                                     [this]()
@@ -3519,6 +3892,7 @@ LayerResult GCodeGenerator::process_layer(
         {
             m_avoid_crossing_perimeters.use_external_mp();
 
+            this->use_project_flow_ratio();
             for (const GCode::ExtrusionOrder::BrimPath &brim_path : extruder_extrusions.brim)
             {
                 gcode += this->extrude_smooth_path(brim_path.path, brim_path.is_loop, "brim",
@@ -3633,161 +4007,6 @@ void GCodeGenerator::initialize_instance(const InstanceToPrint &print_instance,
     m_label_objects.update(&print_instance.print_object.instances()[print_instance.instance_id]);
 }
 
-// Outputs gap fills that fall within island_bbox and haven't been output yet (tracked via output_entities).
-std::string GCodeGenerator::extrude_interlocking_gap_fills(const LayerRegion *layerm, const BoundingBox &island_bbox,
-                                                           std::set<const ExtrusionEntity *> &output_entities)
-{
-    std::string gcode;
-
-    if (!layerm)
-        return gcode;
-
-    const ExtrusionEntityCollection &gap_fills = layerm->interlocking_gap_fills();
-
-    if (gap_fills.entities.empty())
-        return gcode;
-
-    for (const ExtrusionEntity *entity : gap_fills.entities)
-    {
-        // Skip if already output
-        if (output_entities.find(entity) != output_entities.end())
-            continue;
-
-        const ExtrusionMultiPath *multipath = dynamic_cast<const ExtrusionMultiPath *>(entity);
-        if (!multipath)
-            continue;
-
-        // Check if this gap fill belongs to the current island by checking if its first point
-        // is within the island's bounding box
-        if (!multipath->paths.empty() && !multipath->paths.front().polyline.points.empty())
-        {
-            const Point &first_point = multipath->paths.front().polyline.points.front();
-            if (!island_bbox.contains(first_point))
-                continue; // Gap fill doesn't belong to this island
-        }
-
-        // Mark as output before processing
-        output_entities.insert(entity);
-
-        for (const ExtrusionPath &extrusion_path : multipath->paths)
-        {
-            const Points &points = extrusion_path.polyline.points;
-            if (points.size() < 2)
-                continue;
-
-            // Emit role comment for G-code viewer
-            GCodeExtrusionRole gcode_role = extrusion_role_to_gcode_extrusion_role(
-                ExtrusionRole::InterlockingPerimeter);
-            if (gcode_role != m_last_processor_extrusion_role)
-            {
-                m_last_processor_extrusion_role = gcode_role;
-                char buf[64];
-                sprintf(buf, ";%s%s\n", GCodeProcessor::reserved_tag(GCodeProcessor::ETags::Role).c_str(),
-                        gcode_extrusion_role_to_string(m_last_processor_extrusion_role).c_str());
-                gcode += buf;
-            }
-
-            // Calculate overlap flow multiplier for gap fills
-            // Positive = fatter beads, Negative = thinner beads
-            double overlap_flow_multiplier = 1.0;
-            const auto &overlap_setting = layerm->region().config().interlock_perimeter_overlap;
-            float base_width = extrusion_path.width();
-            float base_height = extrusion_path.height();
-            if (overlap_setting.value != 0 && base_width > 0)
-            {
-                double overlap_amount;
-                if (overlap_setting.percent)
-                {
-                    overlap_amount = (overlap_setting.value / 100.0) * base_height;
-                }
-                else
-                {
-                    overlap_amount = overlap_setting.value;
-                }
-                double width_scale = 1.0 + (overlap_amount / base_width);
-                // Clamp to avoid zero or negative flow
-                width_scale = std::max(width_scale, 0.1);
-                overlap_flow_multiplier = width_scale * width_scale;
-            }
-
-            // Gap fill flow (strength forced to 100%, overlap handles bonding)
-            // At 100% strength: 1.0 + 0.5 = 1.5x flow for gap fills
-            double flow_multiplier = 1.5 * overlap_flow_multiplier;
-
-            // Scale width and height by sqrt(flow_multiplier) since area scales with flow
-            double scale_factor = std::sqrt(flow_multiplier);
-            float scaled_width = base_width * scale_factor;
-            float scaled_height = base_height * scale_factor;
-
-            // Emit width comment
-            if (m_last_width != scaled_width)
-            {
-                m_last_width = scaled_width;
-                gcode += std::string(";") + GCodeProcessor::reserved_tag(GCodeProcessor::ETags::Width) +
-                         format_width(m_last_width) + "\n";
-            }
-
-            // Emit height comment
-            if (m_last_height != scaled_height)
-            {
-                m_last_height = scaled_height;
-                gcode += std::string(";") + GCodeProcessor::reserved_tag(GCodeProcessor::ETags::Height) +
-                         float_to_string_decimal_point(m_last_height) + "\n";
-            }
-            // Emit interlocking comment only when flow multiplier changes
-            if (std::abs(m_last_interlocking_flow_multiplier - flow_multiplier) > 0.001)
-            {
-                m_last_interlocking_flow_multiplier = flow_multiplier;
-                double extrusion_percent = flow_multiplier * 100.0;
-                double feedrate_percent = 100.0 / flow_multiplier;
-                char buf[128];
-                sprintf(buf, ";Interlocking: E%.0f%% F%.1f%%\n", extrusion_percent, feedrate_percent);
-                gcode += buf;
-            }
-
-            double e_per_mm = m_writer.extruder()->e_per_mm3() * extrusion_path.mm3_per_mm();
-
-            // Calculate speed with flow compensation (slower when over-extruding)
-            double base_speed = m_config.perimeter_speed.value * 60.0; // mm/min
-            double adjusted_speed = base_speed / flow_multiplier;
-
-            // Travel to first point
-            Vec2d first_pt = this->point_to_gcode(points.front());
-            gcode += m_writer.travel_to_xy(first_pt, "move to gap fill start");
-            this->last_position = points.front();
-
-            // Unretract before extrusion
-            gcode += this->unretract();
-
-            // Extrude along the path with adjusted speed
-            for (size_t i = 1; i < points.size(); ++i)
-            {
-                Vec2d to_pt = this->point_to_gcode(points[i]);
-                Vec2d from_pt = this->point_to_gcode(points[i - 1]);
-                double segment_length = (to_pt - from_pt).norm();
-                double e = e_per_mm * segment_length;
-
-                // Emit G1 with E and F (speed) - use extrude_to_xy then append F
-                std::string move = m_writer.extrude_to_xy(to_pt, e, "interlocking gap fill");
-                // Insert F value before the comment (or at end if no comment)
-                size_t comment_pos = move.find(';');
-                if (comment_pos != std::string::npos)
-                {
-                    char f_buf[32];
-                    sprintf(f_buf, " F%.0f", adjusted_speed);
-                    move.insert(comment_pos, f_buf);
-                }
-                gcode += move;
-            }
-
-            // Sync position after extrusion
-            this->last_position = points.back();
-        }
-    }
-
-    return gcode;
-}
-
 std::string GCodeGenerator::extrude_slices(const InstanceToPrint &print_instance,
                                            const ObjectLayerToPrint &layer_to_print,
                                            std::vector<SliceExtrusions> &slices_extrusions)
@@ -3800,8 +4019,6 @@ std::string GCodeGenerator::extrude_slices(const InstanceToPrint &print_instance
                                print_object.slicing_parameters().raft_layers() == layer_to_print.object_layer->id();
 
     std::string gcode;
-
-    std::set<const ExtrusionEntity *> output_gap_fill_entities;
 
     for (SliceExtrusions &slice_extrusions : slices_extrusions)
     {
@@ -3827,36 +4044,6 @@ std::string GCodeGenerator::extrude_slices(const InstanceToPrint &print_instance
                 gcode += this->extrude_perimeters(*island_extrusions.region, island_extrusions.perimeters,
                                                   print_instance);
                 gcode += this->extrude_infill_ranges(island_extrusions.infill_ranges, "infill");
-            }
-
-            // Compute island bounding box from perimeters, then output gap fills within that bbox
-            if (layer_to_print.object_layer && island_extrusions.region && !island_extrusions.perimeters.empty())
-            {
-                int region_id = island_extrusions.region->print_object_region_id();
-                if (region_id >= 0)
-                {
-                    const LayerRegion *layerm = layer_to_print.object_layer->get_region(region_id);
-                    if (layerm && !layerm->interlocking_gap_fills().entities.empty())
-                    {
-                        // Compute bounding box from island's perimeters
-                        Points island_points;
-                        for (const auto &perimeter : island_extrusions.perimeters)
-                        {
-                            if (perimeter.extrusion_entity)
-                            {
-                                perimeter.extrusion_entity->collect_points(island_points);
-                            }
-                        }
-                        if (!island_points.empty())
-                        {
-                            BoundingBox island_bbox(island_points);
-                            // Inflate bbox slightly to catch gap fills at edges
-                            island_bbox.offset(scaled<coord_t>(0.5));
-                            gcode += this->extrude_interlocking_gap_fills(layerm, island_bbox,
-                                                                          output_gap_fill_entities);
-                        }
-                    }
-                }
             }
         }
 
@@ -3895,10 +4082,11 @@ void GCodeGenerator::encode_full_config(const Print &print, std::vector<std::pai
         return std::binary_search(banned_keys.begin(), banned_keys.end(), key);
     };
     config.reserve(config.size() + cfg.keys().size());
+    // The block is a settings file: a version without build plate lists prints from it
     for (const std::string &key : cfg.keys())
     {
         if (!is_banned(key))
-            config.emplace_back(key, cfg.opt_serialize(key));
+            config.emplace_back(key, cfg.opt_saved_text(key));
     }
     config.shrink_to_fit();
 }
@@ -3906,7 +4094,16 @@ void GCodeGenerator::encode_full_config(const Print &print, std::vector<std::pai
 void GCodeGenerator::set_extruders(const std::vector<unsigned int> &extruder_ids)
 {
     m_writer.set_extruders(extruder_ids);
-    m_wipe.init(this->config(), extruder_ids);
+    // A calibration test that sets the retraction by band sizes the wipe for its longest and slowest band, and limits
+    // a wipe along a wall
+    GCode::WipeOfTest test;
+    if (m_calibration_state)
+    {
+        test.longest_retraction = m_calibration_state->largest(CalibrationStateId::RetractionLength).value_or(0.);
+        test.slowest_retraction = m_calibration_state->smallest(CalibrationStateId::RetractionSpeed).value_or(0.);
+        test.longest_path = m_calibration_wipe_limit;
+    }
+    m_wipe.init(this->config(), extruder_ids, test);
 }
 
 void GCodeGenerator::set_origin(const Vec2d &pointf)
@@ -3924,11 +4121,13 @@ std::string GCodeGenerator::preamble()
 {
     std::string gcode = m_writer.preamble();
 
-    /*  Perform a *silent* move to z_offset: we need this to initialize the Z
+    /*  Perform a *silent* move to the total Z offset: we need this to initialize the Z
         position of our writer object so that any initial lift taking place
         before the first layer change will raise the extruder from the correct
         initial Z instead of 0.  */
-    m_writer.travel_to_z(m_config.z_offset.value);
+    m_writer.travel_to_z(this->total_z_offset());
+    // No move was emitted, so this Z is assumed, not known.
+    m_assumed_start_z = m_writer.get_position().z();
 
     return gcode;
 }
@@ -3999,13 +4198,21 @@ std::string GCodeGenerator::change_layer(coordf_t previous_layer_z, coordf_t pri
 
     if (do_ramping_layer_change)
     {
+        // A calibration test's layer change ramps toward the lift here, and the move to the layer's start adds none
+        if (m_calibration_state)
+            DBG_COUNT("CAL_LAYER_CHANGE_LIFT_RAMPED");
         // Must be determined again after possible wipe.
         const Vec3d from{to_3d(this->point_to_gcode(*this->last_position), previous_layer_z)};
 
         gcode += this->get_ramping_layer_change_gcode(from, to, extruder_id);
+        // The ramp ends above the layer when its lift is higher than the layer change. The head comes down to the
+        // layer's height here, at the layer's first point, as after a simple layer change. The layer's custom G-code
+        // and tool change then start at the height they read.
+        gcode += this->writer().travel_to_z(to.z(), "layer change");
 
         this->writer().update_position(to);
         this->last_position = this->gcode_to_point(unscaled(first_point));
+        m_assumed_start_z.reset();
     }
     else
     {
@@ -4016,8 +4223,14 @@ std::string GCodeGenerator::change_layer(coordf_t previous_layer_z, coordf_t pri
         else
         {
             Vec3d position{this->writer().get_position()};
-            position.z() = position.z() + m_config.z_offset;
+            const bool start_z_assumed = m_assumed_start_z && *m_assumed_start_z == position.z();
+            position.z() = position.z() + this->total_z_offset();
             this->writer().update_position(position);
+            // The added offset keeps an assumed Z assumed; a Z set by anything else stays known.
+            if (start_z_assumed)
+                m_assumed_start_z = position.z();
+            else
+                m_assumed_start_z.reset();
         }
     }
 
@@ -4097,6 +4310,7 @@ std::string GCodeGenerator::extrude_smooth_path(const GCode::SmoothPath &smooth_
 
 std::string GCodeGenerator::extrude_skirt(GCode::SmoothPath smooth_path, const ExtrusionFlow &extrusion_flow_override)
 {
+    this->use_project_flow_ratio();
     // Extrude along the smooth path.
     std::string gcode;
     for (GCode::SmoothPathElement &el : smooth_path)
@@ -4502,20 +4716,73 @@ static void apply_notch_to_inner(GCode::SmoothPath &smooth_path, double start_ad
     adjust_path_start(smooth_path, start_adjust_scaled);
 }
 
-// Apply seam notch to a single (external, inner) perimeter pair.
-// Modifies the external perimeter and optionally the first inner perimeter in-place.
-// Pass inner_perim = nullptr to only notch the external (used when the inner is shared).
-static void apply_seam_notch_pair(GCode::ExtrusionOrder::Perimeter &ext_perim,
-                                  GCode::ExtrusionOrder::Perimeter *inner_perim, const FullPrintConfig &config,
-                                  int layer_index)
+// Width of the bead at a loop's seam: the first element of its seam-ordered path, or the last (the
+// other side of the seam) when the first is an overhang piece and the last is not, since an overhang
+// piece carries the bridge flow's width rather than the wall's. 0 when the path carries none.
+static double seam_bead_width(const GCode::SmoothPath &smooth_path, bool &other_side)
 {
-    // Get external perimeter extrusion width (needed for notch width and depth calculations)
-    const auto *ext_loop = dynamic_cast<const ExtrusionLoop *>(ext_perim.extrusion_entity);
-    double ext_width = 0;
-    if (ext_loop != nullptr && !ext_loop->paths.empty())
-        ext_width = ext_loop->paths.front().width();
-    if (ext_width <= 0)
-        ext_width = config.nozzle_diameter.get_at(0);
+    other_side = false;
+    const GCode::SmoothPathElement *first = nullptr;
+    const GCode::SmoothPathElement *last = nullptr;
+    for (const GCode::SmoothPathElement &elem : smooth_path)
+        if (!elem.path.empty())
+        {
+            if (first == nullptr)
+                first = &elem;
+            last = &elem;
+        }
+    if (first == nullptr)
+        return 0.;
+    if (first->path_attributes.role.is_bridge() && !last->path_attributes.role.is_bridge() &&
+        last->path_attributes.width > 0.f)
+    {
+        other_side = true;
+        return last->path_attributes.width;
+    }
+    return first->path_attributes.width;
+}
+
+// Width of the bead at a loop's seam, the fallback when the path carries none. `side` names the loop
+// on the debug lines.
+static double seam_notch_seam_width(const GCode::ExtrusionOrder::Perimeter &perim, double fallback, const char *side,
+                                    double print_z)
+{
+    const Point seam = (!perim.smooth_path.empty() && !perim.smooth_path.front().path.empty())
+                           ? perim.smooth_path.front().path.front().point
+                           : Point(0, 0);
+    bool other_side = false;
+    const double width = seam_bead_width(perim.smooth_path, other_side);
+    if (other_side)
+    {
+        DBG_COUNT("SEAM_NOTCH_WIDTH_OTHER_SIDE");
+        dbg_log(DBG_PERIMETERS, print_z, "PERIM", "SEAM_NOTCH_WIDTH_OTHER_SIDE side=%s at=(%.3f,%.3f) used=%.3f", side,
+                unscale<double>(seam.x()), unscale<double>(seam.y()), width);
+    }
+    if (width > 0)
+        return width;
+    DBG_COUNT("SEAM_NOTCH_WIDTH_FALLBACK");
+    dbg_log(DBG_PERIMETERS, print_z, "PERIM", "SEAM_NOTCH_WIDTH_FALLBACK side=%s at=(%.3f,%.3f) used=%.3f", side,
+            unscale<double>(seam.x()), unscale<double>(seam.y()), fallback);
+    return fallback;
+}
+
+// Width that sizes an external's notch: the bead at its seam, the first nozzle's diameter when the
+// path carries none. Read once per external, before any path is changed.
+static double seam_notch_ext_width(const GCode::ExtrusionOrder::Perimeter &ext_perim, const FullPrintConfig &config,
+                                   double print_z)
+{
+    return seam_notch_seam_width(ext_perim, config.nozzle_diameter.get_at(0), "outer", print_z);
+}
+
+// Whether an external perimeter gets no notch: its seam sits on a corner sharp enough to hide it,
+// or the loop is too short to cut. Decided before any inner perimeter is touched, so a skipped
+// notch never leaves a gap behind it.
+static bool seam_notch_skipped(const GCode::ExtrusionOrder::Perimeter &ext_perim, double ext_width,
+                               const FullPrintConfig &config, double print_z)
+{
+    const Point ext_seam = (!ext_perim.smooth_path.empty() && !ext_perim.smooth_path.front().path.empty())
+                               ? ext_perim.smooth_path.front().path.front().point
+                               : Point(0, 0);
 
     // The end directions at the seam are chords over at least a tenth of the width: long enough
     // to step over the micron-scale jog the seam projection can leave at a vertex, short enough
@@ -4536,24 +4803,56 @@ static void apply_seam_notch_pair(GCode::ExtrusionOrder::Perimeter &ext_perim,
             const double cos_deviation = dir_start.dot(dir_end);
             const double cos_threshold = std::cos(corner_threshold_deg * M_PI / 180.0);
             if (cos_deviation < cos_threshold)
-                return; // Corner is sharp enough to hide the seam naturally
+            {
+                DBG_COUNT("SEAM_NOTCH_SKIP_CORNER");
+                dbg_log(DBG_PERIMETERS, print_z, "PERIM",
+                        "SEAM_NOTCH_SKIP reason=corner ext=(%.3f,%.3f) turn=%.1fdeg ew=%.3f",
+                        unscale<double>(ext_seam.x()), unscale<double>(ext_seam.y()),
+                        std::acos(std::clamp(cos_deviation, -1.0, 1.0)) * 180.0 / M_PI, ext_width);
+                return true;
+            }
         }
     }
 
-    // Notch width is a multiple of external perimeter extrusion width and spans the whole V
-    // across both sides of the seam, so one leg is half of it (Nip or Tuck cut one leg only)
+    // Do not notch tiny features: the loop must be at least three notch widths long.
     const double notch_width_mm = config.seam_notch_width.value * ext_width;
-    const double leg_mm = notch_width_mm / 2.0;
-    const double half_width_scaled = scale_(leg_mm);
-
-    // Check minimum loop length, do not notch tiny features
     const double min_loop_length = scale_(notch_width_mm * 3.0);
     double ext_loop_len = 0;
     for (const auto &elem : ext_perim.smooth_path)
         for (size_t i = 1; i < elem.path.size(); ++i)
             ext_loop_len += (elem.path[i].point - elem.path[i - 1].point).cast<double>().norm();
     if (ext_loop_len < min_loop_length)
-        return;
+    {
+        DBG_COUNT("SEAM_NOTCH_SKIP_SHORT");
+        dbg_log(DBG_PERIMETERS, print_z, "PERIM",
+                "SEAM_NOTCH_SKIP reason=short ext=(%.3f,%.3f) len=%.3fmm min=%.3fmm ew=%.3f",
+                unscale<double>(ext_seam.x()), unscale<double>(ext_seam.y()), unscale<double>(ext_loop_len),
+                unscale<double>(min_loop_length), ext_width);
+        return true;
+    }
+    return false;
+}
+
+// Apply seam notch to a single (external, inner) perimeter pair; seam_notch_skipped() has passed.
+// Modifies the external perimeter and optionally the first inner perimeter in-place: the inner is
+// trimmed at its own ends, so it must be the wall whose seam sits behind the notch. Pass
+// inner_perim = nullptr to only notch the external (the inner is split behind the notch instead).
+// ext_width is the bead at the external's seam; inner_width the bead at the inner's seam, read only
+// with an inner. arrival_extra_scaled is how much farther the inner is cut back on the side of the
+// external's arrival tip (see apply_seam_notch).
+static void apply_seam_notch_pair(GCode::ExtrusionOrder::Perimeter &ext_perim,
+                                  GCode::ExtrusionOrder::Perimeter *inner_perim, double ext_width, double inner_width,
+                                  double arrival_extra_scaled, const FullPrintConfig &config, int layer_index)
+{
+    const double dir_min_len = scale_(0.1 * ext_width);
+    // The external's forward direction at its seam, read before the V reshapes the path
+    const Vec2d ext_fwd = seam_end_direction(ext_perim.smooth_path, true, dir_min_len);
+
+    // Notch width is a multiple of external perimeter extrusion width and spans the whole V
+    // across both sides of the seam, so one leg is half of it (Nip or Tuck cut one leg only)
+    const double notch_width_mm = config.seam_notch_width.value * ext_width;
+    const double leg_mm = notch_width_mm / 2.0;
+    const double half_width_scaled = scale_(leg_mm);
 
     // The center-to-center spacing between ext and first inner is approximately ext_width
     // (since perimeters are offset by their spacing which is close to width).
@@ -4595,13 +4894,6 @@ static void apply_seam_notch_pair(GCode::ExtrusionOrder::Perimeter &ext_perim,
     // setting so wider V-notches produce proportionally larger inner perimeter gaps.
     if (inner_perim != nullptr)
     {
-        const auto *inner_loop = dynamic_cast<const ExtrusionLoop *>(inner_perim->extrusion_entity);
-        double inner_width = 0;
-        if (inner_loop != nullptr && !inner_loop->paths.empty())
-            inner_width = inner_loop->paths.front().width();
-        if (inner_width <= 0)
-            inner_width = ext_width;
-
         const double notch_depth = ext_width * 0.9;
 
         // Resolve external_perimeter_overlap to absolute mm (PreciseWalls formula)
@@ -4638,6 +4930,17 @@ static void apply_seam_notch_pair(GCode::ExtrusionOrder::Perimeter &ext_perim,
             end_adjust = inner_non_notch_clip; // End is non-notched side
         else if (notch_type == sntTuck)
             start_adjust = inner_non_notch_clip; // Start is non-notched side
+
+        // The end of the inner that faces the external's arrival tip: its own end when the two loops
+        // run the same way, its start when they run against each other
+        if (arrival_extra_scaled > 0)
+        {
+            const Vec2d inner_fwd = seam_end_direction(inner_perim->smooth_path, true, scale_(0.1 * inner_width));
+            if (ext_fwd.squaredNorm() > 0.5 && inner_fwd.squaredNorm() > 0.5 && inner_fwd.dot(ext_fwd) < 0)
+                start_adjust += arrival_extra_scaled;
+            else
+                end_adjust += arrival_extra_scaled;
+        }
 
         apply_notch_to_inner(inner_perim->smooth_path, start_adjust, end_adjust);
     }
@@ -4682,7 +4985,6 @@ static GCode::SmoothPath split_smooth_path_near_point(GCode::SmoothPath &smooth_
     // Find the closest point on the path to the target
     size_t best_elem = 0;
     size_t best_seg = 0;
-    double best_t = 0;
     double best_dist_sq = std::numeric_limits<double>::max();
     Point best_point = Point(0, 0);
 
@@ -4707,7 +5009,6 @@ static GCode::SmoothPath split_smooth_path_near_point(GCode::SmoothPath &smooth_
                 best_dist_sq = dist_sq;
                 best_elem = ei;
                 best_seg = si;
-                best_t = t;
                 best_point = (a + ab * t).cast<coord_t>();
             }
         }
@@ -4764,12 +5065,253 @@ static GCode::SmoothPath split_smooth_path_near_point(GCode::SmoothPath &smooth_
     return second_half;
 }
 
-// Main entry point: apply seam notch to all external perimeters in an island.
-// Finds all external perimeters and matches each with its closest inner perimeter (index 1)
-// by seam start point proximity, then applies the notch to each pair.
-static void apply_seam_notch(std::vector<GCode::ExtrusionOrder::Perimeter> &perimeters, const FullPrintConfig &config,
-                             int layer_index)
+// Distance from a point to the nearest point of a smooth path, with that point. Arcs count as
+// their chords. Infinite for a path without a segment.
+static double distance_to_smooth_path(const GCode::SmoothPath &smooth_path, const Point &target, Point &nearest)
 {
+    double best_dist_sq = std::numeric_limits<double>::max();
+    for (const auto &elem : smooth_path)
+        for (size_t si = 1; si < elem.path.size(); ++si)
+        {
+            const Vec2d a = elem.path[si - 1].point.cast<double>();
+            const Vec2d ab = elem.path[si].point.cast<double>() - a;
+            const double len_sq = ab.squaredNorm();
+            const double t = len_sq > 1e-10 ? std::clamp((target.cast<double>() - a).dot(ab) / len_sq, 0.0, 1.0) : 0.0;
+            const Vec2d closest = a + ab * t;
+            const double dist_sq = (target.cast<double>() - closest).squaredNorm();
+            if (dist_sq < best_dist_sq)
+            {
+                best_dist_sq = dist_sq;
+                nearest = closest.cast<coord_t>();
+            }
+        }
+    return best_dist_sq == std::numeric_limits<double>::max() ? std::numeric_limits<double>::infinity()
+                                                              : std::sqrt(best_dist_sq);
+}
+
+// How an inner perimeter piece was cut behind a notch.
+enum class InnerCut
+{
+    too_short,      // the piece is shorter than three external widths: left whole
+    restarted,      // the loop now runs from one side of the gap round to the other
+    split,          // the piece keeps its first half, the second half went to new_perimeters
+    restart_refused // a restart was unsafe (the reason says why): split instead
+};
+
+// Width of the inner bead where a notch cuts it: the element of the path nearest the target, the
+// fallback when that element carries none.
+static double seam_notch_cut_width(const GCode::SmoothPath &smooth_path, const Point &target, double fallback,
+                                   double print_z)
+{
+    double width = 0.;
+    double best_dist_sq = std::numeric_limits<double>::max();
+    for (const GCode::SmoothPathElement &elem : smooth_path)
+        for (size_t si = 1; si < elem.path.size(); ++si)
+        {
+            const Vec2d a = elem.path[si - 1].point.cast<double>();
+            const Vec2d ab = elem.path[si].point.cast<double>() - a;
+            const double len_sq = ab.squaredNorm();
+            const double t = len_sq > 1e-10 ? std::clamp((target.cast<double>() - a).dot(ab) / len_sq, 0.0, 1.0) : 0.0;
+            const double dist_sq = (target.cast<double>() - (a + ab * t)).squaredNorm();
+            if (dist_sq < best_dist_sq)
+            {
+                best_dist_sq = dist_sq;
+                width = elem.path_attributes.width;
+            }
+        }
+    if (width > 0)
+        return width;
+    DBG_COUNT("SEAM_NOTCH_WIDTH_FALLBACK");
+    dbg_log(DBG_PERIMETERS, print_z, "PERIM", "SEAM_NOTCH_WIDTH_FALLBACK side=cut at=(%.3f,%.3f) used=%.3f",
+            unscale<double>(target.x()), unscale<double>(target.y()), fallback);
+    return fallback;
+}
+
+// Why a loop's former seam cannot be closed by joining its halves, or nullptr when it can: the
+// ends carry a scarf (height or flow below full), lie more than one inner bead apart, or overlap
+// (a negative seam gap, the end already past the start).
+static const char *seam_join_refusal(const GCode::SmoothPath &second_half, const GCode::SmoothPath &first_half,
+                                     double inner_width)
+{
+    const Geometry::ArcWelder::Segment &end = second_half.back().path.back();
+    const GCode::SmoothPathElement *first = nullptr;
+    for (const GCode::SmoothPathElement &elem : first_half)
+        if (!elem.path.empty())
+        {
+            first = &elem;
+            break;
+        }
+    if (first == nullptr)
+        return nullptr;
+    const Geometry::ArcWelder::Segment &start = first->path.front();
+    if (end.height_fraction != 1.f || end.e_fraction != 1.f || start.height_fraction != 1.f || start.e_fraction != 1.f)
+        return "scarf";
+    const Vec2d gap = (start.point - end.point).cast<double>();
+    if (gap.norm() > scale_(inner_width))
+        return "gap_wide";
+    // A seam gap continues the direction the loop arrives at its end in; an overlap points back
+    // against it. The arrival, not the departure from the start, because a seam on a hairpin
+    // leaves in the opposite direction to the one it arrives in.
+    const Vec2d arrival = seam_end_direction(second_half, false, scale_(0.1 * inner_width));
+    if (gap.squaredNorm() > 0 && arrival.squaredNorm() > 0.5 && gap.dot(arrival) < 0)
+        return "overlap";
+    return nullptr;
+}
+
+// Cut an inner perimeter piece at the point nearest an external's V tip, leaving the notch gap with
+// the Nip/Tuck trims on either side. A loop not cut yet (restart_loop) is restarted at the gap: one
+// path running from one side of the gap round to the other, its former seam closed by a segment
+// from its former end to its former start, so the gap is its only break. A piece already cut, or a
+// loop whose seam cannot be closed safely, is split: it keeps the first half and the second half is
+// appended to new_perimeters. ew is the bead at the external's seam, iw the inner bead at the cut, and
+// seam_iw the inner bead at its own seam, which bounds the former seam a restart closes.
+// arrival_extra_scaled is how much farther the inner is cut back on the side of the external's
+// arrival tip (see apply_seam_notch).
+static InnerCut cut_inner_behind_notch(GCode::ExtrusionOrder::Perimeter &ext, double ew,
+                                       GCode::ExtrusionOrder::Perimeter &inner, double iw, double seam_iw,
+                                       double arrival_extra_scaled, const FullPrintConfig &config, int layer_index,
+                                       const Point &split_target, bool restart_loop,
+                                       std::vector<GCode::ExtrusionOrder::Perimeter> &new_perimeters,
+                                       const char *&refused_reason)
+{
+    const double min_split_len = scale_(ew * 3.0);
+    if (!GCode::longer_than(inner.smooth_path, min_split_len))
+        return InnerCut::too_short;
+
+    // Compute asymmetric trim matching the normal notch behavior:
+    // V-leg side gets notch_trim, non-V-leg side gets non_notch_clip.
+    double notch_trim = compute_inner_notch_trim(config, ew, iw);
+    double non_notch_clip = scale_(iw / 2.0);
+    SeamNotchType snt = config.seam_type.value;
+    if (snt == sntAlternating)
+        snt = (layer_index % 2 == 0) ? sntNip : sntTuck;
+
+    // Default: symmetric (both sides get notch_trim)
+    double trim_first_end = notch_trim;
+    double trim_second_start = notch_trim;
+
+    // External forward direction at seam, read over a tenth of the width as the rest of the
+    // notch reads it, so a micron-scale jog at the seam vertex cannot reverse it.
+    const Vec2d ext_fwd = seam_end_direction(ext.smooth_path, true, scale_(0.1 * ew));
+
+    // Inner path direction at the closest point to split_target
+    Vec2d inner_dir = Vec2d::Zero();
+    {
+        double best_d2 = std::numeric_limits<double>::max();
+        for (const auto &elem : inner.smooth_path)
+            for (size_t si = 1; si < elem.path.size(); ++si)
+            {
+                Vec2d a = elem.path[si - 1].point.cast<double>();
+                Vec2d b = elem.path[si].point.cast<double>();
+                Vec2d ab = b - a;
+                double l2 = ab.squaredNorm();
+                double t = (l2 > 1e-10) ? std::clamp((split_target.cast<double>() - a).dot(ab) / l2, 0.0, 1.0) : 0.0;
+                double d2 = (split_target.cast<double>() - (a + ab * t)).squaredNorm();
+                if (d2 < best_d2)
+                {
+                    best_d2 = d2;
+                    inner_dir = ab;
+                }
+            }
+        if (inner_dir.squaredNorm() > 1e-10)
+            inner_dir.normalize();
+    }
+    const bool directions_known = ext_fwd.squaredNorm() > 0.5 && inner_dir.squaredNorm() > 0.5;
+
+    // For Nip/Tuck, determine which side of the split faces the V-leg
+    // by comparing the external's seam direction with the inner's path direction.
+    if ((snt == sntNip || snt == sntTuck) && directions_known)
+    {
+        // Nip: V-leg in ext_fwd direction. Tuck: V-leg in -ext_fwd direction.
+        Vec2d vleg_dir = (snt == sntNip) ? ext_fwd : -ext_fwd;
+        bool vleg_is_fwd = vleg_dir.dot(inner_dir) > 0;
+        // Forward on inner = second half's start. Backward = first half's end.
+        trim_first_end = vleg_is_fwd ? non_notch_clip : notch_trim;
+        trim_second_start = vleg_is_fwd ? notch_trim : non_notch_clip;
+    }
+
+    // The external's arrival tip lies behind its seam (-ext_fwd): the side of the cut facing it is
+    // cut back farther
+    if (arrival_extra_scaled > 0 && directions_known)
+    {
+        if ((-ext_fwd).dot(inner_dir) > 0)
+            trim_second_start += arrival_extra_scaled;
+        else
+            trim_first_end += arrival_extra_scaled;
+    }
+
+    Vec2d inner_fwd;
+    GCode::SmoothPath second_half = split_smooth_path_near_point(inner.smooth_path, split_target, trim_first_end,
+                                                                 trim_second_start, inner_fwd);
+
+    const bool has_second_half{!second_half.empty() && !second_half.back().path.empty()};
+    if (restart_loop && has_second_half)
+    {
+        refused_reason = seam_join_refusal(second_half, inner.smooth_path, seam_iw);
+        if (refused_reason == nullptr)
+        {
+            // The second half runs from the gap to the loop's former end, the first half from its
+            // former start back to the gap: joined, a segment from the former end to the former start
+            // closes the former seam.
+            const Geometry::ArcWelder::Segment end = second_half.back().path.back();
+            for (GCode::SmoothPathElement &elem : inner.smooth_path)
+                if (!elem.path.empty())
+                {
+                    // A seam gap shorter than the shortest G-code segment moves the former start onto
+                    // the former end; a longer one gets a closing segment of its own.
+                    const double min_segment = scaled<double>(GCode::ExtrusionOrder::min_gcode_segment_length);
+                    if ((elem.path.front().point - end.point).cast<double>().norm() <= min_segment)
+                    {
+                        elem.path.front().point = end.point;
+                    }
+                    else
+                    {
+                        elem.path.front().radius = 0;
+                        Geometry::ArcWelder::Segment join;
+                        join.point = end.point;
+                        elem.path.insert(elem.path.begin(), join);
+                    }
+                    break;
+                }
+            second_half.insert(second_half.end(), std::make_move_iterator(inner.smooth_path.begin()),
+                               std::make_move_iterator(inner.smooth_path.end()));
+            inner.smooth_path = std::move(second_half);
+            inner.wipe_offset = 0;
+            return InnerCut::restarted;
+        }
+    }
+
+    // Clamp wipe_offset to prevent OOB after truncation
+    if (inner.wipe_offset > inner.smooth_path.size())
+        inner.wipe_offset = 0;
+
+    // Add the second half of the split inner as a new perimeter
+    if (!second_half.empty())
+    {
+        GCode::ExtrusionOrder::Perimeter new_perim;
+        new_perim.smooth_path = std::move(second_half);
+        new_perim.reversed = inner.reversed;
+        new_perim.extrusion_entity = inner.extrusion_entity;
+        new_perim.wipe_offset = 0;
+        new_perimeters.push_back(std::move(new_perim));
+    }
+    return refused_reason != nullptr ? InnerCut::restart_refused : InnerCut::split;
+}
+
+// Main entry point: apply seam notch to all external perimeters in an island.
+// Every external that gets a notch cuts the first regular inner perimeter (index 1) behind it: the
+// inner whose path runs nearest the V's tip. The inner is trimmed at its own ends when its seam
+// sits behind the notch, and split behind the notch otherwise, so the gap is always behind the V
+// wherever that inner starts and ends. One inner behind several notches (a thin wall, or a loop
+// between an outside and a hole) is trimmed by at most one of them and split by the rest.
+// arrival_extra_mm: the external's seam gap clips its end before the V is cut, so its arrival tip sits
+// that gap behind its departure tip; an inner trimmed at its own ends already leaves its own seam gap
+// there, and every inner behind a notch is cut back on that side by how much the external's gap
+// exceeds the internal one (0 when it does not).
+static void apply_seam_notch(std::vector<GCode::ExtrusionOrder::Perimeter> &perimeters, const FullPrintConfig &config,
+                             int layer_index, double print_z, double arrival_extra_mm)
+{
+    const double arrival_extra_scaled = scale_(arrival_extra_mm);
     using GCode::ExtrusionOrder::Perimeter;
 
     // Helper to get seam start point from a perimeter
@@ -4808,230 +5350,234 @@ static void apply_seam_notch(std::vector<GCode::ExtrusionOrder::Perimeter> &peri
         }
     }
 
-    // Match each external perimeter with its closest regular inner perimeter.
-    const auto &candidates = inner_perims;
-
-    struct ExtInnerPair
+    // Each external that gets a notch, its V tip (the seam pushed in by 0.9 of the external
+    // width), how far behind the tip a wall may be (the widest bead of the external loop, so a
+    // narrow first path of a width-split loop does not shorten it), the inner behind it and the
+    // distance from that inner's seam to its point behind the tip, all read before any path is
+    // changed.
+    struct Notch
     {
         Perimeter *ext;
+        double ew; // the bead at the external's seam, which sizes everything about this notch
+        Point tip;
+        double reach;
         Perimeter *inner;
+        double seam_offset;
     };
-    std::vector<ExtInnerPair> pairs;
-
-    for (Perimeter *ext : ext_perims)
+    // An island with no regular inner loop (a single-wall region) gets no notch at all: there is no
+    // wall for the V to tuck into.
+    if (inner_perims.empty())
     {
-        Perimeter *best_inner = nullptr;
-        if (!candidates.empty())
+        for (Perimeter *ext : ext_perims)
         {
-            Point ext_seam = get_seam_point(*ext);
-            double best_dist = std::numeric_limits<double>::max();
-            for (Perimeter *inner : candidates)
-            {
-                double dist = (get_seam_point(*inner) - ext_seam).cast<double>().norm();
-                if (dist < best_dist)
-                {
-                    best_dist = dist;
-                    best_inner = inner;
-                }
-            }
+            DBG_COUNT("SEAM_NOTCH_SKIP_NO_INNER");
+            const Point seam = get_seam_point(*ext);
+            dbg_log(DBG_PERIMETERS, print_z, "PERIM", "SEAM_NOTCH_SKIP reason=no_inner ext=(%.3f,%.3f)",
+                    unscale<double>(seam.x()), unscale<double>(seam.y()));
         }
-        if (best_inner != nullptr)
-            pairs.push_back({ext, best_inner});
+        return;
     }
 
-    // Helper: get external perimeter extrusion width
-    auto get_ext_width = [&config](const Perimeter &p) -> double
+    std::vector<Notch> notches;
+    for (Perimeter *ext : ext_perims)
     {
-        const auto *loop = dynamic_cast<const ExtrusionLoop *>(p.extrusion_entity);
-        double w = 0;
-        if (loop != nullptr && !loop->paths.empty())
-            w = loop->paths.front().width();
-        return w > 0 ? w : config.nozzle_diameter.get_at(0);
-    };
+        const double ew = seam_notch_ext_width(*ext, config, print_z);
+        if (seam_notch_skipped(*ext, ew, config, print_z))
+            continue;
+        double reach_mm = ew;
+        if (const auto *ext_loop = dynamic_cast<const ExtrusionLoop *>(ext->extrusion_entity))
+            for (const ExtrusionPath &path : ext_loop->paths)
+                reach_mm = std::max(reach_mm, double(path.width()));
+        const double reach = scale_(reach_mm);
+        const Point seam = get_seam_point(*ext);
+        const Vec2d inward = compute_seam_inward_direction(ext->smooth_path, ext->reversed, scale_(0.1 * ew));
+        if (inward.squaredNorm() < 0.5)
+        {
+            // No direction to cut along: the external is not notched (counted there) and no inner is cut.
+            apply_seam_notch_pair(*ext, nullptr, ew, 0., 0., config, layer_index);
+            continue;
+        }
+        const Point tip = seam + (inward * scale_(ew * 0.9)).cast<coord_t>();
 
-    // Helper: get inner perimeter extrusion width
-    auto get_inner_width = [](const Perimeter &p, double fallback) -> double
-    {
-        const auto *loop = dynamic_cast<const ExtrusionLoop *>(p.extrusion_entity);
-        double w = 0;
-        if (loop != nullptr && !loop->paths.empty())
-            w = loop->paths.front().width();
-        return w > 0 ? w : fallback;
-    };
+        Perimeter *behind = nullptr;
+        Point behind_point = tip;
+        double behind_dist = std::numeric_limits<double>::infinity();
+        for (Perimeter *inner : inner_perims)
+        {
+            Point nearest;
+            const double dist = distance_to_smooth_path(inner->smooth_path, tip, nearest);
+            if (dist < behind_dist)
+            {
+                behind_dist = dist;
+                behind = inner;
+                behind_point = nearest;
+            }
+        }
+        if (behind == nullptr || behind_dist > reach)
+        {
+            DBG_COUNT("SEAM_NOTCH_NO_WALL_BEHIND");
+            dbg_log(DBG_PERIMETERS, print_z, "PERIM",
+                    "SEAM_NOTCH_NO_WALL_BEHIND ext=(%.3f,%.3f) nearest=%.3fmm reach=%.3fmm candidates=%zu ew=%.3f",
+                    unscale<double>(seam.x()), unscale<double>(seam.y()), unscale<double>(behind_dist), reach_mm,
+                    inner_perims.size(), ew);
+            notches.push_back({ext, ew, tip, reach, nullptr, 0.});
+            continue;
+        }
+        notches.push_back(
+            {ext, ew, tip, reach, behind, (get_seam_point(*behind) - behind_point).cast<double>().norm()});
+    }
 
     // Collect new perimeters for split inner halves (added after the loop to avoid
     // invalidating pointers into the perimeters vector).
     std::vector<Perimeter> new_perimeters;
 
-    // Detect shared inner perimeters (thin wall: 2 externals, 1 inner).
-    // When shared, the close external notches the inner at its seam break as normal,
-    // then the inner is split at the point nearest the far external's seam to create
-    // a second notch gap. The split produces two inner segments.
-    std::vector<bool> processed(pairs.size(), false);
-    for (size_t i = 0; i < pairs.size(); ++i)
+    std::vector<bool> processed(notches.size(), false);
+    for (size_t i = 0; i < notches.size(); ++i)
     {
         if (processed[i])
             continue;
-
-        // Find all pairs sharing the same inner perimeter
-        std::vector<size_t> sharing;
-        for (size_t j = i; j < pairs.size(); ++j)
-            if (!processed[j] && pairs[j].inner == pairs[i].inner)
-                sharing.push_back(j);
-
-        // Mark all sharing indices as processed
-        for (size_t idx : sharing)
-            processed[idx] = true;
-
-        if (sharing.size() == 1)
+        processed[i] = true;
+        if (notches[i].inner == nullptr)
         {
-            // Normal case: this external owns the inner exclusively
-            apply_seam_notch_pair(*pairs[i].ext, pairs[i].inner, config, layer_index);
+            apply_seam_notch_pair(*notches[i].ext, nullptr, notches[i].ew, 0., 0., config, layer_index);
+            continue;
         }
-        else if (sharing.size() == 2)
-        {
-            Perimeter *inner = pairs[sharing[0]].inner;
-            Point inner_pt = get_seam_point(*inner);
 
-            Point ext0_seam = get_seam_point(*pairs[sharing[0]].ext);
-            Point ext1_seam = get_seam_point(*pairs[sharing[1]].ext);
-            double dist0 = (ext0_seam - inner_pt).cast<double>().norm();
-            double dist1 = (ext1_seam - inner_pt).cast<double>().norm();
-
-            // Identify which external is close to the inner's seam and which is far
-            size_t close_idx = (dist0 <= dist1) ? sharing[0] : sharing[1];
-            size_t far_idx = (dist0 <= dist1) ? sharing[1] : sharing[0];
-
-            // Close external: normal notch (trims inner at its seam break)
-            apply_seam_notch_pair(*pairs[close_idx].ext, inner, config, layer_index);
-
-            // Skip split if the inner is too short after the close external's trim
-            const double min_split_len = scale_(get_ext_width(*pairs[far_idx].ext) * 3.0);
-            if (!GCode::longer_than(inner->smooth_path, min_split_len))
+        // Every notch behind the same inner, in external order.
+        Perimeter *inner = notches[i].inner;
+        std::vector<size_t> group{i};
+        for (size_t j = i + 1; j < notches.size(); ++j)
+            if (!processed[j] && notches[j].inner == inner)
             {
-                apply_seam_notch_pair(*pairs[far_idx].ext, nullptr, config, layer_index);
+                group.push_back(j);
+                processed[j] = true;
+            }
+
+        // The bead at the inner's own seam, read before any notch changes the inner.
+        const double seam_iw = seam_notch_seam_width(*inner, notches[i].ew, "inner", print_z);
+
+        // The notch nearest the inner's seam, within one inner bead of it, trims the inner's ends.
+        std::optional<size_t> trimmer;
+        for (const size_t j : group)
+            if (notches[j].seam_offset <= scale_(seam_iw) &&
+                (!trimmer || notches[j].seam_offset < notches[*trimmer].seam_offset))
+                trimmer = j;
+        if (trimmer)
+        {
+            DBG_COUNT("SEAM_NOTCH_TRIM");
+            const Point seam = get_seam_point(*notches[*trimmer].ext);
+            dbg_log(DBG_PERIMETERS, print_z, "PERIM",
+                    "SEAM_NOTCH_TRIM ext=(%.3f,%.3f) seam_offset=%.3fmm shared=%zu ew=%.3f iw=%.3f gap_extra=%.3f",
+                    unscale<double>(seam.x()), unscale<double>(seam.y()),
+                    unscale<double>(notches[*trimmer].seam_offset), group.size(), notches[*trimmer].ew, seam_iw,
+                    arrival_extra_mm);
+            apply_seam_notch_pair(*notches[*trimmer].ext, inner, notches[*trimmer].ew, seam_iw, arrival_extra_scaled,
+                                  config, layer_index);
+        }
+
+        // Every other notch cuts the inner behind its V, on whichever piece of it runs nearest the
+        // tip: the first cut of a loop nobody trimmed restarts it at the gap, every later one splits
+        // a piece. Pieces are the inner itself (-1) and the halves split off it, as indices into
+        // new_perimeters, which grows.
+        std::vector<int> pieces{-1};
+        auto piece_of = [&](int id) -> Perimeter &
+        {
+            return id < 0 ? *inner : new_perimeters[size_t(id)];
+        };
+        bool cut{trimmer.has_value()};
+        for (const size_t j : group)
+        {
+            if (trimmer && j == *trimmer)
+                continue;
+            const Notch &notch = notches[j];
+            const Point seam = get_seam_point(*notch.ext);
+            // iw is the inner bead at the cut, 0 when nothing was cut.
+            const auto log_cut = [&](const char *kind, const char *reason, double nearest, double iw)
+            {
+                dbg_log(DBG_PERIMETERS, print_z, "PERIM",
+                        "SEAM_NOTCH_CUT kind=%s reason=%s ext=(%.3f,%.3f) seam_offset=%.3fmm nearest=%.3fmm shared=%zu "
+                        "ew=%.3f iw=%.3f gap_extra=%.3f",
+                        kind, reason, unscale<double>(seam.x()), unscale<double>(seam.y()),
+                        unscale<double>(notch.seam_offset), unscale<double>(nearest), group.size(), notch.ew, iw,
+                        arrival_extra_mm);
+            };
+
+            int best_piece = pieces.front();
+            Point behind_point = notch.tip;
+            double behind_dist = std::numeric_limits<double>::infinity();
+            for (const int id : pieces)
+            {
+                Point nearest;
+                const double dist = distance_to_smooth_path(piece_of(id).smooth_path, notch.tip, nearest);
+                if (dist < behind_dist)
+                {
+                    behind_dist = dist;
+                    best_piece = id;
+                    behind_point = nearest;
+                }
+            }
+            if (behind_dist > notch.reach)
+            {
+                // Earlier cuts left no piece of this inner behind this notch.
+                DBG_COUNT("SEAM_NOTCH_CUT_OUT_OF_REACH");
+                log_cut("none", "out_of_reach", behind_dist, 0.);
+                apply_seam_notch_pair(*notch.ext, nullptr, notch.ew, 0., 0., config, layer_index);
                 continue;
             }
 
-            // Far external: split the inner at the point nearest the far external's V-notch.
-            // Project from the V-notch's deepest point (not the external's seam on the far
-            // side of the wall) for accurate centering on curved/angled walls.
-            Point far_seam = get_seam_point(*pairs[far_idx].ext);
-            double ew = get_ext_width(*pairs[far_idx].ext);
-            double iw = get_inner_width(*inner, ew);
-
-            Vec2d inward = compute_seam_inward_direction(pairs[far_idx].ext->smooth_path, pairs[far_idx].ext->reversed,
-                                                         scale_(0.1 * ew));
-            Point split_target = far_seam;
-            if (inward.squaredNorm() > 0.5)
-                split_target = far_seam + (inward * scale_(ew * 0.9)).cast<coord_t>();
-
-            // Compute asymmetric trim matching the normal notch behavior:
-            // V-leg side gets notch_trim, non-V-leg side gets non_notch_clip.
-            double notch_trim = compute_inner_notch_trim(config, ew, iw);
-            double non_notch_clip = scale_(iw / 2.0);
-            SeamNotchType snt = config.seam_type.value;
-            if (snt == sntAlternating)
-                snt = (layer_index % 2 == 0) ? sntNip : sntTuck;
-
-            // Default: symmetric (both sides get notch_trim)
-            double trim_first_end = notch_trim;
-            double trim_second_start = notch_trim;
-
-            // For Nip/Tuck, determine which side of the split faces the V-leg
-            // by comparing the external's seam direction with the inner's path direction.
-            if (snt == sntNip || snt == sntTuck)
+            // A split appends one piece; room for it now keeps `piece`, which may live in
+            // new_perimeters, valid through the cut.
+            new_perimeters.reserve(new_perimeters.size() + 1);
+            Perimeter &piece = piece_of(best_piece);
+            if (cut && !piece.smooth_path.empty() && !piece.smooth_path.front().path.empty() &&
+                !piece.smooth_path.back().path.empty())
             {
-                // External forward direction at seam
-                Vec2d ext_fwd = Vec2d::Zero();
-                for (const auto &elem : pairs[far_idx].ext->smooth_path)
-                    if (elem.path.size() >= 2)
-                    {
-                        ext_fwd = (elem.path[1].point - elem.path[0].point).cast<double>().normalized();
-                        break;
-                    }
-
-                // Inner path direction at the closest point to split_target
-                Vec2d inner_dir = Vec2d::Zero();
+                // The point behind the tip is the piece's end itself: the tip faces a gap an earlier
+                // cut made. A point inside the piece, however close to an end, is cut.
+                const double at_end = scaled<double>(GCode::ExtrusionOrder::min_gcode_segment_length);
+                const Point first = piece.smooth_path.front().path.front().point;
+                const Point last = piece.smooth_path.back().path.back().point;
+                if (std::min((first - behind_point).cast<double>().norm(),
+                             (last - behind_point).cast<double>().norm()) <= at_end)
                 {
-                    double best_d2 = std::numeric_limits<double>::max();
-                    for (const auto &elem : inner->smooth_path)
-                        for (size_t si = 1; si < elem.path.size(); ++si)
-                        {
-                            Vec2d a = elem.path[si - 1].point.cast<double>();
-                            Vec2d b = elem.path[si].point.cast<double>();
-                            Vec2d ab = b - a;
-                            double l2 = ab.squaredNorm();
-                            double t = (l2 > 1e-10)
-                                           ? std::clamp((split_target.cast<double>() - a).dot(ab) / l2, 0.0, 1.0)
-                                           : 0.0;
-                            double d2 = (split_target.cast<double>() - (a + ab * t)).squaredNorm();
-                            if (d2 < best_d2)
-                            {
-                                best_d2 = d2;
-                                inner_dir = ab;
-                            }
-                        }
-                    if (inner_dir.squaredNorm() > 1e-10)
-                        inner_dir.normalize();
-                }
-
-                if (ext_fwd.squaredNorm() > 0.5 && inner_dir.squaredNorm() > 0.5)
-                {
-                    // Nip: V-leg in ext_fwd direction. Tuck: V-leg in -ext_fwd direction.
-                    Vec2d vleg_dir = (snt == sntNip) ? ext_fwd : -ext_fwd;
-                    bool vleg_is_fwd = vleg_dir.dot(inner_dir) > 0;
-                    // Forward on inner = second half's start. Backward = first half's end.
-                    trim_first_end = vleg_is_fwd ? non_notch_clip : notch_trim;
-                    trim_second_start = vleg_is_fwd ? notch_trim : non_notch_clip;
+                    // An earlier cut already left a gap behind this notch.
+                    DBG_COUNT("SEAM_NOTCH_GAP_EXISTS");
+                    log_cut("none", "gap_exists", behind_dist, 0.);
+                    apply_seam_notch_pair(*notch.ext, nullptr, notch.ew, 0., 0., config, layer_index);
+                    continue;
                 }
             }
 
-            Vec2d inner_fwd;
-            GCode::SmoothPath second_half = split_smooth_path_near_point(inner->smooth_path, split_target,
-                                                                         trim_first_end, trim_second_start, inner_fwd);
-
-            // Clamp wipe_offset to prevent OOB after truncation
-            if (inner->wipe_offset > inner->smooth_path.size())
-                inner->wipe_offset = 0;
-
-            // Apply external V-notch only for the far external (inner gap handled by split)
-            apply_seam_notch_pair(*pairs[far_idx].ext, nullptr, config, layer_index);
-
-            // Add the second half of the split inner as a new perimeter
-            if (!second_half.empty())
+            const size_t pieces_before = new_perimeters.size();
+            const char *refused_reason = nullptr;
+            const double iw = seam_notch_cut_width(piece.smooth_path, notch.tip, notch.ew, print_z);
+            switch (cut_inner_behind_notch(*notch.ext, notch.ew, piece, iw, seam_iw, arrival_extra_scaled, config,
+                                           layer_index, notch.tip, !cut && best_piece < 0, new_perimeters,
+                                           refused_reason))
             {
-                Perimeter new_perim;
-                new_perim.smooth_path = std::move(second_half);
-                new_perim.reversed = inner->reversed;
-                new_perim.extrusion_entity = inner->extrusion_entity;
-                new_perim.wipe_offset = 0;
-                new_perimeters.push_back(std::move(new_perim));
+            case InnerCut::too_short:
+                DBG_COUNT("SEAM_NOTCH_CUT_TOO_SHORT");
+                log_cut("none", "too_short", behind_dist, 0.);
+                break;
+            case InnerCut::restarted:
+                DBG_COUNT("SEAM_NOTCH_RESTART");
+                log_cut("restart", "none", behind_dist, iw);
+                cut = true;
+                break;
+            case InnerCut::split:
+                DBG_COUNT("SEAM_NOTCH_SPLIT");
+                log_cut("split", "none", behind_dist, iw);
+                cut = true;
+                break;
+            case InnerCut::restart_refused:
+                DBG_COUNT("SEAM_NOTCH_RESTART_REFUSED");
+                log_cut("split", refused_reason, behind_dist, iw);
+                cut = true;
+                break;
             }
-        }
-        else
-        {
-            // 3+ externals sharing one inner (unlikely) - only closest gets inner notch
-            Perimeter *inner = pairs[sharing[0]].inner;
-            Point inner_pt = get_seam_point(*inner);
-            size_t closest = sharing[0];
-            double best_d = std::numeric_limits<double>::max();
-            for (size_t idx : sharing)
-            {
-                double d = (get_seam_point(*pairs[idx].ext) - inner_pt).cast<double>().norm();
-                if (d < best_d)
-                {
-                    best_d = d;
-                    closest = idx;
-                }
-            }
-            for (size_t idx : sharing)
-            {
-                if (idx == closest)
-                    apply_seam_notch_pair(*pairs[idx].ext, inner, config, layer_index);
-                else
-                    apply_seam_notch_pair(*pairs[idx].ext, nullptr, config, layer_index);
-            }
+            if (new_perimeters.size() > pieces_before)
+                pieces.push_back(int(new_perimeters.size() - 1));
+            apply_seam_notch_pair(*notch.ext, nullptr, notch.ew, 0., 0., config, layer_index);
         }
     }
 
@@ -5060,13 +5606,31 @@ std::string GCodeGenerator::extrude_perimeters(const PrintRegion &region,
     if (m_config.seam_type.value != sntRegular && m_config.perimeters.value > 1 && !m_config.spiral_vase &&
         !perimeters.empty() && !pwi_single_wall)
     {
-        apply_seam_notch(perimeters, m_config, m_layer_index);
+        // The two seam gaps the loops were clipped with, by the precedence the clipping used
+        double arrival_extra_mm = 0.;
+        if (m_enable_loop_clipping)
+        {
+            const PrintObject &object = print_instance.print_object;
+            const unsigned extruder_id = m_writer.extruder() != nullptr ? m_writer.extruder()->id() : 0;
+            const PrintObjectConfig &project = object.print()->default_object_config();
+            const ModelConfig *object_own = &object.model_object()->config;
+            arrival_extra_mm = std::max(0.,
+                                        seam_gap_distance_value(m_config, object_own, project, extruder_id, true) -
+                                            seam_gap_distance_value(m_config, object_own, project, extruder_id, false));
+        }
+        apply_seam_notch(perimeters, m_config, m_layer_index, m_layer != nullptr ? m_layer->print_z : 0.,
+                         arrival_extra_mm);
     }
 
     std::string gcode{};
 
     for (const GCode::ExtrusionOrder::Perimeter &perimeter : perimeters)
     {
+        // The seam notch can clip a wall to nothing. It then prints nothing and its speed is never used.
+        const bool path_empty = perimeter.smooth_path.empty();
+        if (path_empty)
+            DBG_COUNT("SEAM_NOTCH_WALL_EMPTIED");
+
         double speed{-1};
         // Apply the small perimeter speed.
         // Interlocking perimeters need to calculate their speed dynamically based on flow,
@@ -5080,10 +5644,11 @@ std::string GCodeGenerator::extrude_perimeters(const PrintRegion &region,
         if (!is_interlocking && perimeter.extrusion_entity->length() <= small_perimeter_length)
         {
             double base_speed;
-            if (m_config.auto_speed.value)
+            // An empty path has no flow to read the auto speed from.
+            if (m_config.auto_speed.value && !path_empty)
             {
                 int ext_id = m_writer.extruder()->id();
-                double vol = effective_max_volumetric_flow(m_config, ext_id);
+                double vol = region_max_volumetric_flow(m_config, ext_id);
                 double mm3 = perimeter.smooth_path.front().path_attributes.mm3_per_mm;
                 double max_speed = effective_max_print_speed(m_config, ext_id);
                 base_speed = (vol > 0) ? std::min(vol / mm3, max_speed) : max_speed;
@@ -5133,6 +5698,7 @@ std::string GCodeGenerator::extrude_support(const std::vector<GCode::ExtrusionOr
     static constexpr const auto support_label = "support material"sv;
     static constexpr const auto support_interface_label = "support material interface"sv;
 
+    this->use_project_flow_ratio();
     std::string gcode;
     if (!support_extrusions.empty())
     {
@@ -5260,6 +5826,23 @@ void GCodeGenerator::GCodeOutputStream::write_format(const char *format, ...)
     va_end(args);
 }
 
+double first_travel_start_z(const double writer_z, const std::optional<double> assumed_start_z, const double print_z)
+{
+    if (writer_z <= std::numeric_limits<double>::epsilon())
+        return print_z;
+    if (assumed_start_z && *assumed_start_z == writer_z)
+        return print_z;
+    return writer_z;
+}
+
+// Firmware retraction retracts by the firmware's own length whatever the Retraction length, so the extruder retracts,
+// and a travel that retracts lifts, with firmware retraction on or a Retraction length above 0. retract_length is the
+// layer's: a calibration test's band where one is set.
+static bool extruder_retracts(const FullPrintConfig &config, const double retract_length)
+{
+    return config.use_firmware_retraction.value || retract_length > 0;
+}
+
 std::string GCodeGenerator::travel_to_first_position(const Vec3crd &point, const double from_z,
                                                      const ExtrusionRole role,
                                                      const std::function<std::string()> &insert_gcode)
@@ -5304,7 +5887,9 @@ std::string GCodeGenerator::travel_to_first_position(const Vec3crd &point, const
             lift = 0.0;
         }
 
-        if (EXTRUDER_CONFIG(retract_length) > 0 && !this->last_position)
+        if (extruder_retracts(m_config,
+                              this->banded(CalibrationStateId::RetractionLength, EXTRUDER_CONFIG(retract_length))) &&
+            !this->last_position)
         {
             if (!this->last_position || EXTRUDER_CONFIG(retract_before_travel) <
                                             (this->point_to_gcode(*this->last_position) - gcode_point.head<2>()).norm())
@@ -5338,36 +5923,14 @@ std::string GCodeGenerator::travel_to_first_position(const Vec3crd &point, const
     return gcode;
 }
 
-// Effective max print speed: filament overrides print profile when set
-static double effective_max_print_speed(const FullPrintConfig &config, int extruder_id)
-{
-    double filament_max = config.filament_max_print_speed.get_at(extruder_id);
-    return (filament_max > 0) ? filament_max : config.max_print_speed.value;
-}
-
-// Effective volumetric flow cap (mm3/s): the print-profile Max volumetric flow clamps the
-// filament's Max volumetric flow when set lower. A value of 0 means "disabled" and the filament
-// limit stands alone. (max_volumetric_speed is the legacy alias kept in sync for scripting.)
-static double effective_max_volumetric_flow(const FullPrintConfig &config, int extruder_id)
-{
-    const double filament_flow = config.filament_max_volumetric_flow.get_at(extruder_id);
-    const double print_cap = config.max_volumetric_flow.value;
-    if (print_cap > 0)
-        return (filament_flow > 0) ? std::min(filament_flow, print_cap) : print_cap;
-    return filament_flow;
-}
-
 double cap_speed(double speed, const FullPrintConfig &config, int extruder_id, const ExtrusionAttributes &path_attr,
                  bool auto_calculated = false)
 {
     // Volumetric flow cap: filament Max volumetric flow, clamped by the hidden print-level
-    // Max volumetric speed when it is set lower.
-    const double volumetric_cap{effective_max_volumetric_flow(config, extruder_id)};
-    if (volumetric_cap > 0)
-        speed = std::min(speed, volumetric_cap / path_attr.mm3_per_mm);
-    // Max print speed ceiling for auto-calculated speeds (checkbox or individual speed=0).
-    if (auto_calculated)
-        speed = std::min(speed, effective_max_print_speed(config, extruder_id));
+    // Max volumetric speed when it is set lower, over the region's Flow ratio. Max print speed
+    // ceiling for auto-calculated speeds (checkbox or individual speed=0).
+    speed = volumetric_speed_cap(speed, region_max_volumetric_flow(config, extruder_id), path_attr.mm3_per_mm,
+                                 effective_max_print_speed(config, extruder_id), auto_calculated);
     if (path_attr.role == ExtrusionRole::InternalInfill)
     {
         const double infill_cap{path_attr.maybe_self_crossing
@@ -5395,6 +5958,21 @@ std::string GCodeGenerator::_extrude(const ExtrusionAttributes &path_attr, const
         gcode += m_label_objects.maybe_change_instance(m_writer);
     }
 
+    // The travel from the last known position to the path's first point, at the path's height
+    const auto travel_to_path = [&]()
+    {
+        std::string comment = "move to first ";
+        comment += description;
+        comment += description_bridge;
+        comment += " point";
+        const Vec3crd from{to_3d(*this->last_position, scaled(this->m_last_layer_z))};
+        const Vec3crd to{to_3d(path.front().point,
+                               scaled(this->m_last_layer_z + (path.front().height_fraction - 1.0) * path_attr.height))};
+        return this->travel_to(
+            from, to, path_attr.role, comment,
+            [this]() { return m_writer.multiple_extruders ? "" : m_label_objects.maybe_change_instance(m_writer); });
+    };
+
     if (!this->last_position)
     {
         const double z = this->m_last_layer_z;
@@ -5406,18 +5984,12 @@ std::string GCodeGenerator::_extrude(const ExtrusionAttributes &path_attr, const
     }
     else if (this->last_position != path.front().point)
     {
-        std::string comment = "move to first ";
-        comment += description;
-        comment += description_bridge;
-        comment += " point";
-        const Vec3crd from{to_3d(*this->last_position, scaled(this->m_last_layer_z))};
-        const Vec3crd to{to_3d(path.front().point,
-                               scaled(this->m_last_layer_z + (path.front().height_fraction - 1.0) * path_attr.height))};
-        const std::string travel_gcode{this->travel_to(
-            from, to, path_attr.role, comment,
-            [this]() { return m_writer.multiple_extruders ? "" : m_label_objects.maybe_change_instance(m_writer); })};
-        gcode += travel_gcode;
+        gcode += travel_to_path();
     }
+
+    // A calibration test's command for the path's cell, after the travel to a drawn path and before the unretraction
+    if (m_calibration_schedule && path_attr.drawn_cell)
+        gcode += m_calibration_schedule->at_path(*path_attr.drawn_cell, this->on_first_layer(), m_writer);
 
     // compensate retraction
     gcode += this->unretract();
@@ -5427,11 +5999,36 @@ std::string GCodeGenerator::_extrude(const ExtrusionAttributes &path_attr, const
         gcode += m_label_objects.maybe_change_instance(m_writer);
     }
 
-    if (!m_pending_pre_extrusion_gcode.empty())
+    if (!m_held_color_changes.empty())
     {
-        // There is G-Code that is due to be inserted before an extrusion starts. Insert it.
-        gcode += m_pending_pre_extrusion_gcode;
-        m_pending_pre_extrusion_gcode.clear();
+        // A waiting colour change runs its script here, where its text is written, with the extruder loaded here. It
+        // is for every object, but a printer may skip the lines of a cancelled object's label. The open label stops
+        // before it and starts again after it.
+        const bool labelled = m_print->config().gcode_label_objects.value != LabelObjectsStyle::Disabled;
+        if (labelled)
+            gcode += m_label_objects.maybe_stop_instance();
+        const Vec3d position_before = m_writer.get_position();
+        for (const HeldColorChange &held : m_held_color_changes)
+        {
+            // Counts a colour change written on a later layer than its own
+            if (held.layer_index != m_layer_index)
+                DBG_COUNT("COLOR_CHANGE_HELD_LATE");
+            gcode += ProcessLayer::emit_custom_gcode_per_print_z(*this, *held.item, m_writer.extruder()->id(),
+                                                                 m_print->config());
+        }
+        m_held_color_changes.clear();
+        if (labelled)
+            gcode += m_label_objects.maybe_change_instance(m_writer);
+        // A script that reports another position is followed by a travel back to the path, and a script that reports
+        // a retraction by the move back of the filament. A script that reports neither gets no line here.
+        if (m_writer.get_position() != position_before)
+        {
+            // A reported position always sets the last position
+            assert(this->last_position);
+            gcode += travel_to_path();
+        }
+        if (m_writer.extruder()->retracted() > 0. || m_writer.extruder()->restart_extra() > 0.)
+            gcode += this->unretract();
     }
 
     // adjust acceleration
@@ -5446,7 +6043,13 @@ std::string GCodeGenerator::_extrude(const ExtrusionAttributes &path_attr, const
         {
             acceleration = m_config.first_layer_acceleration_over_raft.value;
         }
-        else if (m_config.bridge_acceleration.value > 0 && path_attr.role.is_bridge())
+        else if (path_attr.role.is_bridge() && path_attr.role.is_perimeter())
+        {
+            // A wall over air takes its own overhang acceleration, else its wall's, else the default.
+            const double overhang_acceleration = overhang_role_acceleration(m_config, path_attr.role);
+            acceleration = overhang_acceleration > 0 ? overhang_acceleration : m_config.default_acceleration.value;
+        }
+        else if (m_config.bridge_acceleration.value > 0 && path_attr.role == ExtrusionRole::BridgeInfill)
         {
             acceleration = m_config.bridge_acceleration.value;
         }
@@ -5477,8 +6080,13 @@ std::string GCodeGenerator::_extrude(const ExtrusionAttributes &path_attr, const
         gcode += m_writer.set_print_acceleration((unsigned int) floor(acceleration + 0.5));
     }
 
-    // calculate extrusion length per distance unit
-    double e_per_mm = m_writer.extruder()->e_per_mm3() * path_attr.mm3_per_mm;
+    // calculate extrusion length per distance unit; Flow ratio multiplies the filament's Extrusion multiplier.
+    // A ratio out of bounds prints at the nearer bound. None is expected: the load holds a file's value to the
+    // setting's range and the console refuses a typed one.
+    if (!flow_ratio_in_bounds(m_config.print_flow_ratio.value))
+        DBG_COUNT("FLOW_RATIO_OUT_OF_BOUNDS");
+    double e_per_mm = m_writer.extruder()->e_per_mm3() * path_attr.mm3_per_mm *
+                      flow_ratio_factor(m_config.print_flow_ratio.value);
     if (m_writer.extrusion_axis().empty())
         // gcfNoExtrusion
         e_per_mm = 0;
@@ -5811,10 +6419,13 @@ std::string GCodeGenerator::_extrude(const ExtrusionAttributes &path_attr, const
     // A bead wider than its feature's nominal width: with a max volumetric flow configured, that
     // declared ceiling governs (cap_speed applies it against the actual flow); with none, the
     // bead is slowed proportionally so its rate stays at what the feature speed implies at
-    // nominal width - the only safe reference without a declared extruder limit. Bridge roles
-    // are re-checked here because a path can gain the Bridge modifier after the ratio is set.
-    const bool flow_held = path_attr.flow_ratio > 1.f && !path_attr.role.is_bridge() &&
-                           effective_max_volumetric_flow(m_config, m_writer.extruder()->id()) <= 0.;
+    // nominal width - the only safe reference without a declared extruder limit. Of the bridge
+    // roles only Bridge infill is held: it carries a ratio only on a strand the bridge fit widened
+    // with its flow. The others are re-checked here because a path can gain the Bridge modifier
+    // after the ratio is set.
+    const bool flow_held = path_attr.flow_ratio > 1.f &&
+                           (!path_attr.role.is_bridge() || path_attr.role == ExtrusionRole::BridgeInfill) &&
+                           region_max_volumetric_flow(m_config, m_writer.extruder()->id()) <= 0.;
 
     // Bridge zone detection for over-bridge speed adjustment
     // For SolidInfill and TopSolidInfill, detect segments above bridge zones on the layer below
@@ -5881,6 +6492,11 @@ std::string GCodeGenerator::_extrude(const ExtrusionAttributes &path_attr, const
 
     // set speed
     const bool speed_was_default = (speed == -1);
+    // The speed the caller gave the whole path, for the overhang speed curve's anchor.
+    const double requested_speed = speed;
+    // A wall over air whose overhang speed is a percentage of its automatic speed: the speed is above 0 and
+    // not derived again, but it is capped as an automatic speed
+    OverhangRoleSpeed flat_overhang = {};
     if (speed == -1)
     {
         if (path_attr.role == ExtrusionRole::Perimeter)
@@ -5894,13 +6510,23 @@ std::string GCodeGenerator::_extrude(const ExtrusionAttributes &path_attr, const
         else if (path_attr.role.is_serpentine() && !path_attr.role.is_bridge())
         {
             // Serpentine reuses external-perimeter speed; overhanging serpentine
-            // carries Bridge and falls through to the bridge branch below.
+            // carries Bridge and falls through to the overhang branch below.
             speed = m_config.get_abs_value("external_perimeter_speed");
         }
         else if (path_attr.role.is_bridge())
         {
             assert(path_attr.role.is_perimeter() || path_attr.role == ExtrusionRole::BridgeInfill);
-            speed = m_config.get_abs_value("bridge_speed");
+            // A wall over air takes its own overhang speed; bridge infill keeps the bridge speed. A
+            // percentage of an automatic wall speed is of the automatic speed of this path's own bead.
+            const int role_ext_id = m_writer.extruder()->id();
+            const double role_max_volumetric_flow = region_max_volumetric_flow(m_config, role_ext_id);
+            flat_overhang = bridge_flagged_role_speed(
+                m_config, path_attr.role,
+                ExtrusionProcessor::overhang_band_reference(m_config, path_attr.role, role_max_volumetric_flow,
+                                                            effective_max_print_speed(m_config, role_ext_id),
+                                                            path_attr.mm3_per_mm),
+                role_max_volumetric_flow);
+            speed = flat_overhang.speed;
         }
         else if (path_attr.role == ExtrusionRole::InternalInfill)
         {
@@ -5948,12 +6574,12 @@ std::string GCodeGenerator::_extrude(const ExtrusionAttributes &path_attr, const
     if (auto_calculated)
     {
         int ext_id = m_writer.extruder()->id();
-        double vol = effective_max_volumetric_flow(m_config, ext_id);
+        double vol = region_max_volumetric_flow(m_config, ext_id);
         double max_speed = effective_max_print_speed(m_config, ext_id);
         if (vol > 0)
         {
-            // InterlockingPerimeter: path_attr.mm3_per_mm is inflated by the over-extrusion multiplier.
-            // Use the base cross-section (width * height) so per-segment flow adjustment maintains MVF.
+            // InterlockingPerimeter: the base bead's width times height, the area the per-piece feed
+            // is held to, so a piece at multiplier m runs at the limit over m times that area.
             double mm3 = (path_attr.role == ExtrusionRole::InterlockingPerimeter)
                              ? double(path_attr.width) * double(path_attr.height)
                              : path_attr.mm3_per_mm;
@@ -5985,22 +6611,63 @@ std::string GCodeGenerator::_extrude(const ExtrusionAttributes &path_attr, const
     ExtrusionProcessor::OverhangSpeeds dynamic_print_and_fan_speeds = {-1.f, -1.f};
     if (path_attr.overhang_attributes.has_value())
     {
-        double external_perimeter_reference_speed = m_config.get_abs_value("external_perimeter_speed");
-        bool overhang_auto = m_config.auto_speed.value || external_perimeter_reference_speed == 0;
-        if (overhang_auto)
+        // A percentage band is of the wall kind's speed: External perimeters for an external path,
+        // Perimeters for an inner one, each derived from the path's flow when left to auto
+        const int reference_ext_id = m_writer.extruder()->id();
+        const ExtrusionProcessor::OverhangBandReference band_reference = ExtrusionProcessor::overhang_band_reference(
+            m_config, path_attr.role, region_max_volumetric_flow(m_config, reference_ext_id),
+            effective_max_print_speed(m_config, reference_ext_id), path_attr.mm3_per_mm);
+        const double overhang_reference_speed = cap_speed(band_reference.speed, m_config, reference_ext_id, path_attr,
+                                                          band_reference.automatic);
+
+        // A wall printed over air starts its overhang speed curve at the speed of the wall it belongs
+        // to, so the overhang speed fields do not set it; every other path starts at its own speed.
+        double curve_anchor = speed;
+        const bool overhang_role_curve = m_config.enable_dynamic_overhang_speeds.value && path_attr.role.is_bridge() &&
+                                         path_attr.role.is_perimeter();
+        if (overhang_role_curve)
         {
-            int ext_id = m_writer.extruder()->id();
-            double vol = effective_max_volumetric_flow(m_config, ext_id);
-            if (vol > 0)
-                external_perimeter_reference_speed = std::min(vol / path_attr.mm3_per_mm,
-                                                              effective_max_print_speed(m_config, ext_id));
+            const int ext_id = m_writer.extruder()->id();
+            const bool first_layer = this->on_first_layer();
+            const float layer_height = (m_layer != nullptr) ? float(m_layer->height) : path_attr.height;
+            OverhangCurveAnchorInput anchor_input;
+            anchor_input.precomputed_speed = speed_was_default ? -1. : requested_speed;
+            anchor_input.max_volumetric_flow = region_max_volumetric_flow(m_config, ext_id);
+            anchor_input.max_print_speed = effective_max_print_speed(m_config, ext_id);
+            anchor_input.wall_mm3_per_mm = overhang_wall_mm3_per_mm(m_config, path_attr.role.is_external(),
+                                                                    float(m_config.nozzle_diameter.get_at(ext_id)),
+                                                                    layer_height, first_layer);
+            if (anchor_input.wall_mm3_per_mm <= 0)
+            {
+                // The configured wall width makes no bead at this layer height: use the path's own.
+                DBG_COUNT("OVERHANG_CURVE_WALL_BEAD_FALLBACK");
+                anchor_input.wall_mm3_per_mm = path_attr.mm3_per_mm;
+            }
+            anchor_input.first_layer = first_layer;
+            anchor_input.over_raft = !first_layer && this->object_layer_over_raft();
+            curve_anchor = overhang_curve_anchor(m_config, path_attr.role, anchor_input);
         }
 
-        external_perimeter_reference_speed = cap_speed(external_perimeter_reference_speed, m_config,
-                                                       m_writer.extruder()->id(), path_attr, overhang_auto);
-        dynamic_print_and_fan_speeds = ExtrusionProcessor::calculate_overhang_speed(
-            path_attr, this->m_config, m_writer.extruder()->id(), float(external_perimeter_reference_speed),
-            float(speed), m_current_dynamic_fan_speed);
+        dynamic_print_and_fan_speeds = ExtrusionProcessor::calculate_overhang_speed(path_attr, this->m_config,
+                                                                                    m_writer.extruder()->id(),
+                                                                                    float(overhang_reference_speed),
+                                                                                    float(curve_anchor),
+                                                                                    m_current_dynamic_fan_speed);
+
+        if (overhang_role_curve)
+        {
+            DBG_COUNT("OVERHANG_CURVE_WALL_ANCHOR");
+            const OverhangAttributes &overhang = *path_attr.overhang_attributes;
+            const char *kind = path_attr.role.is_serpentine() ? "serpentine"
+                               : path_attr.role.is_external() ? "external"
+                                                              : "inner";
+            dbg_log(DBG_PERIMETERS, (m_layer != nullptr) ? m_layer->print_z : 0., "OVHCURVE",
+                    "kind=%s old_anchor=%.3f new_anchor=%.3f small=%d start=%.4f end=%.4f prox=%.4f w=%.4f ref=%.3f "
+                    "result=%.3f",
+                    kind, speed, curve_anchor, speed_was_default ? 0 : 1, overhang.start_distance_from_prev_layer,
+                    overhang.end_distance_from_prev_layer, overhang.proximity_to_curled_lines, path_attr.width,
+                    overhang_reference_speed, dynamic_print_and_fan_speeds.print_speed);
+        }
     }
 
     if (dynamic_print_and_fan_speeds.print_speed > -1)
@@ -6015,16 +6682,25 @@ std::string GCodeGenerator::_extrude(const ExtrusionAttributes &path_attr, const
             speed = dynamic_print_and_fan_speeds.print_speed;
         }
     }
+    else
+    {
+        // The flat overhang speed governs the path: the overhang speed curve did not replace it
+        if (flat_overhang.percent_of_auto)
+            DBG_COUNT("OVERHANG_SPEED_PERCENT_OF_AUTO");
+        if (flat_overhang.no_reference)
+            DBG_COUNT("OVERHANG_SPEED_PERCENT_NO_REFERENCE");
+    }
 
     // Cap speed with filament volumetric limit.
-    // For interlocking perimeters, we skip the early cap_speed() call because path_attr.mm3_per_mm
-    // contains the over-extruded volumetric flow which would incorrectly limit the base speed.
-    // Instead, we call cap_speed() per-segment in the extrusion loop with the actual segment flow.
+    // An interlocking perimeter is not capped here: its pieces carry different flow multipliers,
+    // so each piece takes its feed from interlocking_piece_feedrate() in the extrusion loop.
     if (path_attr.role != ExtrusionRole::InterlockingPerimeter)
     {
         if (flow_held)
             speed /= double(path_attr.flow_ratio);
-        speed = cap_speed(speed, m_config, m_writer.extruder()->id(), path_attr, auto_calculated);
+        // A percentage of an automatic speed is automatic too, so it never exceeds the maximum print speed
+        speed = cap_speed(speed, m_config, m_writer.extruder()->id(), path_attr,
+                          auto_calculated || flat_overhang.percent_of_auto);
     }
 
     double F = speed * 60; // convert mm/sec to mm/min
@@ -6048,6 +6724,10 @@ std::string GCodeGenerator::_extrude(const ExtrusionAttributes &path_attr, const
     }
     if (!path_has_movement)
         return gcode;
+
+    // An interlocking path with no per-piece flow data has no volumetric cap of any kind
+    if (path_attr.role == ExtrusionRole::InterlockingPerimeter && segment_flow_multipliers.empty())
+        DBG_COUNT("IL_PATH_WITHOUT_FLOW_CAP");
 
     // extrude arc or line
     if (m_enable_extrusion_role_markers)
@@ -6093,7 +6773,7 @@ std::string GCodeGenerator::_extrude(const ExtrusionAttributes &path_attr, const
         m_last_height = current_height;
 
         gcode += std::string(";") + GCodeProcessor::reserved_tag(GCodeProcessor::ETags::Height) +
-                 float_to_string_decimal_point(m_last_height) + "\n";
+                 format_height(m_last_height) + "\n";
     }
 
     // Emit fill region tags when the ExtrusionAttributes carry fill data
@@ -6115,7 +6795,10 @@ std::string GCodeGenerator::_extrude(const ExtrusionAttributes &path_attr, const
     {
         if (path_attr.role.is_bridge() && emit_modifiers.emit_bridge_fan_start)
         {
-            gcode += ";_BRIDGE_FAN_START\n";
+            // An external overhang perimeter's region is marked apart so the cooling buffer reads that
+            // wall kind's spin-up flag
+            gcode += is_external_overhang_perimeter(path_attr.role) ? ";_BRIDGE_FAN_START_EXT\n"
+                                                                    : ";_BRIDGE_FAN_START\n";
         }
         else if (!path_attr.role.is_bridge())
         {
@@ -6152,9 +6835,16 @@ std::string GCodeGenerator::_extrude(const ExtrusionAttributes &path_attr, const
     if (dynamic_print_and_fan_speeds.fan_speed >= 0 && !EXTRUDER_CONFIG(enable_manual_fan_speeds))
     {
         const int fan_speed = int(dynamic_print_and_fan_speeds.fan_speed);
-        if (!m_current_dynamic_fan_speed.has_value() ||
-            (m_current_dynamic_fan_speed.has_value() && m_current_dynamic_fan_speed != fan_speed))
+        // The CoolingBuffer gives a bridge region with no marker of its own the bridge infill fan, so the
+        // request is stated again where a bridge region opens even when it did not change.
+        const bool bridge_region_start = m_enable_cooling_markers && path_attr.role.is_bridge() &&
+                                         emit_modifiers.emit_bridge_fan_start;
+        const bool unchanged = m_current_dynamic_fan_speed.has_value() &&
+                               int(*m_current_dynamic_fan_speed) == fan_speed;
+        if (!unchanged || bridge_region_start)
         {
+            if (unchanged)
+                DBG_COUNT("FAN_BRIDGE_MARKER_RESTATED");
             m_current_dynamic_fan_speed = fan_speed;
             gcode += ";_SET_FAN_SPEED" + std::to_string(fan_speed) + "\n";
         }
@@ -6173,11 +6863,12 @@ std::string GCodeGenerator::_extrude(const ExtrusionAttributes &path_attr, const
     if (m_enable_cooling_markers && !EXTRUDER_CONFIG(enable_manual_fan_speeds) &&
         dynamic_print_and_fan_speeds.fan_speed < 0)
     {
-        GCodeExtrusionRole gcode_role = extrusion_role_to_gcode_extrusion_role(path_attr.role);
-        // Serpentine overhang is treated as an overhang perimeter for auto cooling.
-        if (gcode_role == GCodeExtrusionRole::OverhangPerimeter || gcode_role == GCodeExtrusionRole::SerpentineOverhang)
+        // An overhang perimeter takes its wall kind's row; serpentine overhang takes the overhang
+        // perimeter row for auto cooling.
+        if (const ConfigOptionInts *overhang_row = auto_cooling_overhang_fan_row(m_config, path_attr.role);
+            overhang_row != nullptr)
         {
-            int overhang_fan_speed = EXTRUDER_CONFIG(manual_fan_speed_overhang_perimeter);
+            int overhang_fan_speed = overhang_row->get_at(m_writer.extruder()->id());
             gcode += ";_SET_FAN_SPEED" + std::to_string(overhang_fan_speed) + "\n";
         }
     }
@@ -6197,7 +6888,7 @@ std::string GCodeGenerator::_extrude(const ExtrusionAttributes &path_attr, const
             manual_fan_speed = EXTRUDER_CONFIG(manual_fan_speed_external_perimeter);
             break;
         case GCodeExtrusionRole::OverhangPerimeter:
-            manual_fan_speed = EXTRUDER_CONFIG(manual_fan_speed_overhang_perimeter);
+            manual_fan_speed = overhang_perimeter_fan_row(m_config, path_attr.role).get_at(m_writer.extruder()->id());
             break;
         case GCodeExtrusionRole::InterlockingPerimeter:
             manual_fan_speed = EXTRUDER_CONFIG(manual_fan_speed_interlocking_perimeter);
@@ -6236,9 +6927,16 @@ std::string GCodeGenerator::_extrude(const ExtrusionAttributes &path_attr, const
             break;
         }
 
-        // Emit marker only if fan speed changed
-        if (!m_current_manual_fan_speed.has_value() || m_current_manual_fan_speed.value() != manual_fan_speed)
+        // Emit the marker when the fan speed changed, and where a bridge region opens: the CoolingBuffer gives a
+        // bridge region with no marker of its own the bridge infill fan.
+        const bool bridge_region_start = m_enable_cooling_markers && path_attr.role.is_bridge() &&
+                                         emit_modifiers.emit_bridge_fan_start;
+        const bool unchanged = m_current_manual_fan_speed.has_value() &&
+                               m_current_manual_fan_speed.value() == manual_fan_speed;
+        if (!unchanged || bridge_region_start)
         {
+            if (unchanged)
+                DBG_COUNT("FAN_BRIDGE_MARKER_RESTATED");
             m_current_manual_fan_speed = manual_fan_speed;
             gcode += ";_SET_FAN_SPEED" + std::to_string(manual_fan_speed) + "\n";
         }
@@ -6250,6 +6948,8 @@ std::string GCodeGenerator::_extrude(const ExtrusionAttributes &path_attr, const
         comment = description;
         comment += description_bridge;
     }
+    // The limit every piece of an interlocking perimeter is held to
+    const double interlocking_max_flow = region_max_volumetric_flow(m_config, m_writer.extruder()->id());
     Vec2d prev_exact = this->point_to_gcode(path.front().point);
     Vec2d prev = GCodeFormatter::quantize(prev_exact);
     auto it = path.begin();
@@ -6293,7 +6993,7 @@ std::string GCodeGenerator::_extrude(const ExtrusionAttributes &path_attr, const
                     {
                         m_last_height = new_height;
                         gcode += std::string(";") + GCodeProcessor::reserved_tag(GCodeProcessor::ETags::Height) +
-                                 float_to_string_decimal_point(m_last_height) + "\n";
+                                 format_height(m_last_height) + "\n";
                     }
 
                     // For interlocking perimeters, emit comments showing flow and speed adjustments
@@ -6316,25 +7016,11 @@ std::string GCodeGenerator::_extrude(const ExtrusionAttributes &path_attr, const
                     if (path_attr.role == ExtrusionRole::InterlockingPerimeter &&
                         dest_index < segment_flow_multipliers.size())
                     {
-                        // Calculate speed based on flow multiplier
-                        // If flow = 1.5x, speed = base_speed / 1.5
-                        double segment_speed_factor = 1.0 / segment_flow_multipliers[dest_index];
-                        double segment_speed = speed * segment_speed_factor;
-
-                        // Create temporary ExtrusionAttributes with this segment's actual mm3_per_mm
-                        // so cap_speed() uses the correct volumetric flow rate
-                        ExtrusionAttributes segment_attr = path_attr;
-                        segment_attr.width = new_width;
-                        segment_attr.height = new_height;
-                        // Calculate actual mm3_per_mm from segment's width and height
-                        segment_attr.mm3_per_mm = segment_attr.width * segment_attr.height;
-
-                        // Cap the segment speed based on actual volumetric flow.
-                        // auto_calculated not passed: base speed already has max_print_speed ceiling applied.
-                        segment_speed = cap_speed(segment_speed, m_config, m_writer.extruder()->id(), segment_attr);
-
-                        // Convert to mm/min for F parameter and round to avoid decimal feedrates
-                        double segment_F = std::round(segment_speed * 60.0);
+                        // The base speed already carries the max print speed ceiling
+                        const double segment_F = interlocking_piece_feedrate(speed,
+                                                                             segment_flow_multipliers[dest_index],
+                                                                             new_width, new_height,
+                                                                             interlocking_max_flow);
 
                         // Only emit speed change if it's different from current speed
                         if (std::abs(F - segment_F) > 0.1)
@@ -6384,7 +7070,6 @@ std::string GCodeGenerator::_extrude(const ExtrusionAttributes &path_attr, const
                         bool current_over_interlocking = !crossings[0].over_interlocking;
 
                         Vec2d segment_start = prev;
-                        double prev_frac = 0.0;
 
                         // Helper to emit a sub-segment
                         auto emit_subsegment =
@@ -6415,7 +7100,7 @@ std::string GCodeGenerator::_extrude(const ExtrusionAttributes &path_attr, const
                                 m_last_height = height;
                                 gcode += std::string(";") +
                                          GCodeProcessor::reserved_tag(GCodeProcessor::ETags::Height) +
-                                         float_to_string_decimal_point(m_last_height) + "\n";
+                                         format_height(m_last_height) + "\n";
                             }
 
                             // Emit interlocking comment if changed
@@ -6429,10 +7114,11 @@ std::string GCodeGenerator::_extrude(const ExtrusionAttributes &path_attr, const
                                 gcode += buf;
                             }
 
-                            // Emit speed if changed (round to avoid decimal feedrates)
-                            double speed_factor = 1.0 / flow;
-                            double subseg_speed = speed * speed_factor;
-                            double subseg_F = std::round(subseg_speed * 60.0);
+                            // Emit speed if changed: the piece's feed by the rule of an unsplit segment
+                            const double subseg_F = interlocking_piece_feedrate(speed, flow, width, height,
+                                                                                interlocking_max_flow);
+                            if (subseg_F < interlocking_piece_feedrate(speed, flow, width, height, 0.))
+                                DBG_COUNT("IL_SUBSEGMENT_FLOW_CAPPED");
                             if (std::abs(F - subseg_F) > 0.1)
                             {
                                 inject_feedrate(gcode, m_writer.set_speed(subseg_F, "", ""));
@@ -6522,6 +7208,8 @@ std::string GCodeGenerator::_extrude(const ExtrusionAttributes &path_attr, const
         if (path_attr.role.is_bridge() && emit_modifiers.emit_bridge_fan_end)
         {
             gcode += ";_BRIDGE_FAN_END\n";
+            // The CoolingBuffer returns the fan to the layer's speed here, so the next path states its request again
+            m_current_dynamic_fan_speed.reset();
         }
         else if (!path_attr.role.is_bridge())
         {
@@ -6725,8 +7413,18 @@ std::string GCodeGenerator::travel_to(const Vec3crd &start_point, const Vec3crd 
     this->m_avoid_crossing_perimeters.reset_once_modifiers();
 
     const unsigned extruder_id = this->m_writer.extruder()->id();
-    const double retract_length = this->m_config.retract_length.get_at(extruder_id);
-    bool can_be_flat{!needs_retraction || retract_length == 0};
+    const bool retracts = extruder_retracts(this->m_config,
+                                            this->banded(CalibrationStateId::RetractionLength,
+                                                         this->m_config.retract_length.get_at(extruder_id)));
+    bool can_be_flat{!needs_retraction || !retracts};
+    // On a layer in a band of a calibration test that sets the retraction by band, the move to the layer's first point
+    // lifts as a retracting travel does wherever Retract on layer change retracted at the layer change, however short
+    // the move. The first layer and a base's layers under the first band travel as any print does.
+    const bool layer_change_lift = can_be_flat && retracts && m_calibration_state.has_value() &&
+                                   m_calibration_state->in_band() && enforce_first_z == EnforceFirstZ::True &&
+                                   this->m_config.retract_layer_change.get_at(extruder_id);
+    if (layer_change_lift)
+        can_be_flat = false;
 
     const double upper_limit = this->m_config.retract_lift_below.get_at(extruder_id);
     const double lower_limit = this->m_config.retract_lift_above.get_at(extruder_id);
@@ -6734,6 +7432,8 @@ std::string GCodeGenerator::travel_to(const Vec3crd &start_point, const Vec3crd 
     {
         can_be_flat = true;
     }
+    if (layer_change_lift && !can_be_flat)
+        DBG_COUNT("CAL_LAYER_CHANGE_LIFT");
 
     Points3 travel = (can_be_flat ? GCode::Impl::Travels::generate_flat_travel(xy_path.points, initial_elevation)
                                   : GCode::Impl::Travels::generate_travel_to_extrusion(xy_path, m_config, extruder_id,
@@ -6813,7 +7513,7 @@ std::string GCodeGenerator::set_extruder(unsigned int extruder_id, double print_
             DynamicConfig config;
             config.set_key_value("layer_num", new ConfigOptionInt(m_layer_index));
             config.set_key_value("layer_z",
-                                 new ConfigOptionFloat(this->writer().get_position().z() - m_config.z_offset.value));
+                                 new ConfigOptionFloat(this->writer().get_position().z() - this->total_z_offset()));
             config.set_key_value("max_layer_z", new ConfigOptionFloat(m_max_layer_z));
             config.set_key_value("filament_extruder_id", new ConfigOptionInt(int(extruder_id)));
             gcode += this->placeholder_parser_process("start_filament_gcode", start_filament_gcode, extruder_id,
@@ -6849,7 +7549,7 @@ std::string GCodeGenerator::set_extruder(unsigned int extruder_id, double print_
             DynamicConfig config;
             config.set_key_value("layer_num", new ConfigOptionInt(m_layer_index));
             config.set_key_value("layer_z",
-                                 new ConfigOptionFloat(m_writer.get_position().z() - m_config.z_offset.value));
+                                 new ConfigOptionFloat(m_writer.get_position().z() - this->total_z_offset()));
             config.set_key_value("max_layer_z", new ConfigOptionFloat(m_max_layer_z));
             config.set_key_value("filament_extruder_id", new ConfigOptionInt(int(old_extruder_id)));
             gcode += placeholder_parser_process("end_filament_gcode", end_filament_gcode, old_extruder_id, &config);
@@ -6910,7 +7610,7 @@ std::string GCodeGenerator::set_extruder(unsigned int extruder_id, double print_
         DynamicConfig config;
         config.set_key_value("layer_num", new ConfigOptionInt(m_layer_index));
         config.set_key_value("layer_z",
-                             new ConfigOptionFloat(this->writer().get_position().z() - m_config.z_offset.value));
+                             new ConfigOptionFloat(this->writer().get_position().z() - this->total_z_offset()));
         config.set_key_value("max_layer_z", new ConfigOptionFloat(m_max_layer_z));
         config.set_key_value("filament_extruder_id", new ConfigOptionInt(int(extruder_id)));
         gcode += this->placeholder_parser_process("start_filament_gcode", start_filament_gcode, extruder_id, &config);

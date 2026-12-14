@@ -6,27 +6,33 @@
 #include "GUI_App.hpp"
 #include "InstanceCheck.hpp"
 #include "Plater.hpp"
-#include "format.hpp"
 
 #ifdef _WIN32
 #include "MainFrame.hpp"
 #endif
 
+#include "luminary/platform/concurrency/Thread.hpp"
 #include "luminary/platform/paths/Paths.hpp"
 #include "luminary/platform/process/Process.hpp"
+#include "luminary/platform/instance/InstanceMessage.hpp"
 #include "luminary/config/model/Config.hpp"
+#include "luminary/core/diagnostics/DebugCounters.hpp"
 
 #include "boost/nowide/convert.hpp"
 #include <boost/log/trivial.hpp>
 #include <boost/filesystem/operations.hpp>
-#include <boost/property_tree/ptree.hpp>
-#include <boost/property_tree/json_parser.hpp>
+#include <cstring>
 #include <iostream>
 #include <unordered_map>
 #include <fcntl.h>
 #include <errno.h>
+#ifndef _WIN32
+#include <unistd.h>
+#endif
 #include <optional>
 #include <cstdint>
+#include <chrono>
+#include <thread>
 #include <regex>
 
 #ifdef _WIN32
@@ -97,13 +103,8 @@ static CommandLineAnalysis process_command_line(int argc, char **argv)
     {
         ret.should_send = true;
     }
-    // We do now want escape_strings_cstyle that quotes strings
-    // It would not be possible to use inside json
-    for (const std::string &arg : arguments)
-    {
-        ret.cl_string += escape_string_cstyle(arg);
-        ret.cl_string += ";";
-    }
+    // Each argument in the quoted form unescape_strings_cstyle reads; the message composer JSON-escapes it.
+    ret.cl_string = encode_instance_arguments(arguments);
     BOOST_LOG_TRIVIAL(info) << "single instance: "
                             << (ret.should_send.has_value() ? (*ret.should_send ? "true" : "false") : "undefined")
                             << ". other params: " << ret.cl_string;
@@ -112,7 +113,7 @@ static CommandLineAnalysis process_command_line(int argc, char **argv)
 
 std::string compose_message_json(const std::string &type, const std::string &data)
 {
-    return DSKY::format("{ \"type\" : \"%1%\" , \"data\" : \"%2%\"}", type, data);
+    return compose_instance_message(type, data);
 }
 
 #ifdef _WIN32
@@ -269,7 +270,8 @@ static bool get_lock(const std::string &name, const std::string &path)
             BOOST_LOG_TRIVIAL(debug) << "get_lock(): unable to create datadir !!!";
     }
 
-    if ((fdlock = open(dest_dir.c_str(), O_WRONLY | O_CREAT, 0666)) == -1)
+    // Close-on-exec, so a process this instance starts does not inherit the lock's descriptor
+    if ((fdlock = open(dest_dir.c_str(), O_WRONLY | O_CREAT | O_CLOEXEC, 0666)) == -1)
     {
         BOOST_LOG_TRIVIAL(debug) << "Not creating lockfile.";
         return true;
@@ -277,6 +279,8 @@ static bool get_lock(const std::string &name, const std::string &path)
 
     if (fcntl(fdlock, F_SETLK, &fl) == -1)
     {
+        // Another process holds the lock: this descriptor is of no use, and a retry opens a new one
+        close(fdlock);
         BOOST_LOG_TRIVIAL(debug) << "Not creating lockfile.";
         return true;
     }
@@ -653,23 +657,54 @@ bool instance_check(int argc, char **argv, bool app_config_single_instance)
     if (instance_check_internal::get_lock(lock_name + ".lock", data_dir() + "/cache/") && *cla.should_send)
     {
 #endif
-        instance_check_internal::send_message(instance_check_internal::compose_message_json("CLI", cla.cl_string),
-                                              lock_name);
-        BOOST_LOG_TRIVIAL(error)
-            << "Instance check: Another instance found. This instance will terminate. Lock file of current running instance is located at "
-            << data_dir() <<
+        const std::string message = instance_check_internal::compose_message_json(INSTANCE_MESSAGE_TYPE_CLI,
+                                                                                  cla.cl_string);
+        if (check_instance_message_size(message.size()) == InstanceMessageFault::None)
+        {
+            instance_check_internal::send_message(message, lock_name);
+            BOOST_LOG_TRIVIAL(error)
+                << "Instance check: Another instance found. This instance will terminate. Lock file of current running instance is located at "
+                << data_dir() <<
 #ifdef _WIN32
-            "\\cache\\"
+                "\\cache\\"
 #else // mac & linx
-            "/cache/"
+                "/cache/"
 #endif
-            << lock_name << ".lock";
-        return true;
+                << lock_name << ".lock";
+            return true;
+        }
+        // The running instance refuses a message this large, so this instance opens the command line itself.
+        DBG_COUNT_LOAD("INSTANCE_MESSAGE_NOT_SENT");
+        BOOST_LOG_TRIVIAL(warning) << "Instance check: Another instance found, but the command line makes a message of "
+                                   << message.size() << " bytes, above the limit of " << INSTANCE_MESSAGE_MAX_BYTES
+                                   << ". This instance opens it instead.";
     }
     BOOST_LOG_TRIVIAL(info) << "Instance check: Another instance not found or single-instance not set.";
 
     return false;
 }
+
+#ifndef _WIN32
+bool take_instance_lock()
+{
+    if (instance_check_internal::s_created_lockfile)
+        return true;
+    // Set by instance_check(), which an editor runs before its window
+    const std::string hash = DSKY::wxGetApp().get_instance_hash_string();
+    if (hash.empty())
+        return false;
+    // get_lock() answers true while another process holds the lock or the file cannot be opened. A crashed
+    // process whose main thread has ended can hold the lock a few milliseconds longer while its other threads
+    // exit, so the take is retried for up to a second.
+    for (int attempt = 0; attempt < 50; ++attempt)
+    {
+        if (!instance_check_internal::get_lock(hash + ".lock", data_dir() + "/cache/"))
+            return true;
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+    return false;
+}
+#endif // !_WIN32
 } // namespace Luminary
 
 namespace DSKY
@@ -697,8 +732,8 @@ void OtherInstanceMessageHandler::init(wxEvtHandler *callback_evt_handler)
 #endif //__APPLE__
 
 #ifdef BACKGROUND_MESSAGE_LISTENER
-    m_instance_check_thread = boost::thread((boost::bind(&OtherInstanceMessageHandler::listen_instance_check, this)));
-    m_multicast_listener_thread = boost::thread((boost::bind(&OtherInstanceMessageHandler::listen_multicast, this)));
+    m_instance_check_thread = create_thread("pf_instance", [this]() { listen_instance_check(); });
+    m_multicast_listener_thread = create_thread("pf_multicast", [this]() { listen_multicast(); });
 #endif //BACKGROUND_MESSAGE_LISTENER
 }
 void OtherInstanceMessageHandler::shutdown(MainFrame *main_frame)
@@ -797,14 +832,16 @@ static boost::filesystem::path get_path(const std::string &possible_path)
         BOOST_LOG_TRIVIAL(debug) << "empty";
         return boost::filesystem::path();
     }
-    if (boost::filesystem::exists(possible_path))
+    // The error_code overloads: a name the file system refuses is not a path, never an exception.
+    boost::system::error_code ec;
+    if (boost::filesystem::exists(possible_path, ec))
     {
         BOOST_LOG_TRIVIAL(debug) << "is path";
         return boost::filesystem::path(possible_path);
     }
     else if (possible_path[0] == '\"')
     {
-        if (boost::filesystem::exists(possible_path.substr(1, possible_path.size() - 2)))
+        if (boost::filesystem::exists(possible_path.substr(1, possible_path.size() - 2), ec))
         {
             BOOST_LOG_TRIVIAL(debug) << "is path in quotes";
             return boost::filesystem::path(possible_path.substr(1, possible_path.size() - 2));
@@ -824,35 +861,33 @@ void OtherInstanceMessageHandler::multicast_message(const std::string &message_t
 
 void OtherInstanceMessageHandler::handle_message_type_cli(const std::string &data)
 {
+    // The arguments after the executable path of the instance that sent the message.
     std::vector<std::string> args;
-    bool parsed = unescape_strings_cstyle(data, args);
-    assert(parsed);
-    if (!parsed)
+    std::string error;
+    const InstanceMessageFault fault = instance_cli_arguments(data, args, error);
+    if (fault != InstanceMessageFault::None)
     {
-        BOOST_LOG_TRIVIAL(error) << "message from other instance is incorrectly formatted: " << data;
+        drop_message(fault, error);
         return;
     }
 
     std::vector<boost::filesystem::path> paths;
     std::vector<std::string> downloads;
-    // Skip the first argument, it is the path to the slicer executable.
-    auto it = args.begin();
-    for (++it; it != args.end(); ++it)
+    for (const std::string &arg : args)
     {
-        BOOST_LOG_TRIVIAL(debug) << *it;
-        boost::filesystem::path p = MessageHandlerInternal::get_path(*it);
+        BOOST_LOG_TRIVIAL(debug) << arg;
+        boost::filesystem::path p = MessageHandlerInternal::get_path(arg);
         if (!p.string().empty())
             paths.emplace_back(p);
 #ifdef _WIN32
-        else if (it->rfind("preflight://open/?file=", 0) == 0)
+        else if (arg.rfind("preflight://open/?file=", 0) == 0)
 #else
-        else if (it->rfind("preflight://open?file=", 0) == 0)
+        else if (arg.rfind("preflight://open?file=", 0) == 0)
 #endif
-            downloads.emplace_back(*it);
-        else if (it->rfind("preflight://login", 0) == 0)
+            downloads.emplace_back(arg);
+        else if (arg.rfind("preflight://login", 0) == 0)
         {
-            wxPostEvent(m_callback_evt_handler,
-                        LoginOtherInstanceEvent(DSKY::EVT_LOGIN_OTHER_INSTANCE, std::string(*it)));
+            wxPostEvent(m_callback_evt_handler, LoginOtherInstanceEvent(DSKY::EVT_LOGIN_OTHER_INSTANCE, arg));
         }
     }
     if (!paths.empty())
@@ -875,38 +910,55 @@ void OtherInstanceMessageHandler::handle_message_type_store_read(const std::stri
 
 void OtherInstanceMessageHandler::handle_message(const std::string &message)
 {
-    BOOST_LOG_TRIVIAL(info) << "message from other instance: " << message;
     // message in format { "type" : "TYPE", "data" : "data" }
     // types: CLI, STORE_READ
-    std::string type;
-    std::string data;
-    try
+    InstanceMessage parsed;
+    std::string error;
+    const InstanceMessageFault fault = read_instance_message(message, parsed, error);
+    if (fault != InstanceMessageFault::None)
     {
-        std::stringstream ss(message);
-        boost::property_tree::ptree ptree;
-        boost::property_tree::read_json(ss, ptree);
-        if (const auto action = ptree.get_optional<std::string>("type"); action)
-        {
-            type = *action;
-        }
-        if (const auto data_opt = ptree.get_optional<std::string>("data"); data_opt)
-        {
-            data = *data_opt;
-        }
-    }
-    catch (const std::exception &e)
-    {
-        BOOST_LOG_TRIVIAL(error) << "Could not parse other instance message: " << e.what();
+        drop_message(fault, error);
         return;
     }
-    assert(!type.empty());
-    assert(m_message_handlers.find(type) !=
-           m_message_handlers.end()); // this assert means there is an message type that has no handling.
-    if (m_message_handlers.find(type) != m_message_handlers.end())
+    BOOST_LOG_TRIVIAL(info) << "message from other instance: " << message;
+    // Any window of this process receives WM_COPYDATA, before init() and after shutdown() too.
+    if (m_callback_evt_handler == nullptr)
     {
-        m_message_handlers[type](data);
+        DBG_COUNT_LOAD("INSTANCE_MESSAGE_NOT_LISTENING");
+        BOOST_LOG_TRIVIAL(warning) << "Message from another instance dropped (INSTANCE_MESSAGE_NOT_LISTENING): it "
+                                      "arrived while the message handler was not running";
+        return;
     }
+    const auto handler = m_message_handlers.find(parsed.type);
+    if (handler == m_message_handlers.end())
+    {
+        drop_message(InstanceMessageFault::Malformed, "the message type has no handler");
+        return;
+    }
+    handler->second(parsed.data);
 }
+
+void OtherInstanceMessageHandler::drop_message(InstanceMessageFault fault, const std::string &reason)
+{
+    const char *counter = count_instance_message_fault(fault);
+    BOOST_LOG_TRIVIAL(warning) << "Message from another instance dropped (" << counter << "): " << reason;
+}
+
+#ifdef _WIN32
+void OtherInstanceMessageHandler::handle_message_utf16(const void *data, size_t bytes)
+{
+    static_assert(sizeof(wchar_t) == sizeof(char16_t), "WM_COPYDATA text is UTF-16");
+    size_t units = 0;
+    const InstanceMessageFault fault = check_utf16_instance_buffer(data, bytes, units);
+    if (fault != InstanceMessageFault::None)
+    {
+        drop_message(fault, data == nullptr ? std::string("the WM_COPYDATA buffer is null")
+                                            : "the WM_COPYDATA buffer holds " + std::to_string(bytes) + " bytes");
+        return;
+    }
+    handle_message(boost::nowide::narrow(static_cast<const wchar_t *>(data), units));
+}
+#endif //_WIN32
 
 #ifdef __APPLE__
 void OtherInstanceMessageHandler::handle_message_other_closed()
@@ -916,6 +968,21 @@ void OtherInstanceMessageHandler::handle_message_other_closed()
 #endif //__APPLE__
 
 #ifdef BACKGROUND_MESSAGE_LISTENER
+
+// The string argument of a D-Bus method call, checked for size before it is copied; the scan stops one byte
+// past the limit.
+static bool dbus_message_text_accepted(const char *text)
+{
+    const size_t bytes = text == nullptr ? 0 : ::strnlen(text, INSTANCE_MESSAGE_MAX_BYTES + 1);
+    const InstanceMessageFault fault = check_instance_message_size(bytes);
+    if (fault == InstanceMessageFault::None)
+        return true;
+    OtherInstanceMessageHandler::drop_message(fault, fault == InstanceMessageFault::Empty
+                                                         ? std::string("the D-Bus message is empty")
+                                                         : "the D-Bus message is longer than the limit of " +
+                                                               std::to_string(INSTANCE_MESSAGE_MAX_BYTES) + " bytes");
+    return false;
+}
 
 namespace InstanceCheckMessageHandlerDBusInternal
 {
@@ -963,6 +1030,8 @@ static void handle_method_another_instance(DBusConnection *connection, DBusMessa
         dbus_error_free(&err);
         return;
     }
+    if (!dbus_message_text_accepted(text))
+        return;
     wxGetApp().other_instance_message_handler()->handle_message(text);
 
     evt_handler = wxGetApp().plater();
@@ -1122,7 +1191,6 @@ static void handle_method_message(DBusConnection *connection, DBusMessage *reque
     BOOST_LOG_TRIVIAL(debug) << __FUNCTION__;
     DBusError err;
     char *text = nullptr;
-    wxEvtHandler *evt_handler;
 
     dbus_error_init(&err);
     dbus_message_get_args(request, &err, DBUS_TYPE_STRING, &text, DBUS_TYPE_INVALID);
@@ -1132,6 +1200,8 @@ static void handle_method_message(DBusConnection *connection, DBusMessage *reque
         dbus_error_free(&err);
         return;
     }
+    if (!dbus_message_text_accepted(text))
+        return;
     wxGetApp().other_instance_message_handler()->handle_message(text);
 }
 

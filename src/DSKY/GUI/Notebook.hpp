@@ -59,7 +59,6 @@ public:
     wxString GetPageText(size_t n) const;
 
 private:
-    wxWindow *m_parent;
     wxFlexGridSizer *m_buttons_sizer;
     wxBoxSizer *m_sizer;
 #ifdef _WIN32
@@ -149,6 +148,13 @@ public:
     {
         DoInvalidateBestSize();
         return InsertPage(GetPageCount(), page, text, bmp_name, bSelect);
+    }
+
+    // The book control's own AddPage, passed straight through. It has no default arguments, so a call with an
+    // icon name still reaches the AddPage above.
+    bool AddPage(wxWindow *page, const wxString &text, bool bSelect, int imageId) override
+    {
+        return wxBookCtrlBase::AddPage(page, text, bSelect, imageId);
     }
 
     // Page management
@@ -377,6 +383,4 @@ private:
     wxShowEffect m_showEffect, m_hideEffect;
 
     unsigned m_showTimeout, m_hideTimeout;
-
-    ButtonsListCtrl *m_ctrl{nullptr};
 };

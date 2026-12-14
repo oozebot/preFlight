@@ -6,6 +6,7 @@
 
 #include "GUI_App.hpp"
 #include "luminary/core/diagnostics/DebugCounters.hpp"
+#include "luminary/platform/concurrency/Thread.hpp"
 
 #include <boost/log/trivial.hpp>
 #include <boost/nowide/cstdio.hpp>
@@ -95,6 +96,7 @@ long long now_ms()
 // The counters the exit block always lists, zeros included, whether or not their site ran, so a
 // reader of the block can tell a counter that stayed at zero from one that was renamed
 const char *const ALWAYS_LISTED[] = {"EXTRUDERS_CAPPED",
+                                     "GUI_AUTO_YES_TEXT_MISMATCH",
                                      "GUI_BUDGET_SOFT_CEILING",
                                      "GUI_QUESTION_DIALOG_AUTO_ANSWERED",
                                      "GUI_SCROLL_CONTENT_OVERFLOW",
@@ -184,24 +186,26 @@ private:
         // The snapshots only see the counts at their own sites; the sampler sees the peaks between them,
         // a synchronous page build included. A rise of PEAK_STEP in either peak is written as a
         // "sampler.peak" line, so a run that crashes or is stopped still records how high it went.
-        m_sampler = std::thread(
-            [this]()
-            {
-                constexpr long PEAK_STEP = 250;
-                Counts written;
-                std::unique_lock<std::mutex> lock(m_stop_mutex);
-                while (!m_stop_cv.wait_for(lock, std::chrono::milliseconds(20), [this]() { return m_stop; }))
-                {
-                    const Counts counts = current_counts();
-                    note_peak(counts);
-                    check_soft_ceiling(counts);
-                    if (m_peak_gdi.load() >= written.gdi + PEAK_STEP || m_peak_user.load() >= written.user + PEAK_STEP)
-                    {
-                        written = {m_peak_gdi.load(), m_peak_user.load()};
-                        line("sampler.peak", counts, nullptr, true);
-                    }
-                }
-            });
+        m_sampler = Luminary::start_thread("pf_gui_budget",
+                                           [this]()
+                                           {
+                                               constexpr long PEAK_STEP = 250;
+                                               Counts written;
+                                               std::unique_lock<std::mutex> lock(m_stop_mutex);
+                                               while (!m_stop_cv.wait_for(lock, std::chrono::milliseconds(20),
+                                                                          [this]() { return m_stop; }))
+                                               {
+                                                   const Counts counts = current_counts();
+                                                   note_peak(counts);
+                                                   check_soft_ceiling(counts);
+                                                   if (m_peak_gdi.load() >= written.gdi + PEAK_STEP ||
+                                                       m_peak_user.load() >= written.user + PEAK_STEP)
+                                                   {
+                                                       written = {m_peak_gdi.load(), m_peak_user.load()};
+                                                       line("sampler.peak", counts, nullptr, true);
+                                                   }
+                                               }
+                                           });
 #endif
     }
 
@@ -279,6 +283,18 @@ void measure(const std::string &tag, long long value)
         Trace::inst().line(tag, counts, &value);
 }
 
+void event(const std::string &tag)
+{
+    if (!Trace::inst().on())
+        return;
+    // One line per event: tabs and line breaks in the tag would split the trace's columns
+    std::string flat = tag;
+    for (char &c : flat)
+        if (c == '\t' || c == '\n' || c == '\r')
+            c = ' ';
+    Trace::inst().line(flat, current_counts(), nullptr, true);
+}
+
 void content_height(const std::string &tag, int height, bool &overflowing)
 {
     if (!tag.empty() && Trace::inst().on())
@@ -299,14 +315,19 @@ void content_height(const std::string &tag, int height, bool &overflowing)
 }
 
 #ifdef PREFLIGHT_TEST_HOOKS
-void dialog_dismissed(const std::string &title, bool question)
+void dialog_dismissed(const std::string &title, bool question, bool agreed)
 {
     // One line per dialog: tabs and line breaks in a title would split the trace's columns
     std::string flat = title;
     for (char &c : flat)
         if (c == '\t' || c == '\n' || c == '\r')
             c = ' ';
-    if (question)
+    if (question && agreed)
+    {
+        DBG_COUNT_LOAD("GUI_QUESTION_DIALOG_AUTO_ANSWERED");
+        BOOST_LOG_TRIVIAL(warning) << "PREFLIGHT_AUTO_DISMISS_YES answered Yes to a question: " << flat;
+    }
+    else if (question)
     {
         DBG_COUNT_LOAD("GUI_QUESTION_DIALOG_AUTO_ANSWERED");
         BOOST_LOG_TRIVIAL(error) << "PREFLIGHT_AUTO_DISMISS_DIALOGS declined a question (Cancel, else No): " << flat;

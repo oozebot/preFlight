@@ -3,6 +3,7 @@
 ///|/ Released under AGPLv3 or higher
 ///|/
 #include "PrintChunks.hpp"
+#include "PoolThreads.hpp"
 #include "PreparedLoadData.hpp" // path_vertex_view
 #include "Settings.hpp"
 #include "ViewRange.hpp"
@@ -247,20 +248,7 @@ void parallel_blocks(size_t count, size_t block, unsigned threads, const Work &w
         }
     };
     const size_t helpers = blocks > 1 ? std::min<size_t>(threads, blocks) - 1 : 0;
-    std::vector<std::thread> pool;
-    try
-    {
-        pool.reserve(helpers);
-        for (size_t t = 0; t < helpers; ++t)
-            pool.emplace_back(worker);
-    }
-    catch (...)
-    {
-        // The threads started share the blocks with the calling thread
-    }
-    worker();
-    for (std::thread &thread : pool)
-        thread.join();
+    run_on_pool(helpers, [&worker](bool) { worker(); });
     if (error)
         std::rethrow_exception(error);
 }

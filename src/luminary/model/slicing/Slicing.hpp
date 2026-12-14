@@ -169,6 +169,14 @@ inline bool equal_layering(const SlicingParameters &sp1, const SlicingParameters
 typedef std::pair<coordf_t, coordf_t> t_layer_height_range;
 typedef std::map<t_layer_height_range, ModelConfig> t_layer_config_ranges;
 
+// A layer height the layer generator can step by: a finite number of at least 0.01 mm. A smaller height, zero or a
+// negative one never lifts the next layer, and the generator would fill memory at one height.
+bool layer_height_usable(coordf_t layer_height);
+
+// Every height of a layer height profile (its odd entries) is one layer_height_usable() accepts.
+bool layer_height_profile_heights_usable(const std::vector<coordf_t> &layer_height_profile);
+
+// A range whose layer height is missing or not usable slices at the object's layer height.
 std::vector<coordf_t> layer_height_profile_from_ranges(const SlicingParameters &slicing_params,
                                                        const t_layer_config_ranges &layer_config_ranges);
 

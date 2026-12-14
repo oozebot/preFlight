@@ -65,6 +65,48 @@ struct LeastVisible
 // perimeter carries no paint.
 std::optional<SeamChoice> choose_painted_seam(const Perimeters::Perimeter &perimeter, const Vec2d &reference_position,
                                               const double max_detour);
+
+// A vertex of a painted run that turns more than 55 degrees, and its turn (radians, either way).
+struct RunCorner
+{
+    Vec2d position;
+    double turn;
+};
+
+// A corner takes a painted seam only when it lies within this distance (mm) of where the paint puts the seam.
+constexpr double corner_reach = 0.25;
+
+// Of the corners within corner_reach of place, the sharpest, the nearer when two are as sharp. Empty when none is.
+std::optional<Vec2d> corner_within_reach(const std::vector<RunCorner> &corners, const Vec2d &place);
+
+// The seam target of a painted perimeter: the corner within reach of its chosen painted run's arc-length midpoint,
+// else that midpoint; whether that run is freehand paint; whether the target is a corner; the run's midpoint,
+// which a straightened stroke is fitted to and strokes are grouped by; and every corner the run covers, which a
+// straightened stroke tests against its line instead.
+struct PaintedTarget
+{
+    Vec2d position;
+    bool freehand{false};
+    bool corner{false};
+    Vec2d midpoint{Vec2d::Zero()};
+    std::vector<RunCorner> corners{};
+};
+
+// The paint centerline of a shell, one entry per slice (empty outside every stroke; a
+// paint-free slice inside a stroke has the point at its height between its painted
+// neighbours), and its strokes: the painted slices split where the paint stops for more than one
+// slice and 0.8 mm of height, jumps more than 3 mm sideways, or changes between straightened and
+// freehand, each stroke its painted slice indices in order. A straightened stroke is one straight
+// line fitted through its run midpoints by height, joined with the stroke it continues in another
+// shell; a freehand stroke keeps each slice's own target.
+struct PaintedLine
+{
+    std::vector<std::optional<Vec2d>> positions;
+    std::vector<std::vector<std::size_t>> strokes;
+    // Per stroke, true for freehand paint.
+    std::vector<bool> stroke_freehand;
+};
+PaintedLine get_painted_line(const Shells::Shell<> &shell);
 } // namespace Impl
 
 struct VisibilityCalculator
@@ -91,10 +133,13 @@ std::vector<std::vector<SeamPerimeterChoice>> get_object_seams(Shells::Shells<> 
                                                                const SeamChoiceVisibility &visibility_calculator,
                                                                const Params &params);
 
-// The painted column of a shell, one entry per slice: the trend-filtered paint centerline of a
-// painted slice, a paint-free slice between two painted ones interpolated between them, nothing
-// below the first or above the last painted slice. Every seam mode places its painted
-// perimeters on it, so a painted line reads the same whichever mode the rest of the object uses.
+// The painted column of each shell, one entry per slice: on its stroke's straight line when the
+// paint is straightened (a stroke that goes on in another shell, where a layer's outline splits
+// around a hole or joins above it, is one line), the slice's own target when it is freehand; a
+// paint-free slice inside a stroke between its painted neighbours; nothing outside the strokes,
+// between two of them included. Every seam
+// mode places its painted perimeters on it, so a painted line reads the same whichever mode the
+// rest of the object uses.
 using PaintedColumn = std::vector<std::optional<Vec2d>>;
 std::vector<PaintedColumn> get_painted_columns(const Shells::Shells<> &shells);
 

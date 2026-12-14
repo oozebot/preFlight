@@ -56,6 +56,9 @@ void BoostThreadWorker::WorkerMessage::deliver(BoostThreadWorker &runner)
 
 void BoostThreadWorker::run()
 {
+    // The jobs' parallel loops (arrange, emboss) run outside a slice, so their TBB workers are registered as well
+    TBBWorkerRegistrar pool_workers;
+
     bool stop = false;
 
     while (!stop)
@@ -107,11 +110,11 @@ BoostThreadWorker::BoostThreadWorker(std::shared_ptr<ProgressIndicator> pri, boo
     if (m_progress)
         m_progress->set_cancel_callback([this]() { cancel(); });
 
-    m_thread = create_thread(attribs, [this] { this->run(); });
-
-    std::string nm{name};
-    if (!nm.empty())
-        set_thread_name(m_thread, name);
+    // The thread takes the worker's name, with pf_ in front unless the name starts with it already
+    const std::string thread_name = m_name.empty()                ? std::string("pf_job")
+                                    : m_name.rfind("pf_", 0) == 0 ? m_name
+                                                                  : "pf_" + m_name;
+    m_thread = create_thread(thread_name.c_str(), attribs, [this] { this->run(); });
 }
 
 constexpr int ABORT_WAIT_MAX_MS = 10000;

@@ -12,6 +12,8 @@
 #include "GuiBudget.hpp"
 #ifdef PREFLIGHT_TEST_HOOKS
 #include "GuiTestHooks.hpp"
+// The calibration test hook's script
+#include "CalibrationTestHooks.hpp"
 #endif
 #include "Widgets/GdiCache.hpp"
 #include "GUI_Init.hpp" // IWYU pragma: keep
@@ -36,13 +38,16 @@
 #include "DSKY/GUI/I18N.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <functional>
 #include <iterator>
 #include <exception>
 #include <cstdlib>
 #include <regex>
 #include <string_view>
+#include <optional>
 #include <boost/nowide/fstream.hpp>
+#include <boost/nowide/cstdio.hpp>
 #include <boost/algorithm/string/predicate.hpp>
 #include <boost/algorithm/string.hpp>
 #include <boost/format.hpp>
@@ -84,10 +89,14 @@
 
 #include "luminary/platform/concurrency/WorkerPolicy.hpp"
 #include "luminary/platform/files/FileIO.hpp"
+#include "luminary/platform/instance/StartFiles.hpp"
+#include "luminary/platform/process/Process.hpp"
 #include "luminary/platform/paths/Paths.hpp"
 #include "luminary/platform/concurrency/CpuAffinity.hpp"
 #include "luminary/model/scene/Model.hpp"
 #include "luminary/presets/bundle/PresetBundle.hpp"
+#include "luminary/config/bed_types/BedTypes.hpp"
+#include "luminary/config/nozzles/Nozzles.hpp"
 #include "luminary/colour/rgb/Color.hpp"
 #include "luminary/platform/paths/Paths.hpp"
 
@@ -100,6 +109,9 @@
 #include "RenderDiagnostics.hpp"
 #include "RenderCrashGuard.hpp"
 #include "luminary/core/diagnostics/DebugCounters.hpp"
+// The crash report: the restarted instance's start, the recovery's polling timer and the launch notice
+#include "luminary/platform/crash/CrashReport.hpp"
+#include "CrashRecovery.hpp"
 
 #include "../Utils/PresetUpdater.hpp"
 #include "../Utils/PresetUpdaterWrapper.hpp"
@@ -114,9 +126,12 @@
 #include "ConfigSnapshotDialog.hpp"
 #include "DSKY/GUI/Preferences.hpp" // IWYU pragma: keep
 #include "Tab.hpp"
+#include "BedTypesDialog.hpp"
+#include "NozzlesDialog.hpp"
 #include "SysInfoDialog.hpp"
 #include "KBShortcutsDialog.hpp"
 #include "UpdateDialogs.hpp"
+#include "ReleaseNotesDialog.hpp"
 #include "Mouse3DController.hpp"
 #include "RemovableDriveManager.hpp"
 #include "InstanceCheck.hpp" // IWYU pragma: keep
@@ -755,6 +770,11 @@ static std::string engine_translate_callback(const char *s)
     return wxGetTranslation(wxString(s, wxConvUTF8)).utf8_str().data();
 }
 
+static std::string engine_translate_plural_callback(const char *singular, const char *plural, unsigned int n)
+{
+    return wxGetTranslation(wxString(singular, wxConvUTF8), wxString(plural, wxConvUTF8), n).utf8_str().data();
+}
+
 #ifdef WIN32
 #if !wxVERSION_EQUAL_OR_GREATER_THAN(3, 1, 3)
 static void register_win32_dpi_event()
@@ -893,14 +913,11 @@ static void register_win32_device_notification_event()
     wxWindow::MSWRegisterMessageHandler(WM_COPYDATA,
                                         [](wxWindow *win, WXUINT /* nMsg */, WXWPARAM wParam, WXLPARAM lParam)
                                         {
-                                            COPYDATASTRUCT *copy_data_structure = {0};
-                                            copy_data_structure = (COPYDATASTRUCT *) lParam;
-                                            if (copy_data_structure->dwData == 1)
-                                            {
-                                                LPCWSTR arguments = (LPCWSTR) copy_data_structure->lpData;
-                                                DSKY::wxGetApp().other_instance_message_handler()->handle_message(
-                                                    into_u8(arguments));
-                                            }
+                                            // The buffer is read no further than cbData; the handler checks it.
+                                            const COPYDATASTRUCT *copy_data_structure = (const COPYDATASTRUCT *) lParam;
+                                            if (copy_data_structure != nullptr && copy_data_structure->dwData == 1)
+                                                DSKY::wxGetApp().other_instance_message_handler()->handle_message_utf16(
+                                                    copy_data_structure->lpData, copy_data_structure->cbData);
                                             return true;
                                         });
 }
@@ -956,6 +973,96 @@ static void generic_exception_handle()
     }
 }
 
+// The release notes since the last release the user dismissed. Without a usable release_notes_seen the baseline is
+// derived and stored first (release_notes_seen()) from the version the config held when loaded, so post_init calls
+// this before it overwrites that version. Dismiss stores the running version; Cancel stores nothing, so the notes
+// return at the next start.
+static void show_release_notes(AppConfig &config, const PresetBundle &bundle)
+{
+    const Semver running = release_of(SEMVER);
+    const auto is_user_printer = [](const Preset &preset)
+    {
+        return preset.is_user() && !preset.is_external;
+    };
+    const bool has_user_printers = std::any_of(bundle.printers.begin(), bundle.printers.end(), is_user_printer);
+    const ReleaseNotesSeen baseline = release_notes_seen(config.get("release_notes_seen"), config.orig_version(),
+                                                         has_user_printers, running);
+    if (baseline.derived)
+        config.set("release_notes_seen", baseline.seen.to_string());
+
+    const std::vector<ReleaseNote> notes =
+        select_release_notes(load_release_notes(resources_dir() + "/release_notes.json"), baseline.seen, running);
+    if (notes.empty())
+        return;
+    ReleaseNotesDialog dialog(nullptr, notes, ReleaseNotesDialog::Mode::Startup);
+    if (dialog.ShowModal() == wxID_OK)
+    {
+        config.set("release_notes_seen", running.to_string());
+        config.save();
+    }
+}
+
+// The notes of the running release, whatever was dismissed
+static std::vector<ReleaseNote> running_release_notes()
+{
+    return release_notes_of(load_release_notes(resources_dir() + "/release_notes.json"), SEMVER);
+}
+
+bool GUI_App::has_release_notes() const
+{
+    return !running_release_notes().empty();
+}
+
+// Help > Important Changes: no config change
+void GUI_App::release_notes()
+{
+    const std::vector<ReleaseNote> notes = running_release_notes();
+    // The menu item exists only when there are notes
+    if (notes.empty())
+        return;
+    ReleaseNotesDialog dialog(mainframe, notes, ReleaseNotesDialog::Mode::Review);
+    dialog.ShowModal();
+}
+
+// Sorts the names of a start before anything is loaded. Counts each empty name and each name that names nothing,
+// logs the latter, and appends them to missing.
+static Luminary::StartFiles sort_start_names(const std::vector<std::string> &names, std::vector<std::string> &missing)
+{
+    // The error_code overload: a name the file system refuses names nothing, never an exception
+    const auto exists = [](const std::string &name)
+    {
+        boost::system::error_code ec;
+        return boost::filesystem::exists(boost::filesystem::path(name), ec);
+    };
+    const Luminary::StartFiles files = Luminary::classify_start_files(names, exists);
+    for (size_t i = 0; i < files.empty_count; ++i)
+        DBG_COUNT_LOAD("START_ARGUMENT_EMPTY");
+    for (const std::string &name : files.missing)
+    {
+        DBG_COUNT_LOAD("START_FILE_NOT_FOUND");
+        BOOST_LOG_TRIVIAL(error) << "Start file not found: " << name;
+        missing.push_back(name);
+    }
+    return files;
+}
+
+// Whether the plate holds an object read from this file.
+static bool plate_holds_object_from(const Luminary::Model &model, const std::string &file)
+{
+    for (const Luminary::ModelObject *object : model.objects)
+    {
+        if (object->input_file.empty())
+            continue;
+        // equivalent is indifferent to the slash direction the plater writes
+        boost::system::error_code ec;
+        if (boost::filesystem::equivalent(boost::filesystem::path(object->input_file), boost::filesystem::path(file),
+                                          ec) &&
+            !ec)
+            return true;
+    }
+    return false;
+}
+
 void GUI_App::post_init()
 {
     assert(initialized());
@@ -966,10 +1073,25 @@ void GUI_App::post_init()
     if (m_imgui)
         m_imgui->refresh_style();
 
+    // Before anything given on the command line is loaded
+    if (!this->is_gcode_viewer())
+        show_release_notes(*app_config, *preset_bundle);
+
+    // The start's names that name nothing, shown in one box once post_init has returned
+    std::vector<std::string> missing;
     if (this->is_gcode_viewer())
     {
-        if (!this->init_params->input_files.empty())
-            this->plater()->load_gcode(wxString::FromUTF8(this->init_params->input_files[0].c_str()));
+        const Luminary::StartFiles files = sort_start_names(this->init_params->input_files, missing);
+        if (files.load.size() == 1)
+            this->plater()->load_gcode(wxString::FromUTF8(files.load.front().c_str()));
+        else if (files.load.size() > 1)
+        {
+            // The loader says it opens only one G-code at a time and loads none
+            wxArrayString names;
+            for (const std::string &name : files.load)
+                names.Add(from_u8(name));
+            this->plater()->load_files(names);
+        }
     }
     else if (this->init_params->start_downloader)
     {
@@ -981,31 +1103,40 @@ void GUI_App::post_init()
             show_substitutions_info(this->init_params->preset_substitutions);
         plater()->notify_capped_printer_presets();
 
-        if (!this->init_params->load_configs.empty())
+        const Luminary::StartFiles configs = sort_start_names(this->init_params->load_configs, missing);
+        // Only when the last name given exists: no earlier name is applied in its place
+        if (!this->init_params->load_configs.empty() && !configs.load.empty() &&
+            configs.load.back() == this->init_params->load_configs.back())
             // Load the last config to give it a name at the UI. The name of the preset may be later
             // changed by loading an AMF or 3MF.
             // A print, filament or printer profile passed here is loaded as if it were a full config.
-            this->mainframe->load_config_file(this->init_params->load_configs.back());
+            this->mainframe->load_config_file(configs.load.back());
         // If loading a 3MF file, the config is loaded from the last one.
         if (!this->init_params->input_files.empty())
         {
-            wxArrayString fns;
-            for (const std::string &name : this->init_params->input_files)
-                fns.Add(from_u8(name));
-            if (plater()->load_files(fns) && this->init_params->input_files.size() == 1)
+            const Luminary::StartFiles files = sort_start_names(this->init_params->input_files, missing);
+            // The project is named by the plater where it loads as a project
+            if (!files.load.empty())
             {
-                // Update application titlebar when opening a project file
-                const std::string &filename = this->init_params->input_files.front();
-                if (boost::algorithm::iends_with(filename, ".3mf"))
-                    this->plater()->set_project_filename(from_u8(filename));
+                wxArrayString fns;
+                for (const std::string &name : files.load)
+                    fns.Add(from_u8(name));
+                plater()->load_files(fns);
             }
 #ifdef PREFLIGHT_TEST_HOOKS
             GuiTestHooks::on_loaded(*this);
 #endif
             if (this->init_params->delete_after_load)
             {
-                for (const std::string &p : this->init_params->input_files)
+                for (const std::string &p : files.load)
                 {
+                    // A file that did not load, loaded as settings only or was declined stays
+                    if (!plate_holds_object_from(plater()->model(), p))
+                    {
+                        DBG_COUNT_LOAD("START_FILE_KEPT_NOT_LOADED");
+                        BOOST_LOG_TRIVIAL(warning) << "Start file kept, the plate holds no object from it: " << p;
+                        continue;
+                    }
                     boost::system::error_code ec;
                     boost::filesystem::remove(boost::filesystem::path(p), ec);
                     if (ec)
@@ -1042,8 +1173,10 @@ void GUI_App::post_init()
         }
     }
 
-    // The render settings the startup rescue lowered, once the window is up, every line shown
-    if (const std::string notice = RenderCrashGuard::get().rescue_notice(); !notice.empty())
+    // The render settings the user chose to lower at startup, once the window is up, every line shown. One notice per
+    // launch: a crash notice shown at this launch carries this text instead.
+    if (const std::string notice = RenderCrashGuard::get().rescue_notice();
+        !CrashRecovery::show_launch_notice(notice) && !notice.empty())
         notification_manager()->push_notification(
             NotificationType::CustomNotification, NotificationManager::NotificationLevel::WarningNotificationLevel,
             notice, _u8L("Open Preferences."),
@@ -1120,13 +1253,28 @@ void GUI_App::post_init()
             });
     }
 
-    // Set preFlight version and save to preFlight.ini or preFlightGcodeViewer.ini.
+    // Set preFlight version and save to preFlight.ini or preFlightGcodeViewer.ini. In the editor the release notes
+    // baseline was stored above from the version this replaces, so every save from here on carries both.
     app_config->set("version", PREFLIGHT_VERSION);
 
 #ifdef _WIN32
     // Sets window property to mainframe so other instances can indentify it.
     OtherInstanceMessageHandler::init_windows_properties(mainframe, m_instance_hash_int);
 #endif //WIN32
+
+    // Shown from the event loop, after the start's loads, with the instance already findable
+    if (!missing.empty())
+        CallAfter(
+            [this, missing]()
+            {
+                // The frame has shut down: no box over a frame that is going
+                if (plater_ == nullptr)
+                    return;
+                wxString text = _L("Unable to open the selected file.");
+                for (const std::string &name : missing)
+                    text += "\n" + from_u8(name);
+                show_error(mainframe, text);
+            });
 }
 
 IMPLEMENT_APP(GUI_App)
@@ -1551,12 +1699,18 @@ bool GUI_App::OnInit()
 {
     try
     {
-        return on_init_inner();
+        // A start that ends here (a declined question, a missing resource) is a clean exit for the crash report:
+        // wx calls no OnExit() after a failed OnInit()
+        const bool started = on_init_inner();
+        if (!started)
+            Luminary::crash::clean_exit();
+        return started;
     }
     catch (const std::exception &)
     {
         // A failed start is not a crash while drawing
         RenderCrashGuard::get().end_session();
+        Luminary::crash::clean_exit();
         generic_exception_handle();
         return false;
     }
@@ -1603,8 +1757,11 @@ void GUI_App::jump_to_option(const std::string &composite_key)
             // Regularly searcher is sorted in respect to the options labels,
             // so resort searcher before get an option
             m_searcher->sort_options_by_key();
-            const Search::Option &opt = m_searcher->get_option(opt_key, tab->type());
-            tab->activate_option(opt_key, into_u8(opt.category));
+            const Search::Option *opt = m_searcher->get_option(opt_key, tab->type());
+            if (opt)
+                tab->activate_option(opt_key, into_u8(opt->category));
+            else
+                DBG_COUNT_LOAD("SEARCH_KEY_NOT_FOUND"); // no entry has the key: no jump
 
             // Revert sort of searcher back
             m_searcher->sort_options_by_label();
@@ -1676,6 +1833,14 @@ static void flush_theme_load_error()
 
 bool GUI_App::on_init_inner()
 {
+    // An instance started by a crash restart writes the crashed process's dump and ends that process before any
+    // window exists; a dump-only helper does only that and exits here with code 0
+    if (init_params != nullptr && CrashRecovery::on_startup(init_params->argc, init_params->argv))
+    {
+        SetErrorExitCode(0);
+        return false;
+    }
+
     // The GUI budget trace's first line; under PREFLIGHT_GUI_BUDGET its peak sampler starts here
     GuiBudget::snapshot("app.init");
 
@@ -1929,6 +2094,11 @@ bool GUI_App::on_init_inner()
         }
     }
 #endif
+
+    // Before the splash screen, which stays on top of a dialog, and before any canvas or GL context: a session that
+    // ended while drawing with render settings it had not proven, or ended without a crash report, has the user asked
+    // whether to lower them
+    RenderCrashGuard::get().ask_after_crash(*app_config, is_editor());
 
     SplashScreen *scrn = nullptr;
     if (app_config->get_bool("show_splash_screen"))
@@ -2226,6 +2396,10 @@ bool GUI_App::on_init_inner()
     {
         delayed_error_load_presets = ex.what();
     }
+    // A printer profile file whose load gave How to apply limits another mode is saved with that mode, also when the
+    // load threw for another file
+    if (is_editor())
+        preset_bundle->printers.save_limits_usage_switches();
 
 #ifdef WIN32
 #if !wxVERSION_EQUAL_OR_GREATER_THAN(3, 1, 3)
@@ -2236,6 +2410,7 @@ bool GUI_App::on_init_inner()
 
     // Let the engine know the callback, which will translate messages on demand.
     Luminary::I18N::set_translate_callback(engine_translate_callback);
+    Luminary::I18N::set_translate_plural_callback(engine_translate_plural_callback);
 
     // application frame
     if (scrn && is_editor())
@@ -2244,8 +2419,8 @@ bool GUI_App::on_init_inner()
     if (!delayed_error_load_presets.empty())
         show_error(nullptr, delayed_error_load_presets);
 
-    // Before the canvases (their MSAA probe) and the GL context (its shader compilation) exist: a session that ended
-    // while drawing with render settings it had not proven gets lighter ones, and this session is guarded the same way
+    // Before the canvases (their MSAA probe) and the GL context (its shader compilation) exist: this session's first
+    // frames are guarded under the render settings the startup question left
     RenderCrashGuard::get().start_session(*app_config, is_editor());
 
     mainframe = new MainFrame(get_app_font_pt_size(app_config));
@@ -2333,6 +2508,8 @@ bool GUI_App::on_init_inner()
 
     mainframe->Show(true);
     GuiBudget::snapshot("frame.shown");
+    // The window is up: the crash recovery's timer starts, and its first tick makes recovery available
+    CrashRecovery::start_polling();
 
     // The settings-spec assertion at start-up: the console's --check-settings-spec, plus the
     // agreement of overridable_at with the per-object taxonomy the object list uses today.
@@ -2378,9 +2555,20 @@ bool GUI_App::on_init_inner()
     // The session is ending (a logoff or shutdown) and wx deletes every top-level window before the
     // process exits. A modal dialog still running is held on its caller's stack, which never unwinds
     // now: it ends and leaves its parent and the top-level list, so it is not deleted with them.
+    // After a fault the session's end goes straight to the end of the process: nothing is saved or torn down in
+    // the damaged process, and its report is on disk
+    Bind(wxEVT_QUERY_END_SESSION,
+         [](wxCloseEvent &event)
+         {
+             if (Luminary::crash::tainted())
+                 Luminary::crash::terminate_now(1);
+             event.Skip();
+         });
     Bind(wxEVT_END_SESSION,
          [](wxCloseEvent &event)
          {
+             if (Luminary::crash::tainted())
+                 Luminary::crash::terminate_now(1);
              std::vector<wxDialog *> running;
              for (wxWindow *window : wxTopLevelWindows)
                  if (auto *dialog = dynamic_cast<wxDialog *>(window); dialog != nullptr && dialog->IsModal())
@@ -2398,6 +2586,8 @@ bool GUI_App::on_init_inner()
 
 #ifdef PREFLIGHT_TEST_HOOKS
     GuiTestHooks::on_window_up(*this);
+    // The calibration test hook's script, read once the main window is shown
+    CalibrationTestHooks::on_window_up(*this);
 #endif
 
     if (scrn)
@@ -3257,7 +3447,7 @@ void GUI_App::check_printer_presets()
     preset_bundle->physical_printers.load_printers_from_presets(preset_bundle->printers);
 }
 
-std::vector<std::string> GUI_App::restart_arguments() const
+std::vector<std::string> GUI_App::restart_arguments(bool with_project) const
 {
     std::vector<std::string> out;
     // Options passed on as given; the G-code viewer mode is decided below
@@ -3292,12 +3482,10 @@ std::vector<std::string> GUI_App::restart_arguments() const
     const std::string exe_name = boost::dll::program_location().filename().string();
     if (!is_editor() && !boost::icontains(exe_name, "gcodeviewer"))
         out.push_back("--gcodeviewer");
-#ifdef _WIN32
     // The new process starts while this one still holds the single-instance lock; it must not hand its command
     // line to the process that is exiting
     out.push_back("--no-single-instance");
-#endif
-    if (is_editor() && plater_ != nullptr)
+    if (with_project && is_editor() && plater_ != nullptr)
     {
         const std::string project = into_u8(plater_->get_project_filename(".3mf"));
         if (!project.empty() && boost::filesystem::exists(project))
@@ -3323,32 +3511,17 @@ int GUI_App::OnExit()
 {
     // A clean exit leaves no render crash marker; deleted before a relaunch starts, which would read it
     RenderCrashGuard::get().end_session();
+    // A clean exit of the GUI or the viewer: no recovery from here on, and no crash report's pending file is left
+    CrashRecovery::on_shutdown();
+    Luminary::crash::clean_exit();
 #ifdef _WIN32
     if (m_relaunch_pending)
     {
         m_relaunch_pending = false;
         wchar_t exe[MAX_PATH + 1] = {0};
         ::GetModuleFileNameW(nullptr, exe, MAX_PATH);
-        // CommandLineToArgvW quoting: a backslash run before a quote doubles, the quote itself is escaped
-        auto quote = [](const std::wstring &arg)
-        {
-            std::wstring out = L"\"";
-            size_t backslashes = 0;
-            for (wchar_t c : arg)
-            {
-                if (c == L'\\')
-                {
-                    ++backslashes;
-                    continue;
-                }
-                out.append(c == L'"' ? backslashes * 2 + 1 : backslashes, L'\\');
-                backslashes = 0;
-                out.push_back(c);
-            }
-            out.append(backslashes * 2, L'\\');
-            out.push_back(L'"');
-            return out;
-        };
+        // CommandLineToArgvW quoting, shared with the crash restart
+        const auto quote = CrashRecovery::quote_argument;
         std::wstring command_line = quote(exe);
         for (const std::string &arg : m_relaunch_arguments)
             command_line += L" " + quote(boost::nowide::widen(arg));
@@ -3388,9 +3561,15 @@ void GUI_App::recreate_GUI(const wxString &msg_name)
     for (const std::string &arg : arguments)
         argv.push_back(arg.c_str());
     argv.push_back(nullptr);
+    // The replaced image runs no exit either: mark the crash report's pending file "exiting" as a clean exit does,
+    // so a launch that reads it before the new image reopens it, or after a moved start time names another file,
+    // deletes it silently. The file and its lock stay open until the image is replaced.
+    Luminary::crash::clean_exit();
     execv(argv[0], const_cast<char *const *>(argv.data()));
-    // execv only returns on failure
+    // execv only returns on failure. The session goes on in this process, so its pending file reads open again:
+    // an end without a report is shown at the next launch, and the exit's clean_exit() marks it once more.
     DBG_COUNT_LOAD("APP_RELAUNCH_FAILED");
+    Luminary::crash::cancel_clean_exit();
     BOOST_LOG_TRIVIAL(error) << "execv failed, falling through to in-process recreation";
 #endif
 
@@ -3565,7 +3744,7 @@ void GUI_App::persist_window_geometry(wxTopLevelWindow *window, bool default_max
     const std::string name = into_u8(window->GetName());
 
     window->Bind(wxEVT_CLOSE_WINDOW,
-                 [=](wxCloseEvent &event)
+                 [=, this](wxCloseEvent &event)
                  {
                      window_pos_save(window, name);
                      event.Skip();
@@ -3573,7 +3752,7 @@ void GUI_App::persist_window_geometry(wxTopLevelWindow *window, bool default_max
 
     window_pos_restore(window, name, default_maximized);
 
-    on_window_geometry(window, [=]() { window_pos_sanitize(window); });
+    on_window_geometry(window, [=, this]() { window_pos_sanitize(window); });
 }
 
 void GUI_App::load_project(wxWindow *parent, wxString &input_file) const
@@ -3935,10 +4114,14 @@ bool GUI_App::load_language(wxString language, bool initial)
             "\nYou may need to reconfigure the missing locales, likely by running the \"locale-gen\" and \"dpkg-reconfigure locales\" commands.\n";
 #endif
         if (initial)
-            message + "\n\nApplication will close.";
+            message += "\n\nApplication will close.";
         wxMessageBox(message, "preFlight - Switching language failed", wxOK | wxICON_ERROR);
         if (initial)
+        {
+            // A deliberate exit, not a crash: the next launch must not report it
+            Luminary::crash::clean_exit();
             std::exit(EXIT_FAILURE);
+        }
         else
             return false;
     }
@@ -4285,6 +4468,13 @@ std::vector<const PresetCollection *> GUI_App::get_active_preset_collections() c
     return ret;
 }
 
+// The extruder whose filament the Filament tab edits, zero based; -1 (not known) becomes an index past every slot
+static size_t active_filament_extruder()
+{
+    const TabFilament *tab = static_cast<TabFilament *>(wxGetApp().get_tab(Preset::TYPE_FILAMENT));
+    return tab ? size_t(tab->get_active_extruder()) : size_t(-1);
+}
+
 // To notify the user whether he is aware that some preset changes will be lost,
 // UnsavedChangesDialog: "Discard / Save / Cancel"
 // This is called when:
@@ -4309,13 +4499,20 @@ bool GUI_App::check_and_save_current_preset_changes(const wxString &caption, con
             act_buttons |= ActionButtons::DONT_SAVE;
         UnsavedChangesDialog dlg(caption, header, app_config_key, act_buttons);
         std::string act = app_config_key.empty() ? "none" : wxGetApp().app_config->get(app_config_key);
-        if (act == "none" && dlg.ShowModal() == wxID_CANCEL)
+        // A stored save whose name form the user cancelled asks the question
+        if ((act == "none" || dlg.stored_answer_cancelled()) && dlg.ShowModal() == wxID_CANCEL)
             return false;
 
         if (dlg.save_preset()) // save selected changes
         {
+            const size_t filament_extruder = active_filament_extruder();
             for (const std::pair<std::string, Preset::Type> &nt : dlg.get_names_and_types())
-                preset_bundle->save_changes_for_preset(nt.first, nt.second, dlg.get_unselected_options(nt.second));
+                preset_bundle->save_changes_for_preset(nt.first, nt.second, dlg.get_unselected_options(nt.second),
+                                                       filament_extruder);
+            // A restored extruder count can remove the Filament tab's extruder: the tab moves to extruder 1 here,
+            // since the tabs reload with the Filament tab before the Printer tab
+            if (TabFilament *tab_filament = static_cast<TabFilament *>(get_tab(Preset::TYPE_FILAMENT)))
+                tab_filament->update_extruder_combobox();
 
             load_current_presets(false);
 
@@ -4358,7 +4555,8 @@ bool GUI_App::check_and_keep_current_preset_changes(const wxString &caption, con
         const std::string app_config_key = is_called_from_configwizard ? "" : "default_action_on_new_project";
         UnsavedChangesDialog dlg(caption, header, app_config_key, action_buttons);
         std::string act = app_config_key.empty() ? "none" : wxGetApp().app_config->get(app_config_key);
-        if (act == "none" && dlg.ShowModal() == wxID_CANCEL)
+        // A stored save whose name form the user cancelled asks the question
+        if ((act == "none" || dlg.stored_answer_cancelled()) && dlg.ShowModal() == wxID_CANCEL)
             return false;
 
         auto reset_modifications = [this, is_called_from_configwizard]()
@@ -4382,8 +4580,14 @@ bool GUI_App::check_and_keep_current_preset_changes(const wxString &caption, con
             const auto &preset_names_and_types = dlg.get_names_and_types();
             if (dlg.save_preset())
             {
+                const size_t filament_extruder = active_filament_extruder();
                 for (const std::pair<std::string, Preset::Type> &nt : preset_names_and_types)
-                    preset_bundle->save_changes_for_preset(nt.first, nt.second, dlg.get_unselected_options(nt.second));
+                    preset_bundle->save_changes_for_preset(nt.first, nt.second, dlg.get_unselected_options(nt.second),
+                                                           filament_extruder);
+                // A restored extruder count can remove the Filament tab's extruder: the tab moves to extruder 1
+                // before the presets are reset
+                if (TabFilament *tab_filament = static_cast<TabFilament *>(get_tab(Preset::TYPE_FILAMENT)))
+                    tab_filament->update_extruder_combobox();
 
                 // if we saved changes to the new presets, we should to
                 // synchronize config.ini with the current selections.
@@ -4507,26 +4711,496 @@ void GUI_App::load_current_presets(bool check_printer_presets_ /*= true*/)
                 static_cast<TabFilament *>(tab)->invalidate_active_extruder();
             tab->load_current_preset();
         }
+}
 
-    // After all tabs are loaded, apply the print preset's nozzle diameters so they take
-    // precedence over the printer preset's at startup.
-    if (printer_technology == ptFFF)
+bool GUI_App::check_bed_types_editable()
+{
+    if (preset_bundle == nullptr)
+        return false;
+    // A system preset is rebuilt from the vendor bundle at every start and the default preset has no file, so a
+    // list written into either would be lost
+    const Preset &preset = preset_bundle->printers.get_selected_preset();
+    if (!preset.is_system && !preset.is_default)
+        return true;
+    MessageDialog(mainframe, _L("Set up a printer profile first to edit its build plates."), _L("Edit build plates"),
+                  wxOK | wxICON_INFORMATION)
+        .ShowModal();
+    return false;
+}
+
+// Writes a build plate list and its installed plate into both copies of the selected printer preset and its file, then
+// refreshes both selectors, the marks and the plater. installed names an entry of types; a name the list lacks
+// installs the first entry.
+static void apply_bed_types(const std::vector<BedType> &types, const std::string &installed)
+{
+    GUI_App &app = wxGetApp();
+    if (app.preset_bundle == nullptr || types.empty())
+        return;
+    PresetCollection &printers = app.preset_bundle->printers;
+    Preset &saved = printers.get_selected_preset();
+    Preset &edited = printers.get_edited_preset();
+
+    // Both copies take the list and the installed plate, so neither differs from the other and the profile file holds
+    // the installed plate
+    const std::vector<std::string> records = serialize_bed_types(types);
+    const std::string installed_name = resolve_bed_type(types, installed, nullptr).name;
+    for (Preset *preset : {&saved, &edited})
     {
-        Tab *print_tab = get_tab(Preset::TYPE_PRINT);
-        if (print_tab)
+        preset->config.set_key_value("bed_types", new ConfigOptionStrings(records));
+        preset->config.set_key_value("bed_type", new ConfigOptionString(installed_name));
+    }
+
+    // Persist a user preset in place through a temporary file, as the filament colour commit does, so a failed
+    // write cannot damage the preset. An external preset's file is the project, which carries the list instead.
+    if (!saved.is_external && !saved.file.empty())
+    {
+        const std::string tmp_path = saved.file + "." + std::to_string(get_current_pid()) + ".tmp";
+        saved.config.save(tmp_path);
+        // ConfigBase::save writes one header line plus one line per key and cannot report failure, so the gate
+        // is a read-back: the full line count and the new list present
+        bool written = false;
         {
-            // Cast to TabPrint and call on_preset_loaded to apply nozzle overrides
-            static_cast<TabPrint *>(print_tab)->on_preset_loaded();
+            boost::nowide::ifstream in(tmp_path);
+            if (in)
+            {
+                const std::string content((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+                const size_t lines = size_t(std::count(content.begin(), content.end(), '\n'));
+                const std::string list_line = "\nbed_types = " + saved.config.opt_serialize("bed_types") + "\n";
+                written = lines == saved.config.keys().size() + 1 && content.find(list_line) != std::string::npos;
+            }
         }
-        else
+        if (written)
+            written = !Luminary::rename_file(tmp_path, saved.file);
+        if (!written)
         {
+            boost::nowide::remove(tmp_path.c_str());
+            MessageDialog(app.mainframe,
+                          format_wxstr(_L("Failed to write the printer preset file:\n%1%\n\n"
+                                          "The build plates are kept for this session and will be included in the "
+                                          "project save, but the preset file was not updated."),
+                                       from_u8(saved.file)),
+                          _L("Edit build plates"), wxOK | wxICON_ERROR)
+                .ShowModal();
         }
     }
+
+    // The list lands in the project's embedded config, so the project is modified
+    if (app.plater_ != nullptr)
+        app.plater_->set_project_dirty();
+
+    // Both selectors show the new list and plate, the page line its marks; update_dirty recomputes the preset's
+    // modified state, which the two copies' agreement keeps clean for these keys
+    if (TabPrinter *tab = dynamic_cast<TabPrinter *>(app.get_tab(Preset::TYPE_PRINTER)))
+    {
+        tab->update_bed_type_selector();
+        tab->decorate_bed_type_line();
+        tab->update_dirty();
+    }
+    if (app.plater_ != nullptr)
+    {
+        app.sidebar().update_bed_type_row();
+        app.plater_->on_config_change(app.preset_bundle->full_config());
+    }
+}
+
+void GUI_App::commit_bed_types(const std::vector<BedType> &types, const std::string &installed_name)
+{
+    if (preset_bundle == nullptr || types.empty() || !check_bed_types_editable())
+        return;
+
+    PresetCollection &printers = preset_bundle->printers;
+    const Preset &edited = printers.get_edited_preset();
+
+    // The plate to install: the entry installed_name names, else the first
+    const BedType *entry = find_bed_type(types, installed_name);
+    const std::string installed_after = entry != nullptr ? entry->name : types.front().name;
+
+    // A dialog closed without a change leaves the profile and the project as they were. The compare is against the
+    // edited copy, which the dialog opened on, and the list in the canonical form, so a printer without a list equals
+    // its one-entry default list.
+    const std::vector<BedType> current_list = printer_bed_types(edited.config);
+    const std::string current_installed = printer_bed_type_name(edited.config);
+    if (serialize_bed_types(current_list) == serialize_bed_types(types) && current_installed == installed_after)
+        return;
+
+    // The edited copy's list and installed plate before the change, which undo_bed_types brings back
+    BedTypeSnapshot snapshot;
+    snapshot.list = current_list;
+    snapshot.installed = current_installed;
+    m_bed_type_undo[printers.get_selected_preset().name].push_back(std::move(snapshot));
+
+    apply_bed_types(types, installed_after);
+}
+
+void GUI_App::install_bed_type(const BedType &plate)
+{
+    if (preset_bundle == nullptr)
+        return;
+    const DynamicPrintConfig &edited = preset_bundle->printers.get_edited_preset().config;
+    std::vector<BedType> types = printer_bed_types(edited);
+    // The installed plate again changes nothing, so a click on a closed lock says nothing either
+    if (bed_type_names_equal(printer_bed_type_name(edited), plate.name))
+        return;
+    // A plate the list lacks is appended, unless the list is full
+    if (find_bed_type(types, plate.name) == nullptr)
+    {
+        if (types.size() >= kMaxBedTypes)
+            return;
+        types.push_back(plate);
+    }
+    commit_bed_types(types, plate.name);
+}
+
+bool GUI_App::can_undo_bed_types() const
+{
+    if (preset_bundle == nullptr)
+        return false;
+    const auto it = m_bed_type_undo.find(preset_bundle->printers.get_selected_preset().name);
+    return it != m_bed_type_undo.end() && !it->second.empty();
+}
+
+void GUI_App::undo_bed_types()
+{
+    // A click with nothing to take back does nothing
+    if (!can_undo_bed_types() || !check_bed_types_editable())
+        return;
+    std::vector<BedTypeSnapshot> &stack = m_bed_type_undo[preset_bundle->printers.get_selected_preset().name];
+    // Off the stack before it is applied: the refresh that follows shows the marks for what is left
+    const BedTypeSnapshot snapshot = std::move(stack.back());
+    stack.pop_back();
+    if (snapshot.list.empty())
+        return;
+    apply_bed_types(snapshot.list, snapshot.installed);
+}
+
+// Writes a nozzle's identity into one extruder's installed values of a printer config: its diameter, both flags and
+// its identifier. A short flag vector is filled to the extruder count first, repeating its first value as the engine
+// reads it, and a short identifier vector with empty identifiers. A diameter within the tolerance of the entry's is
+// the same fact and stays as stored.
+static void install_nozzle_entry(DynamicPrintConfig &config, size_t extruder, const Nozzle &entry)
+{
+    auto *diameters = config.option<ConfigOptionFloats>("nozzle_diameter");
+    if (diameters == nullptr || extruder >= diameters->values.size())
+        return;
+    const size_t count = diameters->values.size();
+    auto *high_flow = config.option<ConfigOptionBools>("nozzle_high_flow", true);
+    auto *hardened = config.option<ConfigOptionBools>("nozzle_hardened", true);
+    auto *identifiers = config.option<ConfigOptionStrings>("nozzle", true);
+    if (high_flow == nullptr || hardened == nullptr || identifiers == nullptr)
+        return;
+    for (ConfigOptionBools *flags : {high_flow, hardened})
+        if (flags->values.size() < count)
+            flags->values.resize(count, flags->values.empty() ? static_cast<unsigned char>(0) : flags->values.front());
+    if (identifiers->values.size() < count)
+        identifiers->values.resize(count);
+
+    if (std::abs(diameters->values[extruder] - entry.diameter) > kNozzleDiameterTolerance)
+        diameters->values[extruder] = entry.diameter;
+    high_flow->values[extruder] = entry.high_flow ? 1 : 0;
+    hardened->values[extruder] = entry.hardened ? 1 : 0;
+    identifiers->values[extruder] = entry.identifier;
+}
+
+bool GUI_App::check_nozzles_editable()
+{
+    if (preset_bundle == nullptr)
+        return false;
+    // A system preset is rebuilt from the vendor bundle at every start and the default preset has no file, so a
+    // list written into either would be lost
+    const Preset &preset = preset_bundle->printers.get_selected_preset();
+    if (!preset.is_system && !preset.is_default)
+        return true;
+    MessageDialog(mainframe, _L("Set up a printer profile first to edit its nozzles."), _L("Edit nozzles"),
+                  wxOK | wxICON_INFORMATION)
+        .ShowModal();
+    return false;
+}
+
+void GUI_App::sync_nozzle_list()
+{
+    if (preset_bundle == nullptr)
+        return;
+    PresetCollection &printers = preset_bundle->printers;
+    Preset &edited = printers.get_edited_preset();
+    if (edited.printer_technology() != ptFFF || !edited.config.has("nozzle_diameter"))
+        return;
+    Preset &saved = printers.get_selected_preset();
+
+    // The edited copy's list and installed nozzles agree
+    std::vector<Nozzle> list;
+    normalize_nozzles_into(edited.config, &list);
+
+    if (saved.config.has("nozzle_diameter"))
+    {
+        // The saved copy gains the entries it lacks, in the edited list's order
+        const auto *saved_records = saved.config.option<ConfigOptionStrings>("nozzles");
+        std::vector<Nozzle> saved_list =
+            parse_nozzles(saved_records != nullptr ? saved_records->values : std::vector<std::string>()).nozzles;
+        bool grew = false;
+        for (const Nozzle &nozzle : list)
+            if (saved_list.size() < kMaxNozzles &&
+                std::none_of(saved_list.begin(), saved_list.end(),
+                             [&nozzle](const Nozzle &other) { return same_nozzle(other, nozzle); }))
+            {
+                saved_list.push_back(nozzle);
+                grew = true;
+            }
+        if (grew)
+            saved.config.set_key_value("nozzles", new ConfigOptionStrings(serialize_nozzles(saved_list)));
+
+        // Where the saved copy has an extruder's diameter and high-flow flag, it takes the edited identifier and
+        // hardened flag, so the two copies agree. Where the facts differ (a project's nozzle) the saved identity stays
+        // and resolves by its own facts, so the profile file never pairs an identifier with other facts.
+        const auto *edited_diameters = edited.config.option<ConfigOptionFloats>("nozzle_diameter");
+        const auto *saved_diameters = saved.config.option<ConfigOptionFloats>("nozzle_diameter");
+        const size_t saved_count = saved_diameters->values.size();
+        for (size_t i = 0; i < edited_diameters->values.size() && i < saved_count; ++i)
+        {
+            const bool same_facts = std::abs(edited_diameters->values[i] - saved_diameters->values[i]) <=
+                                        kNozzleDiameterTolerance &&
+                                    printer_nozzle_high_flow(edited.config, i) ==
+                                        printer_nozzle_high_flow(saved.config, i);
+            if (!same_facts)
+                continue;
+            const Nozzle edited_identity = printer_nozzle_identity(edited.config, i);
+            const Nozzle saved_identity = printer_nozzle_identity(saved.config, i);
+            if (edited_identity.identifier == saved_identity.identifier &&
+                edited_identity.hardened == saved_identity.hardened)
+                continue;
+            auto *identifiers = saved.config.option<ConfigOptionStrings>("nozzle", true);
+            auto *hardened = saved.config.option<ConfigOptionBools>("nozzle_hardened", true);
+            // A short flag vector reads as repeating its first value; it keeps reading so once filled
+            if (hardened->values.size() < saved_count)
+                hardened->values.resize(saved_count, hardened->values.empty() ? static_cast<unsigned char>(0)
+                                                                              : hardened->values.front());
+            if (identifiers->values.size() < saved_count)
+                identifiers->values.resize(saved_count);
+            identifiers->values[i] = edited_identity.identifier;
+            hardened->values[i] = edited_identity.hardened ? 1 : 0;
+        }
+    }
+
+    if (TabPrinter *tab = dynamic_cast<TabPrinter *>(get_tab(Preset::TYPE_PRINTER)))
+        tab->update_nozzle_fields();
+    if (plater_ != nullptr)
+        sidebar().update_nozzle_rows();
+}
+
+void GUI_App::refresh_after_nozzle_change()
+{
+    for (const Preset::Type type : {Preset::TYPE_PRINTER, Preset::TYPE_PRINT})
+        if (Tab *tab = get_tab(type))
+        {
+            tab->reload_config();
+            tab->update_dirty();
+        }
+    // The filament page's volumetric flow hints read the installed nozzle's diameter
+    if (Tab *filament_tab = get_tab(Preset::TYPE_FILAMENT))
+        filament_tab->update_description_lines();
+    if (plater_ != nullptr)
+    {
+        sidebar().refresh_printer_nozzles();
+        // The Print panel's Tuned for nozzle warning reads the installed nozzles, as the Print tab's line does
+        sidebar().update_tuned_nozzle_row();
+        plater_->on_config_change(preset_bundle->full_config());
+    }
+}
+
+void GUI_App::commit_nozzles(const std::vector<Nozzle> &nozzles, const std::vector<int> &installed_after)
+{
+    if (preset_bundle == nullptr || nozzles.empty() || !check_nozzles_editable())
+        return;
+
+    PresetCollection &printers = preset_bundle->printers;
+    const Preset &edited = printers.get_edited_preset();
+
+    // The entry each extruder installs; nullptr leaves the extruder as it is
+    std::vector<const Nozzle *> picks(installed_after.size(), nullptr);
+    for (size_t i = 0; i < installed_after.size(); ++i)
+        if (installed_after[i] >= 0 && size_t(installed_after[i]) < nozzles.size())
+            picks[i] = &nozzles[size_t(installed_after[i])];
+
+    // A dialog closed without a change leaves the profile and the project as they were. The compare is against the
+    // edited copy alone, which the dialog opened on (after a project load its installed nozzle may differ from the
+    // saved copy's), and the list in the canonical form, so a list that only reads differently is no change.
+    const auto *current = edited.config.option<ConfigOptionStrings>("nozzles");
+    const std::vector<Nozzle> current_list =
+        parse_nozzles(current != nullptr ? current->values : std::vector<std::string>()).nozzles;
+    bool changed = serialize_nozzles(current_list) != serialize_nozzles(nozzles);
+    const auto *diameters = edited.config.option<ConfigOptionFloats>("nozzle_diameter");
+    for (size_t i = 0; !changed && diameters != nullptr && i < picks.size() && i < diameters->values.size(); ++i)
+        if (picks[i] != nullptr)
+        {
+            const Nozzle identity = printer_nozzle_identity(edited.config, i);
+            changed = !nozzle_matches(*picks[i], identity.diameter, identity.high_flow, identity.hardened,
+                                      identity.identifier);
+        }
+    if (!changed)
+        return;
+
+    // The edited copy's list and installed nozzles before the change, which undo_nozzles brings back
+    NozzleSnapshot snapshot;
+    snapshot.list = current_list;
+    for (size_t i = 0; diameters != nullptr && i < diameters->values.size(); ++i)
+        snapshot.installed.push_back(printer_nozzle_identity(edited.config, i));
+    m_nozzle_undo[printers.get_selected_preset().name].push_back(std::move(snapshot));
+
+    apply_nozzles(nozzles, picks);
+}
+
+void GUI_App::install_nozzle_identity(size_t extruder, const Nozzle &identity)
+{
+    if (preset_bundle == nullptr)
+        return;
+    PrinterNozzles nozzles = printer_nozzles(preset_bundle->printers.get_edited_preset().config);
+    if (extruder >= nozzles.installed.size())
+        return;
+    int index = -1;
+    for (size_t i = 0; i < nozzles.list.size() && index < 0; ++i)
+        if (same_nozzle(nozzles.list[i], identity))
+            index = int(i);
+    if (index < 0)
+    {
+        if (nozzles.list.size() >= kMaxNozzles)
+            return;
+        nozzles.list.push_back(identity);
+        index = int(nozzles.list.size()) - 1;
+    }
+    nozzles.installed[extruder] = index;
+    commit_nozzles(nozzles.list, nozzles.installed);
+}
+
+bool GUI_App::equalize_nozzles_to_first()
+{
+    if (preset_bundle == nullptr)
+        return false;
+    const PrinterNozzles nozzles = printer_nozzles(preset_bundle->printers.get_edited_preset().config);
+    if (nozzles.installed.size() < 2 || nozzles.installed[0] < 0)
+        return false;
+    if (!check_nozzles_editable())
+        return false;
+    const std::vector<int> installed_after(nozzles.installed.size(), nozzles.installed[0]);
+    commit_nozzles(nozzles.list, installed_after);
+    return true;
+}
+
+bool GUI_App::can_undo_nozzles() const
+{
+    if (preset_bundle == nullptr)
+        return false;
+    const auto it = m_nozzle_undo.find(preset_bundle->printers.get_selected_preset().name);
+    return it != m_nozzle_undo.end() && !it->second.empty();
+}
+
+void GUI_App::undo_nozzles()
+{
+    // A click on a row with nothing to take back does nothing
+    if (!can_undo_nozzles() || !check_nozzles_editable())
+        return;
+    std::vector<NozzleSnapshot> &stack = m_nozzle_undo[preset_bundle->printers.get_selected_preset().name];
+    // Off the stack before it is applied: the refresh that follows shows the marks for what is left
+    const NozzleSnapshot snapshot = std::move(stack.back());
+    stack.pop_back();
+    if (snapshot.list.empty())
+        return;
+
+    // Each extruder both counts have takes back the identity it had then, whether or not the list of that moment
+    // holds an entry for it (normalization appends one if not)
+    const auto *diameters = preset_bundle->printers.get_edited_preset().config.option<ConfigOptionFloats>(
+        "nozzle_diameter");
+    const size_t count = diameters != nullptr ? std::min(diameters->values.size(), snapshot.installed.size()) : 0;
+    std::vector<const Nozzle *> picks(count, nullptr);
+    for (size_t i = 0; i < count; ++i)
+        picks[i] = &snapshot.installed[i];
+    apply_nozzles(snapshot.list, picks);
+}
+
+void GUI_App::apply_nozzles(const std::vector<Nozzle> &nozzles, const std::vector<const Nozzle *> &picks)
+{
+    if (preset_bundle == nullptr)
+        return;
+    PresetCollection &printers = preset_bundle->printers;
+    Preset &saved = printers.get_selected_preset();
+    Preset &edited = printers.get_edited_preset();
+
+    // Both copies take the list, and each extruder with a pick its entry's identity, so neither copy differs from the
+    // other and the profile file holds the installed nozzles
+    const std::vector<std::string> records = serialize_nozzles(nozzles);
+    saved.config.set_key_value("nozzles", new ConfigOptionStrings(records));
+    edited.config.set_key_value("nozzles", new ConfigOptionStrings(records));
+    for (size_t i = 0; i < picks.size(); ++i)
+        if (picks[i] != nullptr)
+        {
+            install_nozzle_entry(edited.config, i, *picks[i]);
+            install_nozzle_entry(saved.config, i, *picks[i]);
+        }
+
+    // The edited copy's list and installed nozzles agree and the saved copy holds every entry before the file is
+    // written, so an entry the normalization appends (an extruder whose identity the list lacked) reaches the file now
+    sync_nozzle_list();
+
+    // Persist a user preset in place through a temporary file, as the build plates commit does, so a failed write
+    // cannot damage the preset. An external preset's file is the project, which carries the list instead.
+    if (!saved.is_external && !saved.file.empty())
+    {
+        const std::string tmp_path = saved.file + "." + std::to_string(get_current_pid()) + ".tmp";
+        saved.config.save(tmp_path);
+        // ConfigBase::save writes one header line plus one line per key and cannot report failure, so the gate
+        // is a read-back: the full line count and the new list present
+        bool written = false;
+        {
+            boost::nowide::ifstream in(tmp_path);
+            if (in)
+            {
+                const std::string content((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+                const size_t lines = size_t(std::count(content.begin(), content.end(), '\n'));
+                const std::string list_line = "\nnozzles = " + saved.config.opt_serialize("nozzles") + "\n";
+                written = lines == saved.config.keys().size() + 1 && content.find(list_line) != std::string::npos;
+            }
+        }
+        if (written)
+            written = !Luminary::rename_file(tmp_path, saved.file);
+        if (!written)
+        {
+            boost::nowide::remove(tmp_path.c_str());
+            MessageDialog(mainframe,
+                          format_wxstr(_L("Failed to write the printer preset file:\n%1%\n\n"
+                                          "The nozzles are kept for this session and will be included in the "
+                                          "project save, but the preset file was not updated."),
+                                       from_u8(saved.file)),
+                          _L("Edit nozzles"), wxOK | wxICON_ERROR)
+                .ShowModal();
+        }
+    }
+
+    // The list lands in the project's embedded config, so the project is modified
+    if (plater_ != nullptr)
+        plater_->set_project_dirty();
+
+    // The tabs, the marks, the sidebar and the plater follow
+    refresh_after_nozzle_change();
 }
 
 bool GUI_App::OnExceptionInMainLoop()
 {
-    generic_exception_handle();
+    // An exception that reaches the main loop ends the application: the crash report records it and ends the
+    // process at once, and the next launch shows the notice. The dialogs below run only when the report does not
+    // act (switched off, under a debugger).
+    bool reported = false;
+    try
+    {
+        throw;
+    }
+    catch (const std::exception &e)
+    {
+        reported = Luminary::crash::report_cpp_exception_and_end(typeid(e).name(), e.what());
+    }
+    catch (...)
+    {
+        reported = Luminary::crash::report_cpp_exception_and_end("unknown", "");
+    }
+    if (!reported)
+        generic_exception_handle();
     return false;
 }
 
@@ -5352,103 +6026,6 @@ bool GUI_App::select_printer_preset(const Preset *preset)
     get_tab(Preset::Type::TYPE_PRINTER)->select_preset(preset->name);
     return is_installed;
 }
-
-namespace
-{
-const Preset *find_preset_by_nozzle_and_options(const PrinterPresetCollection &collection, const std::string &model_id,
-                                                std::map<std::string, std::vector<std::string>> &options)
-{
-    // find all matching presets when repo prefix is ommited
-    std::vector<const Preset *> results;
-    for (const Preset &preset : collection)
-    {
-        // trim repo prefix
-        std::string printer_model = preset.config.opt_string("printer_model");
-        const PresetWithVendorProfile &printer_with_vendor = collection.get_preset_with_vendor_profile(preset);
-        printer_model = preset.trim_vendor_repo_prefix(printer_model, printer_with_vendor.vendor);
-
-        if (!preset.is_system || printer_model != model_id)
-            continue;
-        // options (including nozzle_diameter)
-        bool failed = false;
-        for (const auto &opt : options)
-        {
-            assert(preset.config.has(opt.first));
-            // We compare only first value now, but options contains data for all (some might be empty tho)
-            std::string opt_val;
-            if (preset.config.option(opt.first)->is_scalar())
-            {
-                opt_val = preset.config.option(opt.first)->serialize();
-            }
-            else
-            {
-                switch (preset.config.option(opt.first)->type())
-                {
-                case coInts:
-                    opt_val = std::to_string(
-                        static_cast<const ConfigOptionInts *>(preset.config.option(opt.first))->values[0]);
-                    break;
-                case coFloats:
-                    opt_val = into_u8(double_to_string(
-                        static_cast<const ConfigOptionFloats *>(preset.config.option(opt.first))->values[0]));
-                    if (size_t pos = opt_val.find(",") != std::string::npos)
-                        opt_val.replace(pos, 1, 1, '.');
-                    break;
-                case coStrings:
-                    opt_val = static_cast<const ConfigOptionStrings *>(preset.config.option(opt.first))->values[0];
-                    break;
-                case coBools:
-                    opt_val = static_cast<const ConfigOptionBools *>(preset.config.option(opt.first))->values[0] ? "1"
-                                                                                                                 : "0";
-                    break;
-                default:
-                    assert(false);
-                    continue;
-                }
-            }
-
-            if (opt_val != opt.second[0])
-            {
-                failed = true;
-                break;
-            }
-        }
-        if (!failed)
-        {
-            results.push_back(&preset);
-        }
-    }
-    // find visible without prefix
-    for (const Preset *preset : results)
-    {
-        if (preset->is_visible && preset->config.opt_string("printer_model") == model_id)
-        {
-            return preset;
-        }
-    }
-    // find one visible
-    for (const Preset *preset : results)
-    {
-        if (preset->is_visible)
-        {
-            return preset;
-        }
-    }
-    // find one without prefix
-    for (const Preset *preset : results)
-    {
-        if (preset->config.opt_string("printer_model") == model_id)
-        {
-            return preset;
-        }
-    }
-    if (results.size() != 0)
-    {
-        return results.front();
-    }
-    return nullptr;
-}
-} // namespace
 
 bool GUI_App::select_printer_from_connect(const std::string & /*msg*/)
 {

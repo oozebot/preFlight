@@ -15,11 +15,13 @@
 #include "luminary/core/diagnostics/DebugCounters.hpp"
 #include "luminary/core/I18N.hpp"
 #include "luminary/gcode/writer/GCodeWriter.hpp"
+#include "luminary/config/catalog/MachineLimits.hpp"
 #include "luminary/core/I18N.hpp"
 #include "luminary/toolpath/arc_welder/ArcWelder.hpp"
 #include "GCodeProcessor.hpp"
 #include "luminary/core/diagnostics/PerfTiming.hpp"
 #include "GCodeObject.hpp"
+#include "PostProcessLine.hpp"
 #include "JunctionSpeed.hpp"
 #ifdef PREFLIGHT_PYTHON_PREPROCESSOR
 #include "luminary/gcode/scripting/PreProcessor.hpp"
@@ -103,10 +105,14 @@ bgcode::binarize::BinarizerConfig GCodeProcessor::s_binarizer_config{
     bgcode::core::EMetadataEncodingType::INI,
     bgcode::core::EChecksumType::CRC32};
 
+// Writes the value of one time mode into a row that has that element. A row with no value at all takes it as its first
+// value, so a row stored empty reads the value written here and not 0.
 static void set_option_value(ConfigOptionFloats &option, size_t id, float value)
 {
     if (id < option.values.size())
         option.values[id] = static_cast<double>(value);
+    else if (option.values.empty())
+        option.values.push_back(static_cast<double>(value));
 };
 
 static float get_option_value(const ConfigOptionFloats &option, size_t id)
@@ -479,7 +485,6 @@ void GCodeProcessor::TimeMachine::calculate_time(GCodeProcessorResult &result, P
 
         // Negative compensation (e.g., -10%) increases time estimate by 10% (block_time *= 1.10)
         // Positive compensation (e.g., +10%) decreases time estimate by 10% (block_time *= 0.90)
-        // Default is 0% since 16ms min segment time handles most real-world timing effects
         if (std::abs(time_compensation) > 0.001f)
             block_time *= (1.0f - time_compensation);
 
@@ -1039,9 +1044,7 @@ void GCodeProcessor::apply_config(const PrintConfig &config)
     m_result.currency_symbol = config.currency_symbol.value;
     m_result.bed_shape = config.bed_shape.values;
 
-    if ((m_flavor == gcfMarlinLegacy || m_flavor == gcfMarlinFirmware || m_flavor == gcfRepRapFirmware ||
-         m_flavor == gcfRapid || m_flavor == gcfKlipper) &&
-        config.machine_limits_usage.value != MachineLimitsUsage::Ignore)
+    if (machine_limits_in_use(m_flavor, config.machine_limits_usage.value))
     {
         m_time_processor.machine_limits = reinterpret_cast<const MachineEnvelopeConfig &>(config);
         if (m_flavor == gcfMarlinLegacy)
@@ -1142,17 +1145,24 @@ void GCodeProcessor::apply_config(const PrintConfig &config)
 
         float max_travel_acceleration =
             get_option_value(m_time_processor.machine_limits.machine_max_acceleration_travel, i);
-        if (!GCodeWriter::supports_separate_travel_acceleration(config.gcode_flavor.value) ||
-            config.machine_limits_usage.value != MachineLimitsUsage::EmitToGCode)
+        // RepRapFirmware keeps the firmware's travel ceiling seeded above whenever its limits are used,
+        // as the G-code viewer path does.
+        const bool rrf_limits = (m_flavor == gcfRepRapFirmware || m_flavor == gcfRapid) &&
+                                config.machine_limits_usage.value != MachineLimitsUsage::Ignore;
+        if (!rrf_limits && (!GCodeWriter::supports_separate_travel_acceleration(config.gcode_flavor.value) ||
+                            !machine_limits_written(config.gcode_flavor.value, config.machine_limits_usage.value)))
         {
-            // Only clamp travel acceleration when it is accessible in machine limits.
+            // The travel ceiling is Marlin 2's row where the limits are written to the G-code
             max_travel_acceleration = 0;
         }
-        m_time_processor.machines[i].max_travel_acceleration = max_travel_acceleration;
-        m_time_processor.machines[i].travel_acceleration = (max_travel_acceleration > 0.0f)
-                                                               ? max_travel_acceleration
-                                                               : DEFAULT_TRAVEL_ACCELERATION;
+        start_travel_acceleration(i, max_travel_acceleration);
     }
+
+    // The RRF M204 field is the machine's print and travel acceleration. It is applied after the
+    // per-mode reset above, which sets both to the ceilings, as the G-code viewer path does.
+    if ((m_flavor == gcfRepRapFirmware || m_flavor == gcfRapid) &&
+        config.machine_limits_usage.value != MachineLimitsUsage::Ignore && !config.machine_rrf_m204.value.empty())
+        parse_rrf_mcode_field(config.machine_rrf_m204.value);
 
     m_time_processor.export_remaining_time_enabled = config.remaining_times.value;
     m_use_volumetric_e = config.use_volumetric_e;
@@ -1168,9 +1178,11 @@ void GCodeProcessor::apply_config(const PrintConfig &config)
     if (spiral_vase != nullptr)
         m_result.spiral_vase_mode = spiral_vase->value;
 
+    // The writer adds the installed bed type's Z offset to the printer's, so the total is taken off
     const ConfigOptionFloat *z_offset = config.option<ConfigOptionFloat>("z_offset");
+    const ConfigOptionFloat *bed_type_z_offset = config.option<ConfigOptionFloat>("bed_type_z_offset");
     if (z_offset != nullptr)
-        m_z_offset = z_offset->value;
+        m_z_offset = z_offset->value + (bed_type_z_offset != nullptr ? bed_type_z_offset->value : 0.);
 }
 
 void GCodeProcessor::apply_config(const DynamicPrintConfig &config)
@@ -1363,8 +1375,7 @@ void GCodeProcessor::apply_config(const DynamicPrintConfig &config)
     if (machine_limits_usage != nullptr)
         use_machine_limits = machine_limits_usage->value != MachineLimitsUsage::Ignore;
 
-    if (use_machine_limits && (m_flavor == gcfMarlinLegacy || m_flavor == gcfMarlinFirmware ||
-                               m_flavor == gcfRepRapFirmware || m_flavor == gcfRapid || m_flavor == gcfKlipper))
+    if (use_machine_limits && machine_limits_family(m_flavor) != MachineLimitsFamily::None)
     {
         const ConfigOptionFloats *machine_max_acceleration_x = config.option<ConfigOptionFloats>(
             "machine_max_acceleration_x");
@@ -1496,6 +1507,26 @@ void GCodeProcessor::apply_config(const DynamicPrintConfig &config)
 
             apply_klipper_isotropic_limits(vel, accel, m_klipper_scv);
         }
+
+        // RepRapFirmware: the slice path's sequence, so a file is timed as it was sliced. Firmware
+        // defaults replace the hidden Marlin arrays, the M-code fields go over them, retraction takes
+        // the E-axis acceleration; M204 is applied after the per-mode reset below.
+        if (m_flavor == gcfRepRapFirmware || m_flavor == gcfRapid)
+        {
+            apply_rrf_default_limits();
+            m_time_processor.machine_limits.machine_min_travel_rate.values.assign(
+                m_time_processor.machine_limits.machine_min_travel_rate.size(), 0.);
+            m_time_processor.machine_limits.machine_min_extruding_rate.values.assign(
+                m_time_processor.machine_limits.machine_min_extruding_rate.size(), 0.);
+            for (const char *key : {"machine_rrf_m566", "machine_rrf_m201", "machine_rrf_m203", "machine_rrf_m207"})
+            {
+                const ConfigOptionString *opt = config.option<ConfigOptionString>(key);
+                if (opt != nullptr && !opt->value.empty())
+                    parse_rrf_mcode_field(opt->value);
+            }
+            m_time_processor.machine_limits.machine_max_acceleration_retracting =
+                m_time_processor.machine_limits.machine_max_acceleration_e;
+        }
     }
 
     for (size_t i = 0; i < static_cast<size_t>(PrintEstimatedStatistics::ETimeMode::Count); ++i)
@@ -1510,12 +1541,8 @@ void GCodeProcessor::apply_config(const DynamicPrintConfig &config)
         m_time_processor.machines[i].retract_acceleration = (max_retract_acceleration > 0.0f)
                                                                 ? max_retract_acceleration
                                                                 : DEFAULT_RETRACT_ACCELERATION;
-        float max_travel_acceleration =
-            get_option_value(m_time_processor.machine_limits.machine_max_acceleration_travel, i);
-        m_time_processor.machines[i].max_travel_acceleration = max_travel_acceleration;
-        m_time_processor.machines[i].travel_acceleration = (max_travel_acceleration > 0.0f)
-                                                               ? max_travel_acceleration
-                                                               : DEFAULT_TRAVEL_ACCELERATION;
+        start_travel_acceleration(i,
+                                  get_option_value(m_time_processor.machine_limits.machine_max_acceleration_travel, i));
     }
 
     if (m_flavor == gcfMarlinLegacy || m_flavor == gcfMarlinFirmware)
@@ -1545,27 +1572,23 @@ void GCodeProcessor::apply_config(const DynamicPrintConfig &config)
     if (spiral_vase != nullptr)
         m_result.spiral_vase_mode = spiral_vase->value;
 
+    // The writer adds the installed bed type's Z offset to the printer's, so the total is taken off
     const ConfigOptionFloat *z_offset = config.option<ConfigOptionFloat>("z_offset");
+    const ConfigOptionFloat *bed_type_z_offset = config.option<ConfigOptionFloat>("bed_type_z_offset");
     if (z_offset != nullptr)
-        m_z_offset = z_offset->value;
+        m_z_offset = z_offset->value + (bed_type_z_offset != nullptr ? bed_type_z_offset->value : 0.);
 
     const ConfigOptionPercent *time_comp = config.option<ConfigOptionPercent>("machine_time_compensation");
     if (time_comp != nullptr)
         m_time_compensation = static_cast<float>(time_comp->value) / 100.0f;
 
-    if (m_flavor == gcfRepRapFirmware || m_flavor == gcfRapid)
+    // The RRF M204 field is the machine's print and travel acceleration, applied after the per-mode
+    // reset above as on the slice path.
+    if (use_machine_limits && (m_flavor == gcfRepRapFirmware || m_flavor == gcfRapid))
     {
-        // Parse individual M-code fields
-        const char *mcode_keys[] = {"machine_rrf_m566", "machine_rrf_m201", "machine_rrf_m203", "machine_rrf_m204",
-                                    "machine_rrf_m207"};
-        for (const char *key : mcode_keys)
-        {
-            const ConfigOptionString *opt = config.option<ConfigOptionString>(key);
-            if (opt != nullptr && !opt->value.empty())
-            {
-                parse_rrf_mcode_field(opt->value);
-            }
-        }
+        const ConfigOptionString *m204 = config.option<ConfigOptionString>("machine_rrf_m204");
+        if (m204 != nullptr && !m204->value.empty())
+            parse_rrf_mcode_field(m204->value);
     }
 }
 
@@ -1656,15 +1679,14 @@ void GCodeProcessor::apply_rrf_default_limits()
 
 void GCodeProcessor::parse_rrf_limits_from_config(const PrintConfig &config)
 {
-    // Parse individual M-code fields from config
+    // Parse individual M-code fields from config; M204 is applied by apply_config after the
+    // per-mode acceleration reset
     if (!config.machine_rrf_m566.value.empty())
         parse_rrf_mcode_field(config.machine_rrf_m566.value);
     if (!config.machine_rrf_m201.value.empty())
         parse_rrf_mcode_field(config.machine_rrf_m201.value);
     if (!config.machine_rrf_m203.value.empty())
         parse_rrf_mcode_field(config.machine_rrf_m203.value);
-    if (!config.machine_rrf_m204.value.empty())
-        parse_rrf_mcode_field(config.machine_rrf_m204.value);
     if (!config.machine_rrf_m207.value.empty())
         parse_rrf_mcode_field(config.machine_rrf_m207.value);
 }
@@ -2588,23 +2610,12 @@ void GCodeProcessor::post_process_gcode_object()
             next_status_line = ((step + 1) * input_line_count + 8) / 9;
         }
 
-        // The line with one trailing newline: a view into the input when it already ends in
-        // "\n" without a carriage return, an owned copy otherwise (the last line, or CRLF).
+        // The line with one trailing line feed: the input's own bytes, or a copy without the
+        // carriage returns before the line feed.
         const std::string_view input = input_gco->get_line_text(line_idx);
-        std::string rewritten;
-        std::string_view gcode_line;
-        if (!input.empty() && input.back() == '\n' && (input.size() < 2 || input[input.size() - 2] != '\r'))
-            gcode_line = input;
-        else
-        {
-            std::string_view body = input;
-            if (!body.empty() && body.back() == '\n')
-                body.remove_suffix(1);
-            if (!body.empty() && body.back() == '\r')
-                body.remove_suffix(1);
-            rewritten = std::string(body) + "\n";
-            gcode_line = rewritten;
-        }
+        const std::string_view gcode_line = line_with_lf_end(input, owned_lines);
+        if (gcode_line.data() != input.data())
+            DBG_COUNT("GCODE_CR_LINE_END_DROPPED");
 
         // Detect command type
         bool is_g0_g1 = GCodeReader::GCodeLine::cmd_is(gcode_line, "G0") ||
@@ -7636,6 +7647,21 @@ void GCodeProcessor::set_travel_acceleration(PrintEstimatedStatistics::ETimeMode
     }
 }
 
+void GCodeProcessor::start_travel_acceleration(size_t mode, float max_travel_acceleration)
+{
+    TimeMachine &machine = m_time_processor.machines[mode];
+    // The firmware has one acceleration for printing and travel, so the estimate has one too
+    if (!GCodeWriter::supports_separate_travel_acceleration(m_flavor))
+    {
+        machine.max_travel_acceleration = machine.max_acceleration;
+        machine.travel_acceleration = machine.acceleration;
+        return;
+    }
+    machine.max_travel_acceleration = max_travel_acceleration;
+    machine.travel_acceleration = (max_travel_acceleration > 0.0f) ? max_travel_acceleration
+                                                                   : DEFAULT_TRAVEL_ACCELERATION;
+}
+
 float GCodeProcessor::get_filament_load_time(size_t extruder_id)
 {
     if (m_is_XL_printer)
@@ -7802,7 +7828,6 @@ void GCodeProcessor::calculate_time(GCodeProcessorResult &result, size_t keep_la
     // Now actually do the insertion of the ranges into the destination vector.
     std::vector<GCodeProcessorResult::MoveVertex> &m = result.moves;
     size_t offset = inserted_count;
-    const size_t original_size = m.size();
     m.resize(m.size() + offset);    // grow the vector to its final size
     size_t last_pos = m.size() - 1; // index of the last element that still needs to be moved
 
@@ -7812,7 +7837,7 @@ void GCodeProcessor::calculate_time(GCodeProcessorResult &result, size_t keep_la
         if (new_moves.empty())
             continue;
 
-        for (int i = last_pos; i >= new_pos + new_moves.size(); --i)
+        for (int i = last_pos; size_t(i) >= new_pos + new_moves.size(); --i)
         { // Move the elements to their final place.
             m[i] = m[i - offset];
         }

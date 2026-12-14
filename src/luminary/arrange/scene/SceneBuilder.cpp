@@ -3,7 +3,6 @@
 ///|/
 ///|/ preFlight is based on PrusaSlicer and released under AGPLv3 or higher
 ///|/
-#pragma once
 
 #include <cmath>
 #include <limits>

@@ -1,3 +1,7 @@
+#/|/ Copyright (c) preFlight 2025+ oozeBot, LLC
+#/|/
+#/|/ Released under AGPLv3 or higher
+#/|/
 """Optimize print quality on overhangs.
 
 Sample script - adjust the constants below for your printer and material.
@@ -18,7 +22,8 @@ BRIDGE_SPEED_FACTOR = 0.4       # bridges need even more care
 
 
 def process(gcode: preFlight.GCode):
-    base_temp = int(gcode.settings.temperature.split(";")[0])
+    # One temperature per extruder, comma separated; the first extruder's is the base
+    base_temp = int(gcode.settings.temperature.split(",")[0])
     modified_layers = 0
 
     for layer in gcode.layers:

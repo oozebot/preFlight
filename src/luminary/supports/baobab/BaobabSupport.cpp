@@ -10,6 +10,8 @@
 
 #include "luminary/supports/tree/TreeSupportCommon.hpp"
 #include "luminary/layer/print/Print.hpp"
+#include "luminary/geometry/clipper/ClipperUtils.hpp"
+#include "luminary/geometry/contours/Polyline.hpp"
 
 namespace Luminary
 {
@@ -88,6 +90,140 @@ Polygon baobab_disk(const Point &center, coord_t radius)
         out.points.emplace_back(
             center + Point(coord_t(double(radius) * std::cos(angle)), coord_t(double(radius) * std::sin(angle))));
     }
+    return out;
+}
+
+Polylines baobab_lines_one_track(Polylines lines, coord_t clearance, double min_length, double min_piece,
+                                 size_t &dropped, size_t &trimmed)
+{
+    if (lines.size() < 2)
+        return lines;
+    // The longest first; lines of one length keep the order they came in.
+    std::stable_sort(lines.begin(), lines.end(),
+                     [](const Polyline &a, const Polyline &b) { return a.length() > b.length(); });
+    // Round joins and ends, so the clearance holds from every point of a kept line. For a round offset the
+    // fourth argument is its arc tolerance.
+    const double arc_tolerance = double(scaled<coord_t>(0.001));
+    Polylines kept;
+    Polygons taken;
+    // Per line: how many pieces of it are drawn, and their length.
+    std::vector<size_t> pieces_drawn(lines.size(), 0);
+    std::vector<double> length_drawn(lines.size(), 0.);
+    const auto take = [&](Polylines &&pieces, size_t idx)
+    {
+        if (pieces.empty())
+            return;
+        pieces_drawn[idx] += pieces.size();
+        for (const Polyline &piece : pieces)
+            length_drawn[idx] += piece.length();
+        append(taken, offset(pieces, float(clearance), JoinType::Round, arc_tolerance, EndType::Round));
+        append(kept, std::move(pieces));
+    };
+    // The lines: the longest whole, then of each next longest the pieces clear of everything taken that are
+    // at least `min_length` long.
+    for (size_t idx = 0; idx < lines.size(); ++idx)
+    {
+        Polylines pieces;
+        if (idx == 0)
+            pieces.emplace_back(lines[idx]);
+        else
+            for (Polyline &piece : diff_pl(lines[idx], taken))
+                if (piece.length() >= min_length)
+                    pieces.emplace_back(std::move(piece));
+        take(std::move(pieces), idx);
+    }
+    // Then what is left of each line clear of everything drawn, in pieces of at least `min_piece`. The
+    // stretch of the line is cut off the loop, so nothing else prints there.
+    for (size_t idx = 1; idx < lines.size(); ++idx)
+    {
+        Polylines pieces;
+        for (Polyline &piece : diff_pl(lines[idx], taken))
+            if (piece.length() >= min_piece)
+                pieces.emplace_back(std::move(piece));
+        take(std::move(pieces), idx);
+    }
+    // A line is cut back when it comes back in pieces or loses more than a micron.
+    for (size_t idx = 1; idx < lines.size(); ++idx)
+        if (pieces_drawn[idx] == 0)
+            ++dropped;
+        else if (pieces_drawn[idx] > 1 || length_drawn[idx] < lines[idx].length() - arc_tolerance)
+            ++trimmed;
+    return kept;
+}
+
+BaobabWallPaths baobab_wall_paths(const Polygons &outer, int wall, coord_t width, coord_t spacing)
+{
+    BaobabWallPaths out;
+    const auto inset = float(0.5 * double(width) + double(wall) * double(spacing));
+    out.loops = offset(outer, -inset);
+    if (wall == 0 || out.loops.empty())
+        return out;
+
+    const auto half_spacing = float(0.5 * double(spacing));
+    const auto tolerance = float(scaled<coord_t>(0.001));
+    const double min_line = Baobab::wall_line_min_widths * double(width);
+    const double min_piece = Baobab::wall_piece_min_widths * double(width);
+
+    // Where the loop's two sides are at least one spacing apart.
+    const Polygons room = opening(out.loops, half_spacing);
+    const Polygons room_edge = room.empty() ? Polygons() : offset(room, tolerance);
+    const Polygons room_reach = room.empty() ? Polygons() : offset(room, half_spacing);
+
+    Polygons cut;
+    for (const ExPolygon &stretch : diff_ex(out.loops, room_edge))
+    {
+        // A stretch shorter than the shortest loop cannot hold a line.
+        if (stretch.contour.length() < 2. * min_line)
+            continue;
+        // The centre line, taken on the stretch grown to one spacing wide so a stretch of any width is
+        // a sound body. It runs half a spacing past a free end of the stretch.
+        Polylines axis;
+        for (const ExPolygon &body : offset_ex(stretch, half_spacing))
+            body.medial_axis(double(SCALED_EPSILON), 3. * double(spacing), &axis);
+        if (axis.empty())
+        {
+            ++out.axis_empty;
+            continue;
+        }
+        // A line ends half a spacing from the loop it meets.
+        if (!room_reach.empty())
+            axis = diff_pl(axis, room_reach);
+        Polylines lines;
+        for (Polyline &line : axis)
+            if (line.length() >= min_line)
+                lines.emplace_back(std::move(line));
+        // No line: a corner of the loop, which stays. A stretch that does not branch gives a line before
+        // its contour reaches twice (the minimum plus two spacings); one half a spacing past that is counted.
+        if (lines.empty())
+        {
+            if (stretch.contour.length() >= 2. * (min_line + 2.5 * double(spacing)))
+                ++out.no_line;
+            continue;
+        }
+        ++out.cut;
+        out.lines_short += axis.size() - lines.size();
+        append(out.lines, std::move(lines));
+        append(cut, offset(stretch, tolerance));
+    }
+    if (cut.empty())
+        return out;
+
+    out.changed = true;
+    out.loops = diff(out.loops, cut);
+    // Where a centre line came back in pieces that cross or run side by side, one of them is drawn, and of
+    // the others what lies clear of it.
+    out.lines = baobab_lines_one_track(std::move(out.lines), spacing, min_line, min_piece, out.lines_shared,
+                                       out.lines_trimmed);
+    // A fixed direction and order: each line starts at its lower end (x, then y), lines sorted by start.
+    const auto before = [](const Point &a, const Point &b)
+    {
+        return a.x() != b.x() ? a.x() < b.x() : a.y() < b.y();
+    };
+    for (Polyline &line : out.lines)
+        if (before(line.points.back(), line.points.front()))
+            line.reverse();
+    std::sort(out.lines.begin(), out.lines.end(),
+              [&before](const Polyline &a, const Polyline &b) { return before(a.points.front(), b.points.front()); });
     return out;
 }
 

@@ -41,6 +41,7 @@ public:
         , m_single_extruder_multi_material(false)
         , m_last_acceleration(0)
         , m_max_acceleration(0)
+        , m_max_travel_acceleration(0)
         , m_last_bed_temperature(0)
         , m_last_bed_temperature_reached(true)
     {
@@ -67,6 +68,8 @@ public:
     std::string set_temperature(unsigned int temperature, bool wait = false, int tool = -1) const;
     std::string set_bed_temperature(unsigned int temperature, bool wait = false);
     std::string set_pressure_advance(double pa, unsigned int extruder_id = 0) const;
+    // The pressure advance as the command of set_pressure_advance writes it, with four decimals
+    static std::string pressure_advance_number(double pa);
     std::string set_chamber_temperature(unsigned int temperature, bool wait, bool accurate) const;
     std::string set_print_acceleration(unsigned int acceleration)
     {
@@ -76,6 +79,14 @@ public:
     {
         return set_acceleration_internal(Acceleration::Travel, acceleration);
     }
+    // Allows or refuses a travel acceleration on a firmware with one acceleration command for printing and travel.
+    // While it is refused, set_travel_acceleration returns nothing there and changes no state. A firmware with a
+    // travel command of its own ignores it, and a new writer allows it.
+    void allow_shared_travel_acceleration(bool allow) { m_allow_shared_travel_acceleration = allow; }
+    // Tells whether a travel's acceleration is in force. It is true on a firmware with one acceleration command while
+    // the last acceleration above 0 that was asked for was a travel's, whether it was written or was already in
+    // force. It is always false on a firmware with a travel command of its own.
+    bool travel_acceleration_in_force() const { return m_travel_acceleration_in_force; }
     std::string reset_e(bool force = false);
     std::string update_progress(unsigned int num, unsigned int tot, bool allow_100 = false) const;
     // return false if this extruder was already selected
@@ -141,15 +152,12 @@ public:
     std::string unretract();
 
     // Current position of the printer, in G-code coordinates.
-    // Z coordinate of current position contains zhop. If zhop is applied (this->zhop() > 0),
-    // then the print_z = this->get_position().z() - this->zhop().
     Vec3d get_position() const { return m_pos; }
-    // Zhop value is obsolete. This is for backwards compability.
+    // The lift of a travel or a layer change always comes down again before a custom G-code block starts, so there
+    // is no lift to report. Kept for the scripts that read zhop.
     double get_zhop() const { return 0; }
-    // Update position of the print head based on the final position returned by a custom G-code block.
-    // The new position Z coordinate contains the Z-hop.
-    // GCodeWriter expects the custom script to NOT change print_z, only Z-hop, thus the print_z is maintained
-    // by this function while the current Z-hop accumulator is updated.
+    // Sets the position of the print head after moves the writer did not write, such as the moves of a custom G-code
+    // block that reports where it ends.
     void update_position(const Vec3d &new_pos);
 
     // Returns whether this flavor supports separate print and travel acceleration.
@@ -174,6 +182,10 @@ private:
     // If set to zero, the limit is not in action.
     unsigned int m_max_acceleration;
     unsigned int m_max_travel_acceleration;
+    // False while the print writes no travel acceleration on a firmware with one acceleration command
+    bool m_allow_shared_travel_acceleration = true;
+    // True while the value in force on a firmware with one acceleration command was last asked for by a travel
+    bool m_travel_acceleration_in_force = false;
 
     unsigned int m_last_bed_temperature;
     bool m_last_bed_temperature_reached;
@@ -191,14 +203,27 @@ public:
         return m_travel_speed_override > 0.0 ? m_travel_speed_override : config.travel_speed.value;
     }
 
+    // True when set_temperature has returned a command since the note was last cleared. A schedule that sweeps the
+    // nozzle temperature reads it, so that it can write its own value again after an engine command.
+    bool nozzle_temperature_noted() const { return m_nozzle_temperature_noted; }
+    void clear_nozzle_temperature_note() const { m_nozzle_temperature_noted = false; }
+
+    // True when set_pressure_advance has returned a command since the note was last cleared. A schedule that sweeps
+    // the pressure advance reads it, so that it can write its own value again after an engine command.
+    bool pressure_advance_noted() const { return m_pressure_advance_noted; }
+    void clear_pressure_advance_note() const { m_pressure_advance_noted = false; }
+
 private:
+    mutable bool m_nozzle_temperature_noted = false;
+    mutable bool m_pressure_advance_noted = false;
+
     enum class Acceleration
     {
         Travel,
         Print
     };
 
-    std::string _retract(double length, double restart_extra, const std::string_view comment);
+    std::string _retract(double length, double restart_extra, bool toolchange, const std::string_view comment);
     std::string set_acceleration_internal(Acceleration type, unsigned int acceleration);
 };
 

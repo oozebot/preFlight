@@ -79,11 +79,12 @@ WallToolPaths::WallToolPaths(const Polygons &outline, const coord_t bead_width_0
     if (const auto &min_feature_size_opt = print_object_config.min_feature_size; min_feature_size_opt.percent)
         this->min_feature_size = scaled<coord_t>(min_feature_size_opt.value * 0.01 * this->min_nozzle_diameter);
 
-    // Athena's perimeter compression uses the configured perimeter widths as the base:
-    // - Off (factor=1.0): min = 100% of perimeter width (no compression)
-    // - Moderate (factor=0.66): min = 66% of perimeter width
-    // - Aggressive (factor=0.33): min = 33% of perimeter width
-    // Floor: nozzle_diameter/3 (33%) ensures printability
+    // Athena's perimeter compression scales the configured perimeter widths to the minimum bead:
+    // - Minimal (factor=0.75): min = 75% of perimeter width
+    // - Moderate (factor=0.50): min = 50% of perimeter width
+    // - Aggressive (factor=0.25): min = 25% of perimeter width
+    // - A factor outside (0, 1): min = 100% of perimeter width (no compression)
+    // Floor: nozzle_diameter/3 ensures printability
     {
         coord_t floor = scaled<coord_t>(this->min_nozzle_diameter / 3.0);
         // Use the smaller of external/internal perimeter widths as base
@@ -160,11 +161,12 @@ WallToolPaths::WallToolPaths(const Polygons &outline, const coord_t bead_width_0
     if (const auto &min_feature_size_opt = print_object_config.min_feature_size; min_feature_size_opt.percent)
         this->min_feature_size = scaled<coord_t>(min_feature_size_opt.value * 0.01 * this->min_nozzle_diameter);
 
-    // Athena's perimeter compression uses the configured perimeter widths as the base:
-    // - Off (factor=1.0): min = 100% of perimeter width (no compression)
-    // - Moderate (factor=0.66): min = 66% of perimeter width
-    // - Aggressive (factor=0.33): min = 33% of perimeter width
-    // Floor: nozzle_diameter/3 (33%) ensures printability
+    // Athena's perimeter compression scales the configured perimeter widths to the minimum bead:
+    // - Minimal (factor=0.75): min = 75% of perimeter width
+    // - Moderate (factor=0.50): min = 50% of perimeter width
+    // - Aggressive (factor=0.25): min = 25% of perimeter width
+    // - A factor outside (0, 1): min = 100% of perimeter width (no compression)
+    // Floor: nozzle_diameter/3 ensures printability
     {
         coord_t floor = scaled<coord_t>(this->min_nozzle_diameter / 3.0);
         // Use the smaller of external/internal perimeter widths as base
@@ -1262,7 +1264,7 @@ static void dbg_wtp_classify(double z, int layer_id, const std::vector<VariableW
             predicted_is_contour = (line.junctions.front().w == 0);
         }
         // Count zero-width vs non-zero junctions across the whole inset to detect mixed insets.
-        size_t zero_junctions = 0, nonzero_junctions = 0, total_junctions = 0;
+        size_t zero_junctions = 0, nonzero_junctions = 0;
         size_t mixed_lines = 0;
         for (const ExtrusionLine &line : inset)
         {
@@ -1279,7 +1281,6 @@ static void dbg_wtp_classify(double z, int layer_id, const std::vector<VariableW
                     ++nonzero_junctions;
                     line_has_nonzero = true;
                 }
-                ++total_junctions;
             }
             if (line_has_zero && line_has_nonzero)
                 ++mixed_lines;

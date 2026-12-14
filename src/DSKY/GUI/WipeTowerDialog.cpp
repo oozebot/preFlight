@@ -261,9 +261,10 @@ WipingDialog::WipingDialog(wxWindow *parent, const std::vector<float> &matrix,
         this, wxID_ANY,
         _L("The project uses single-extruder multimaterial printer with the wipe tower.\nThe volume of material used for purging can be configured here."),
         wxDefaultPosition, wxDefaultSize);
-    m_info_text1 = new wxStaticText(this, wxID_ANY,
-                                    _L("Options 'multimaterial_purging' and 'filament_purge_multiplier' will be used."),
-                                    wxDefaultPosition, wxDefaultSize);
+    m_info_text1 = new wxStaticText(
+        this, wxID_ANY,
+        _L("Purging volume from Printer Settings and Purge volume multiplier from Filament Settings will be used."),
+        wxDefaultPosition, wxDefaultSize);
 
     // set min sizer width according to extruders count
     const auto sizer_width = (int) ((std::sqrt(matrix.size()) + 2.8) * ITEM_WIDTH());

@@ -21,6 +21,7 @@
 #include <string>
 #include <vector>
 #include <deque>
+#include <optional>
 #include <unordered_set>
 
 namespace DSKY
@@ -142,7 +143,25 @@ enum class NotificationType
     // Boolean operation (weld/subtract) failed during align gizmo or CSG preview
     BooleanOperationFailed,
     // A loaded G-code exceeded the Preview Detail limit, so its preview is reduced
-    PreviewDetailReduced
+    PreviewDetailReduced,
+    // An abrasive filament is used on an extruder whose nozzle is not marked hardened
+    AbrasiveFilamentPlainNozzle,
+    // A used filament's nozzle temperature is above the maximum set for its extruder
+    NozzleTemperatureAboveMax,
+    // An extruder in use carries a nozzle diameter the print profile's tuned nozzles do not list
+    TunedNozzleMismatch,
+    // A seam gap is wider than the nozzle that prints the perimeters
+    SeamGapWide,
+    // An edit of the plate was refused because a calibration is open; a second refusal does not stack a second one
+    CalibrationLock,
+    // A calibration test's list of runs could not be read, or a run could not be recorded or deleted; one at a time,
+    // a later one taking the place of the one shown
+    CalibrationNote,
+    // A reason the open calibration test cannot slice, one for each sentence; the user cannot close it
+    CalibrationError,
+    // A file installed another build plate on a printer than the one the printer showed; one at a time, closed when
+    // the Build plate row no longer shows that plate
+    BedTypeInstalledByFile
 };
 
 class NotificationManager
@@ -222,6 +241,30 @@ public:
     // Closes error or warning of the same text
     void close_plater_error_notification(const std::string &text);
     void close_plater_warning_notification(const std::string &text);
+    // A reason the open calibration test cannot slice, with link_text as the link after its sentence. One stands for
+    // each text, never fades and has no close or minimise button: it stays until it is closed by its text.
+    void push_calibration_error_notification(const std::string &text, const std::string &link_text,
+                                             std::function<bool(wxEvtHandler *)> callback);
+    void close_calibration_error_notification(const std::string &text);
+#ifdef PREFLIGHT_TEST_HOOKS
+    // A calibration error as the test hook reads it: its sentence and its link's words as drawn, the sentence without
+    // the heading; shown or hidden; and whether its last frame drew the close button and the minimise button, none
+    // before its first frame
+    struct CalibrationErrorShown
+    {
+        std::string text;
+        std::string link_text;
+        std::string state;
+        std::optional<bool> close_drawn;
+        std::optional<bool> minimise_drawn;
+    };
+    // The calibration errors that are not finished, in the order the manager holds them
+    std::vector<CalibrationErrorShown> calibration_errors_shown() const;
+    // What a click on the link of the error at index in that list does, and what a click on its close button asks;
+    // false where the list has no such error
+    bool click_calibration_error_link(size_t index);
+    bool close_calibration_error_as_user(size_t index);
+#endif
     // Object warning with ObjectID, closes when object is deleted. ID used is of object not print like in slicing warning.
     void push_simplify_suggestion_notification(
         const std::string &text, ObjectID object_id, const std::string &hypertext = "",
@@ -318,6 +361,8 @@ public:
     bool update_notifications(GLCanvas3D &canvas);
     // returns number of all notifications shown
     size_t get_notification_count() const;
+    // True while a notification of the type is in the queue, not closed and not hidden.
+    bool is_notification_shown(NotificationType type) const;
 
 private:
     // duration 0 means not disapearing
@@ -375,12 +420,24 @@ private:
                 m_id_provider.release_id(m_id);
         }
         virtual void render(GLCanvas3D &canvas, float initial_y, bool move_from_overlay, float overlay_width);
+        // False for a notification that stands until its cause is gone: it draws neither the close button nor the
+        // minimise button, and nothing the user does closes it
+        virtual bool user_can_close() const { return true; }
         // Close from the user clicking the close button; only these record slicing-warning
         // dismissals.
         void user_close()
         {
+            if (!user_can_close())
+                return;
             m_closed_by_user = true;
             close();
+        }
+        // A click on the link: its action runs, and the notification closes where the action asks for it and the
+        // user can close it
+        void click_link()
+        {
+            if (on_text_click() && user_can_close())
+                close();
         }
         bool closed_by_user() const { return m_closed_by_user; }
         // close will dissapear notification on next render
@@ -424,6 +481,12 @@ private:
             m_notification_start = GLCanvas3D::timestamp_now();
             m_state = EState::Shown;
         }
+#ifdef PREFLIGHT_TEST_HOOKS
+        const std::string &shown_text() const { return m_text1; }
+        const std::string &shown_hypertext() const { return m_hypertext; }
+        std::optional<bool> close_drawn() const { return m_close_drawn; }
+        std::optional<bool> minimise_drawn() const { return m_minimise_drawn; }
+#endif
 
     protected:
         // Call after every size change
@@ -505,6 +568,9 @@ private:
         bool m_multiline{false};
         // True if minimized button is rendered, helps to decide where is area for invisible close button
         bool m_minimize_b_visible{false};
+        // Whether the last frame drew the close button and the minimise button; none before the first frame
+        std::optional<bool> m_close_drawn;
+        std::optional<bool> m_minimise_drawn;
         size_t m_lines_count{1};
         // Number of lines to be shown when m_multiline = false. If m_lines_count = m_normal_lines_count + 1 -> all lines are shown,
         size_t m_normal_lines_count{2};
@@ -544,6 +610,22 @@ private:
             wxGetApp().plater()->get_current_canvas3D()->schedule_extra_frame(0);
         }
         void show() { m_state = EState::Unknown; }
+    };
+
+    // A reason the open calibration test cannot slice: the user cannot close it, so it stands with its whole sentence
+    // and its link until its cause is fixed or the test closes, and it never fades
+    class CalibrationErrorNotification : public PopNotification
+    {
+    public:
+        CalibrationErrorNotification(const NotificationData &n, NotificationIDProvider &id_provider,
+                                     wxEvtHandler *evt_handler)
+            : PopNotification(n, id_provider, evt_handler, true)
+        {
+        }
+        bool user_can_close() const override { return false; }
+
+    protected:
+        int get_duration() override { return 0; }
     };
 
     class ProgressBarNotification : public PopNotification
@@ -997,6 +1079,12 @@ private:
     void sort_notifications();
     // If there is some error notification active, then the "Export G-code" notification after the slicing is finished is suppressed.
     bool has_slicing_error_notification();
+    // A calibration error's text with its heading, as it is pushed and as it is closed
+    static std::string calibration_error_text(const std::string &text);
+#ifdef PREFLIGHT_TEST_HOOKS
+    // The calibration error at index among those that are not finished, in the order the manager holds them
+    PopNotification *calibration_error_at(size_t index);
+#endif
     size_t get_standard_duration(NotificationLevel level)
     {
         switch (level)
@@ -1046,7 +1134,8 @@ private:
     // Notification types that can be shown multiple types at once (compared by text)
     const std::vector<NotificationType> m_multiple_types = {
         NotificationType::CustomNotification, NotificationType::PlaterWarning,      NotificationType::ProgressBar,
-        NotificationType::PrintHostUpload,    NotificationType::SimplifySuggestion, NotificationType::URLDownload};
+        NotificationType::PrintHostUpload,    NotificationType::SimplifySuggestion, NotificationType::URLDownload,
+        NotificationType::CalibrationError,   NotificationType::SeamGapWide};
     //prepared (basic) notifications
     // non-static so its not loaded too early. If static, the translations wont load correctly.
     const std::vector<NotificationData> basic_notifications = {

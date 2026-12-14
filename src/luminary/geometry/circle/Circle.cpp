@@ -201,7 +201,7 @@ Circled circle_linear_least_squares_svd(const Vec2ds &input)
 {
     return circle_linear_least_squares_by_solver(
         input, [](const Eigen::Matrix<double, Eigen::Dynamic, Eigen::Dynamic /* 3 */> &A, const Eigen::VectorXd &b)
-        { return A.bdcSvd(Eigen::ComputeThinU | Eigen::ComputeThinV).solve(b).eval(); });
+        { return A.bdcSvd<Eigen::ComputeThinU | Eigen::ComputeThinV>().solve(b).eval(); });
 }
 
 Circled circle_linear_least_squares_qr(const Vec2ds &input)

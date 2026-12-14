@@ -34,6 +34,7 @@
 #include "luminary/layer/tool_ordering/ToolOrdering.hpp"
 #include "luminary/layer/wipe_tower/WipeTower.hpp"
 #include "luminary/config/thumbnails/ThumbnailData.hpp"
+#include "luminary/calibration/CalibrationCause.hpp"
 
 #include "luminary/core/Prelude.hpp"
 
@@ -58,6 +59,7 @@ class Print;
 class PrintObject;
 class SupportLayer;
 struct GCodeProcessorResult;
+struct DrawnPattern;
 
 // Print step IDs for keeping track of the print state.
 // The Print steps are applied in this order.
@@ -94,6 +96,50 @@ enum PrintObjectStep : unsigned int
     posCalculateOverhangingPerimeters,
     posCount,
 };
+
+// The crash report's pipeline note for a step transition: one string literal per step and phase,
+// indexed by the step enum. Found by argument-dependent lookup from the state machine in PrintBase.
+inline const char *crash_step_name(PrintStep step, bool done)
+{
+    static constexpr const char *started[] = {"wipe_tower started", "alert_when_supports_needed started",
+                                              "skirt_brim started", "gcode_export started"};
+    static constexpr const char *finished[] = {"wipe_tower done", "alert_when_supports_needed done", "skirt_brim done",
+                                               "gcode_export done"};
+    static_assert(sizeof(started) / sizeof(started[0]) == psCount, "one started name per PrintStep");
+    static_assert(sizeof(finished) / sizeof(finished[0]) == psCount, "one done name per PrintStep");
+    if (step >= psCount)
+        return done ? "print step done" : "print step started";
+    return done ? finished[step] : started[step];
+}
+
+inline const char *crash_step_name(PrintObjectStep step, bool done)
+{
+    static constexpr const char *started[] = {"slice started",
+                                              "make_perimeters started",
+                                              "prepare_infill started",
+                                              "bridge_over_infill started",
+                                              "infill started",
+                                              "ironing started",
+                                              "generate_support_spots started",
+                                              "generate_support_material started",
+                                              "estimate_curled_extrusions started",
+                                              "calculate_overhanging_perimeters started"};
+    static constexpr const char *finished[] = {"slice done",
+                                               "make_perimeters done",
+                                               "prepare_infill done",
+                                               "bridge_over_infill done",
+                                               "infill done",
+                                               "ironing done",
+                                               "generate_support_spots done",
+                                               "generate_support_material done",
+                                               "estimate_curled_extrusions done",
+                                               "calculate_overhanging_perimeters done"};
+    static_assert(sizeof(started) / sizeof(started[0]) == posCount, "one started name per PrintObjectStep");
+    static_assert(sizeof(finished) / sizeof(finished[0]) == posCount, "one done name per PrintObjectStep");
+    if (step >= posCount)
+        return done ? "object step done" : "object step started";
+    return done ? finished[step] : started[step];
+}
 
 // A PrintRegion object represents a group of volumes to print
 // sharing the same config (including the same assigned extruder(s))
@@ -328,6 +374,9 @@ public:
     // limit. Thread safe; called from the layer generation loops. The latch lives on the Print.
     void warn_on_width_overrun(float width_mm, double nozzle_diameter, double warn_max_pct, double print_z);
     bool width_overrun_tripped() const;
+    // True where the print's calibration is a flow test and this object is one of its objects: the test widens its
+    // outer wall past Width warning max on purpose, so that wall is not reported above the first layer
+    bool calibration_owns_wall_width() const;
     // Islands that left the Serpentine pattern for ordinary walls, counted from the parallel
     // perimeter pass; make_perimeters() turns the total into one notification per object.
     void record_serpentine_wall_fallback() const
@@ -420,6 +469,10 @@ public:
     // object and support layer (id size_t(-1)); the tool ordering derives has_support from
     // non-empty fills, so they must not survive into the next wipe-tower step.
     void remove_synthetic_support_layers();
+    // Settles the sparse base of an earlier support pass against the later passes: it gives way to
+    // their contacts and interfaces, and their base paths are cut at it and end on its lines.
+    // pass_begins[i] is the index of the first support layer pass i installed.
+    void settle_sparse_support_bases(const std::vector<size_t> &pass_begins);
     void merge_duplicate_support_layers();
     SupportLayer *get_support_layer(int idx) { return m_support_layers[idx]; }
     SupportLayer *add_support_layer(int id, int interface_id, coordf_t height, coordf_t print_z);
@@ -542,6 +595,14 @@ private:
     void clear_fills();
     void clear_fill_structures();
     void infill();
+    // Replaces this object's fills with the paths of a drawn pattern: one collection per layer that keeps the pattern's
+    // order, placed around the centre of the first layer's slices. No layer is filled if the pattern was refused, has a
+    // path on a layer it does not have or with fewer than two points, or has a different number of layers than the
+    // object. A layer gets no fill if its height differs from the pattern's, it has no island (true of every layer when
+    // the first layer has no slice to centre on), it has more than one region, it has walls or thin fill of its own, or
+    // its region prints walls and infill with different extruders. Each layer left without fill is counted. Returns the
+    // number of layers filled; infill() refuses the slice when that is fewer than the object's layers.
+    size_t install_drawn_paths(const DrawnPattern &pattern);
     void ironing();
     void generate_support_spots();
     void generate_support_material();
@@ -715,6 +776,10 @@ using ConstPrintObjectPtrs = std::vector<const PrintObject *>;
 
 using PrintRegionPtrs = std::vector<PrintRegion *>;
 
+// °C: Print::validate warns when the build plate temperatures of two extruders in the print differ by more than this,
+// and the warning's sentence shows the same number
+inline constexpr int BED_TEMPERATURE_SPREAD_LIMIT_C = 15;
+
 // The complete print tray with possibly multiple objects.
 class Print : public PrintBaseWithState<PrintStep, psCount>
 {
@@ -784,6 +849,19 @@ public:
 
     // Returns an empty string if valid, otherwise returns an error message.
     std::string validate(std::vector<std::string> *warnings = nullptr) const override;
+    // The calibration check on this print as it was last applied: check_calibration with this
+    // print's configuration, objects and extruders. Empty when the print carries no calibration.
+    std::vector<CalibrationCause> calibration_causes() const;
+    // What the realised-value check of the last G-code export warned of; none before an export and for a
+    // print with no calibration. Read only while psGCodeExport is done.
+    const std::optional<CalibrationCause> &calibration_realised_warning() const
+    {
+        return m_calibration_realised_warning;
+    }
+    void set_calibration_realised_warning(std::optional<CalibrationCause> warning)
+    {
+        m_calibration_realised_warning = std::move(warning);
+    }
     double skirt_first_layer_height() const;
     Flow brim_flow() const;
     Flow skirt_flow() const;
@@ -947,6 +1025,8 @@ private:
     // First-trip latch for the generated-width warning; reset when a slicing run starts.
     std::atomic<bool> m_width_warning_tripped{false};
 
+    std::optional<CalibrationCause> m_calibration_realised_warning;
+
     // Allow PrintObject to access m_mutex and m_cancel_callback.
     friend class PrintObject;
 
@@ -968,5 +1048,15 @@ private:
 // settings-spec check: a key without a row would fall on a catch-all.
 std::vector<std::string> print_key_invalidation_keys();
 std::vector<std::string> object_key_invalidation_keys();
+
+// A key's row of the object-key invalidation table: its unconditional steps and whether a rule adds
+// further ones. Empty when the key has no row.
+struct ObjectKeyInvalidationRow
+{
+    std::vector<PrintObjectStep> object_steps;
+    std::vector<PrintStep> print_steps;
+    bool conditional{false};
+};
+std::optional<ObjectKeyInvalidationRow> object_key_invalidation_row(const std::string &key);
 
 } // namespace Luminary

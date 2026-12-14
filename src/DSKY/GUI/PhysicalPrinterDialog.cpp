@@ -423,11 +423,11 @@ void PhysicalPrinterDialog::build_printhost_settings(ConfigOptionsGroup *m_optgr
         return sizer;
     };
 
-    auto printhost_browse = [=](wxWindow *parent)
+    auto printhost_browse = [=, this](wxWindow *parent)
     {
         auto sizer = create_sizer_with_btn(parent, &m_printhost_browse_btn, "browse", _L("Browse") + " " + dots);
         m_printhost_browse_btn->Bind(wxEVT_BUTTON,
-                                     [=](wxCommandEvent &e)
+                                     [=, this](wxCommandEvent &e)
                                      {
                                          // The host type decides which mDNS service the lookup asks for
                                          std::unique_ptr<PrintHost> host(PrintHost::get_print_host(m_config));
@@ -443,7 +443,7 @@ void PhysicalPrinterDialog::build_printhost_settings(ConfigOptionsGroup *m_optgr
         return sizer;
     };
 
-    auto print_host_test = [=](wxWindow *parent)
+    auto print_host_test = [=, this](wxWindow *parent)
     {
         auto sizer = create_sizer_with_btn(parent, &m_printhost_test_btn, "test", _L("Test"));
 
@@ -483,7 +483,7 @@ void PhysicalPrinterDialog::build_printhost_settings(ConfigOptionsGroup *m_optgr
         return sizer;
     };
 
-    auto api_key_copy = [=](wxWindow *parent)
+    auto api_key_copy = [=, this](wxWindow *parent)
     {
         auto sizer = create_sizer_with_btn(parent, &m_api_key_copy_btn, "copy", _L("Copy"));
         m_api_key_copy_btn->Bind(wxEVT_BUTTON,
@@ -548,7 +548,7 @@ void PhysicalPrinterDialog::build_printhost_settings(ConfigOptionsGroup *m_optgr
         option.opt.width = Field::def_width_wider();
         Line cafile_line = m_optgroup->create_single_option_line(option);
 
-        auto printhost_cafile_browse = [=](wxWindow *parent)
+        auto printhost_cafile_browse = [=, this](wxWindow *parent)
         {
             auto sizer = create_sizer_with_btn(parent, &m_printhost_cafile_browse_btn, "browse",
                                                _L("Browse") + " " + dots);

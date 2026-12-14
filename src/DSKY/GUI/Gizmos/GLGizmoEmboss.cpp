@@ -352,6 +352,10 @@ GLGizmoEmboss::GLGizmoEmboss(GLCanvas3D &parent)
 
 bool GLGizmoEmboss::create_volume(ModelVolumeType volume_type, const Vec2d &mouse_pos)
 {
+    // Refused while a calibration test is open
+    if (wxGetApp().plater()->calibration_refuses("text_at"))
+        return false;
+
     if (!init_create(volume_type))
         return false;
 
@@ -362,6 +366,10 @@ bool GLGizmoEmboss::create_volume(ModelVolumeType volume_type, const Vec2d &mous
 // Designed for create volume without information of mouse in scene
 bool GLGizmoEmboss::create_volume(ModelVolumeType volume_type)
 {
+    // Refused while a calibration test is open
+    if (wxGetApp().plater()->calibration_refuses("text"))
+        return false;
+
     if (!init_create(volume_type))
         return false;
 
@@ -2515,6 +2523,12 @@ std::optional<Transform3d> fix_transformation(const StyleManager::Style &from, c
 }
 } // namespace
 
+// g++ cannot tell that selected_style_index stays set once has_value() is checked, and warns that it may be
+// read uninitialized.
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wmaybe-uninitialized"
+#endif
 void GLGizmoEmboss::draw_style_list()
 {
     if (!m_style_manager.is_active_font())
@@ -2664,6 +2678,9 @@ void GLGizmoEmboss::draw_style_list()
     ImGui::SameLine();
     draw_delete_style_button();
 }
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC diagnostic pop
+#endif
 
 bool GLGizmoEmboss::draw_italic_button()
 {

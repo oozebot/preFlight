@@ -6,7 +6,6 @@
 #include "GLGizmoSeam.hpp"
 
 #include "luminary/model/scene/Model.hpp"
-#include "luminary/gcode/seams/SeamPlacer.hpp"
 
 //#include "DSKY/GUI/3DScene.hpp"
 #include "DSKY/GUI/GLCanvas3D.hpp"
@@ -22,6 +21,10 @@ namespace DSKY
 {
 using namespace Luminary;
 
+// Straightened seam paint is green, freehand seam paint blue.
+static const ColorRGBA STRAIGHTENED_PAINT_COLOR{0.3f, 0.7f, 0.3f, 1.0f};
+static const ColorRGBA FREEHAND_PAINT_COLOR{0.47f, 0.47f, 1.0f, 1.0f};
+
 void GLGizmoSeam::on_shutdown()
 {
     m_parent.toggle_model_objects_visibility(true);
@@ -30,6 +33,8 @@ void GLGizmoSeam::on_shutdown()
 bool GLGizmoSeam::on_init()
 {
     m_shortcut_key = WXK_CONTROL_P;
+    // A narrow default brush: a seam stroke is a line, and a wide band lets its per-layer centre wander.
+    m_cursor_radius = 0.5f;
 
     m_desc["clipping_of_view"] = _u8L("Clipping of view") + ": ";
     m_desc["reset_direction"] = _u8L("Reset direction");
@@ -45,19 +50,13 @@ bool GLGizmoSeam::on_init()
     m_desc["draw_caption"] = _u8L("Ctrl + Left mouse button") + ": ";
 #endif
     m_desc["draw"] = _u8L("Draw line");
+    std::tie(m_desc["snap_caption"], m_desc["snap"]) = line_snap_hint();
     m_desc["remove_caption"] = _u8L("Shift + Left mouse button") + ": ";
     m_desc["remove"] = _u8L("Remove selection");
     m_desc["remove_all"] = _u8L("Remove all selection");
     m_desc["circle"] = _u8L("Circle");
     m_desc["sphere"] = _u8L("Sphere");
-    m_desc["seam_detection"] = _u8L("Seam detection") + ": ";
-
-    // Load saved value from app config
-    std::string detection_str = m_parent.app_config()->get("seam_detection_radius");
-    m_seam_detection = detection_str.empty() ? 0.05f : std::stof(detection_str);
-
-    // Set global value for SeamPlacer to use
-    SeamGlobalParams::setSeamDetectionRadius(m_seam_detection);
+    m_desc["straighten"] = _u8L("Straighten");
 
     return true;
 }
@@ -121,8 +120,6 @@ void GLGizmoSeam::on_render_input_window(float x, float y, float bottom_limit)
                                        m_imgui->scaled(1.5f);
     const float cursor_size_slider_left = ImGuiPureWrap::calc_text_size(m_desc.at("cursor_size")).x +
                                           m_imgui->scaled(1.f);
-    const float seam_detection_slider_left = ImGuiPureWrap::calc_text_size(m_desc.at("seam_detection")).x +
-                                             m_imgui->scaled(1.f);
 
     const float cursor_type_radio_left = ImGuiPureWrap::calc_text_size(m_desc["cursor_type"]).x + m_imgui->scaled(1.f);
     const float cursor_type_radio_sphere = ImGuiPureWrap::calc_text_size(m_desc["sphere"]).x + m_imgui->scaled(2.5f);
@@ -133,7 +130,7 @@ void GLGizmoSeam::on_render_input_window(float x, float y, float bottom_limit)
 
     float caption_max = 0.f;
     float total_text_max = 0.f;
-    for (const auto &t : std::array<std::string, 4>{"enforce", "block", "draw", "remove"})
+    for (const auto &t : std::array<std::string, 5>{"enforce", "block", "draw", "snap", "remove"})
     {
         caption_max = std::max(caption_max, ImGuiPureWrap::calc_text_size(m_desc[t + "_caption"]).x);
         total_text_max = std::max(total_text_max, ImGuiPureWrap::calc_text_size(m_desc[t]).x);
@@ -141,8 +138,7 @@ void GLGizmoSeam::on_render_input_window(float x, float y, float bottom_limit)
     total_text_max += caption_max + m_imgui->scaled(1.f);
     caption_max += m_imgui->scaled(1.f);
 
-    const float sliders_left_width = std::max(
-        {cursor_size_slider_left, clipping_slider_left, seam_detection_slider_left});
+    const float sliders_left_width = std::max(cursor_size_slider_left, clipping_slider_left);
     const float slider_icon_width = ImGuiPureWrap::get_slider_icon_size().x;
     float window_width = minimal_slider_width + sliders_left_width + slider_icon_width;
     window_width = std::max(window_width, total_text_max);
@@ -156,7 +152,7 @@ void GLGizmoSeam::on_render_input_window(float x, float y, float bottom_limit)
         ImGuiPureWrap::text(text);
     };
 
-    for (const auto &t : std::array<std::string, 4>{"enforce", "block", "draw", "remove"})
+    for (const auto &t : std::array<std::string, 5>{"enforce", "block", "draw", "snap", "remove"})
         draw_text_with_caption(m_desc.at(t + "_caption"), m_desc.at(t));
 
     ImGui::Separator();
@@ -193,6 +189,15 @@ void GLGizmoSeam::on_render_input_window(float x, float y, float bottom_limit)
     if (ImGui::IsItemHovered())
         ImGuiPureWrap::tooltip(_u8L("Ignores facets facing away from the camera."), max_tooltip_width);
 
+    ImGuiPureWrap::checkbox(m_desc.at("straighten"), m_straighten);
+    if (ImGui::IsItemHovered())
+        ImGuiPureWrap::tooltip(_u8L("When ticked, the brush paints a straight seam (green). A wobbly hand-drawn "
+                                    "line prints straight and a curve prints as straight sections. When unticked, "
+                                    "the brush paints a freehand seam (blue) that follows your stroke on each layer. "
+                                    "Either way, a seam within 0.25 mm of a sharp corner goes in the corner. Draw "
+                                    "line always paints a straight seam."),
+                               max_tooltip_width);
+
     ImGui::Separator();
     if (m_c->object_clipper()->get_position() == 0.f)
     {
@@ -213,44 +218,6 @@ void GLGizmoSeam::on_render_input_window(float x, float y, float bottom_limit)
     if (m_imgui->slider_float("##clp_dist", &clp_dist, 0.f, 1.f, "%.2f", 1.0f, true,
                               from_u8(DSKY::shortkey_ctrl_prefix()) + _L("Mouse wheel")))
         m_c->object_clipper()->set_position_by_ratio(clp_dist, true);
-
-    ImGui::Separator();
-
-    // Seam detection slider (0.01-1.00mm)
-    ImGui::AlignTextToFramePadding();
-    ImGuiPureWrap::text(m_desc.at("seam_detection"));
-    ImGui::SameLine(sliders_left_width);
-    ImGui::PushItemWidth(window_width - sliders_left_width - slider_icon_width);
-
-    static bool was_dragging = false;
-    static float last_saved_value = -1.0f;
-
-    // Initialize on first run
-    if (last_saved_value < 0)
-    {
-        last_saved_value = m_seam_detection;
-    }
-
-    if (m_imgui->slider_float("##seam_detection", &m_seam_detection, 0.01f, 1.0f, "%.2f mm"))
-    {
-        m_parent.set_as_dirty();
-        // Update value immediately for visual feedback
-        SeamGlobalParams::setSeamDetectionRadius(m_seam_detection);
-    }
-
-    // Just use mouse state since ImGui::IsItemActive() doesn't work properly here
-    bool mouse_down = ImGui::IsMouseDown(0);
-
-    // Detect when we STOP dragging (was dragging, now not)
-    if (was_dragging && !mouse_down)
-    {
-        // Save and invalidate ONLY when we release
-        m_parent.app_config()->set("seam_detection_radius", std::to_string(m_seam_detection));
-        m_parent.event_poster()->postEvent(CanvasEventType::ForceInvalidateSlice);
-        last_saved_value = m_seam_detection;
-    }
-
-    was_dragging = mouse_down && (m_seam_detection != last_saved_value);
 
     ImGui::Separator();
     if (ImGuiPureWrap::button(m_desc.at("remove_all")))
@@ -319,17 +286,16 @@ void GLGizmoSeam::update_from_model_object()
     const ModelObject *mo = m_c->selection_info()->model_object();
     m_triangle_selectors.clear();
 
-    int volume_id = -1;
     for (const ModelVolume *mv : mo->volumes)
     {
         if (!mv->is_model_part())
             continue;
 
-        ++volume_id;
-
         const TriangleMesh *mesh = &mv->mesh();
 
         m_triangle_selectors.emplace_back(std::make_unique<TriangleSelectorGUI>(*mesh));
+        m_triangle_selectors.back()->set_state_color(TriangleStateType::ENFORCER, STRAIGHTENED_PAINT_COLOR);
+        m_triangle_selectors.back()->set_state_color(TriangleStateType::SEAM_FREEHAND, FREEHAND_PAINT_COLOR);
         // Reset of TriangleSelector is done inside TriangleSelectorGUI's constructor, so we don't need it to perform it again in deserialize().
         m_triangle_selectors.back()->deserialize(mv->seam_facets.get_data(), false);
         m_triangle_selectors.back()->request_update_render_data();
@@ -339,6 +305,18 @@ void GLGizmoSeam::update_from_model_object()
 PainterGizmoType GLGizmoSeam::get_painter_type() const
 {
     return PainterGizmoType::SEAM;
+}
+
+ColorRGBA GLGizmoSeam::get_cursor_sphere_left_button_color() const
+{
+    ColorRGBA color{m_straighten ? STRAIGHTENED_PAINT_COLOR : ColorRGBA{0.0f, 0.0f, 1.0f, 1.0f}};
+    color.a(0.25f);
+    return color;
+}
+
+ColorRGBA GLGizmoSeam::get_line_preview_left_color() const
+{
+    return {0.2f, 0.8f, 0.2f, 1.0f};
 }
 
 wxString GLGizmoSeam::handle_snapshot_action_name(bool control_down, GLGizmoPainterBase::Button button_down) const

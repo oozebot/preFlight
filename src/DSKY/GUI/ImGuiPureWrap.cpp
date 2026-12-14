@@ -125,11 +125,9 @@ bool button(const std::string &label_utf8, const std::string &tooltip)
 {
     const bool ret = ImGui::Button(label_utf8.c_str());
 
+    // Literal format: the tooltip is drawn as written, a percent sign included
     if (!tooltip.empty() && ImGui::IsItemHovered())
-    {
-        auto tooltip_utf8 = tooltip;
-        ImGui::SetTooltip(tooltip_utf8.c_str(), nullptr);
-    }
+        ImGui::SetTooltip("%s", tooltip.c_str());
 
     return ret;
 }
@@ -336,7 +334,6 @@ bool icon_button(const wchar_t icon, const char *label, const ImVec2 &size, bool
 
     // Draw icon and text on top of the button
     ImVec2 btn_min = ImGui::GetItemRectMin();
-    ImVec2 btn_max = ImGui::GetItemRectMax();
     ImDrawList *draw_list = window->DrawList;
     ImU32 text_col = ImGui::GetColorU32(ImGuiCol_Text);
 

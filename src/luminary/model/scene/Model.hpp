@@ -57,6 +57,10 @@ class ModelObject;
 class ModelVolume;
 class ModelWipeTower;
 class Print;
+// A calibration test, defined in calibration/Calibration.hpp; the alias is the one that header declares, so this
+// header does not include it.
+class Calibration;
+using CalibrationPtr = std::shared_ptr<const Calibration>;
 
 namespace UndoRedo
 {
@@ -1596,6 +1600,15 @@ public:
     CustomGCode::Info &custom_gcode_per_print_z();
     const CustomGCode::Info &custom_gcode_per_print_z() const;
     std::vector<CustomGCode::Info> &get_custom_gcode_per_print_z_vector() { return custom_gcode_per_print_z_vector; }
+    const std::vector<CustomGCode::Info> &get_custom_gcode_per_print_z_vector() const
+    {
+        return custom_gcode_per_print_z_vector;
+    }
+
+    // The calibration test whose objects this model holds; empty for an ordinary project. The test is immutable:
+    // a change sets a new one.
+    const CalibrationPtr &calibration() const { return m_calibration; }
+    void set_calibration(CalibrationPtr calibration) { m_calibration = std::move(calibration); }
 
     // Makes the wipe tower and colour changes read for the active bed from now on, whichever bed is
     // active later. A print pins its own copy of the model when it is applied: the slicing thread reads
@@ -1613,6 +1626,10 @@ private:
 
     // Extensions for color print
     std::vector<CustomGCode::Info> custom_gcode_per_print_z_vector = std::vector<CustomGCode::Info>(MAX_NUMBER_OF_BEDS);
+
+    // The calibration test, shared with the prints and runs that hold it. Copied by both overloads of assign_copy;
+    // not serialized.
+    CalibrationPtr m_calibration;
 
 public:
     // Default constructor assigns a new ID to the model.

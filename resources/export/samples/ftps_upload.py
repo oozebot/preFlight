@@ -1,3 +1,7 @@
+#/|/ Copyright (c) preFlight 2025+ oozeBot, LLC
+#/|/
+#/|/ Released under AGPLv3 or higher
+#/|/
 """
 FTPS Upload - preFlight Export to Script sample
 

@@ -182,7 +182,7 @@ static wxString render_reason_text(const std::string &reason)
     if (reason == "painting tool open")
         return _L("painting tool open");
     if (reason == "multiple bed overview")
-        return _L("multiple bed overview");
+        return _L("multiple plate overview");
     if (reason == "nothing to shade")
         return _L("nothing to shade");
     if (reason == "not supported by this OpenGL driver")
@@ -373,15 +373,6 @@ PreferencesDialog::PreferencesDialog(wxWindow *parent)
     if (GetHWND())
         wxGetApp().UpdateDlgDarkUI(this);
 #endif
-}
-
-static void update_color(wxColourPickerCtrl *color_pckr, const wxColour &color)
-{
-    if (color_pckr->GetColour() != color)
-    {
-        color_pckr->SetColour(color);
-        wxPostEvent(color_pckr, wxCommandEvent(wxEVT_COLOURPICKER_CHANGED));
-    }
 }
 
 void PreferencesDialog::refresh_performance_fields()
@@ -705,8 +696,8 @@ void PreferencesDialog::build()
             m_optgroup_general, "alert_when_supports_needed", L("Alert on print stability issues"),
             L("If this is enabled, preFlight raises an alert when it detects issues in the sliced object. "
               "Unsupported geometry (floating object parts, unsupported extrusions, long bridges) is reported "
-              "as one alert that supports would resolve; bed adhesion and part strength issues (low bed "
-              "adhesion, thin fragile parts) are reported as a separate alert, since supports do not fix them."),
+              "as one alert that supports would resolve; build plate adhesion and part strength issues (low build "
+              "plate adhesion, thin fragile parts) are reported as a separate alert, since supports do not fix them."),
             app_config->get_bool("alert_when_supports_needed"));
 
         m_optgroup_general->append_separator();
@@ -972,6 +963,29 @@ void PreferencesDialog::build()
                            L("If enabled, the printer tab opens the printer's web interface in your default "
                              "browser instead of showing it inside preFlight."),
                            app_config->get_bool("printer_webview_external_browser"));
+
+        // Read when the Send to printer dialog is built, so no restart is needed; a missing key is on
+        append_bool_option(m_optgroup_gui, "printhost_folder_browser",
+                           L("Browse the printer's folders when sending G-code"),
+                           L("When sending a job to a Duet or Rapid based printer, the Send to printer dialog shows "
+                             "the printer's folders and files, so you can choose, create or delete a folder. Turn "
+                             "this off to enter only a file path and name."),
+                           !app_config->has("printhost_folder_browser") ||
+                               app_config->get_bool("printhost_folder_browser"));
+
+        // Read when the pointer enters the Export G-code button, so no restart is needed; a missing key is on
+        append_bool_option(m_optgroup_gui, "export_menu_on_hover", L("Open the export menu on hover"),
+                           L("After slicing, resting the pointer on the Export G-code button opens its menu, so "
+                             "Save locally, Send to printer or Export to Script takes one click. A click on the "
+                             "button opens the menu either way."),
+                           !app_config->has("export_menu_on_hover") || app_config->get_bool("export_menu_on_hover"));
+
+        // Read when the Export G-code button is next drawn or used, so no restart is needed; a missing key is off
+        append_bool_option(m_optgroup_gui, "export_button_one_click", L("Send to printer in one click"),
+                           L("When the printer is online or an export script is enabled, the Export G-code button "
+                             "sends the file or runs the script without opening its menu. Saving locally stays under "
+                             "File > Export > Export G-code and in the Send to printer dialog."),
+                           app_config->get_bool("export_button_one_click"));
 
         m_optgroup_gui->append_separator();
         /*
@@ -1815,7 +1829,8 @@ void PreferencesDialog::build()
                     script_content += "echo\n";
                     script_content += "rm -f " + shell_escape(script_path.string()) + "\n";
                     script_content += "exec bash\n";
-                    write(fd, script_content.c_str(), script_content.size());
+                    // The result is not checked; it is held because write() is declared warn_unused_result
+                    [[maybe_unused]] const ssize_t written = write(fd, script_content.c_str(), script_content.size());
                     close(fd);
 
                     // Double-fork to prevent zombie accumulation without globally
@@ -1919,6 +1934,8 @@ void PreferencesDialog::build()
 #ifdef _WIN32
         if (btn && btn->GetHWND())
             wxGetApp().UpdateDarkUI(static_cast<wxButton *>(btn));
+#else
+        (void) btn; // The buttons are recoloured only on Windows.
 #endif
     }
 
@@ -2046,7 +2063,7 @@ void PreferencesDialog::accept(wxEvent &)
 
     auto app_config = get_app_config();
 
-    for (const std::string &key : {"old_settings_layout_mode", "dlg_settings_layout_mode"})
+    for (const std::string key : {"old_settings_layout_mode", "dlg_settings_layout_mode"})
     {
         auto it = m_values.find(key);
         if (it != m_values.end() && app_config->get(key) != it->second)

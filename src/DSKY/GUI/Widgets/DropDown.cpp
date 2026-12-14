@@ -4,6 +4,7 @@
 ///|/
 #include "DropDown.hpp"
 #include "ComboBox.hpp"
+#include "CustomMenu.hpp"
 #include "UIColors.hpp"
 #include "../GUI_App.hpp"
 #include "../OptionsGroup.hpp"
@@ -131,12 +132,19 @@ static gint gtk_popup_key_press(GtkWidget *widget, GdkEvent *gdk_event, wxPopupW
     }
 
     gchar *keyval = gdk_keyval_name(((GdkEventKey *) gdk_event)->keyval);
-    const long keyCode = strcmp(keyval, "Up") == 0       ? WXK_UP
-                         : strcmp(keyval, "Down") == 0   ? WXK_DOWN
-                         : strcmp(keyval, "Left") == 0   ? WXK_LEFT
-                         : strcmp(keyval, "Right") == 0  ? WXK_RIGHT
-                         : strcmp(keyval, "Return") == 0 ? WXK_RETURN
-                                                         : WXK_NONE;
+    if (keyval == nullptr)
+        return TRUE;
+    // Escape with no modifier or with Shift only goes on as a key event of the list, which the menu key filter closes
+    // the list on
+    const guint modifiers = GDK_CONTROL_MASK | GDK_MOD1_MASK | GDK_SUPER_MASK | GDK_META_MASK;
+    const bool plain = (((GdkEventKey *) gdk_event)->state & modifiers) == 0;
+    const long keyCode = strcmp(keyval, "Up") == 0                ? WXK_UP
+                         : strcmp(keyval, "Down") == 0            ? WXK_DOWN
+                         : strcmp(keyval, "Left") == 0            ? WXK_LEFT
+                         : strcmp(keyval, "Right") == 0           ? WXK_RIGHT
+                         : strcmp(keyval, "Return") == 0          ? WXK_RETURN
+                         : plain && strcmp(keyval, "Escape") == 0 ? WXK_ESCAPE
+                                                                  : WXK_NONE;
 
     if (keyCode != WXK_NONE)
     {
@@ -178,6 +186,51 @@ void DropDown::Create(wxWindow *parent, long style)
     //  such as losting mouse move, and dismissing soon on first LEFT_DOWN event.
     Bind(wxEVT_IDLE, [](wxIdleEvent &evt) {});
 #endif
+}
+
+DropDown::~DropDown()
+{
+    if (escape_registered)
+        DSKY::CustomMenuMouseFilter::UnregisterEscapePopup(this);
+}
+
+bool DropDown::Show(bool show)
+{
+    const bool changed = wxPopupTransientWindow::Show(show);
+    if (IsShown() && !escape_registered)
+    {
+        selection_at_show = selection;
+        if (const ComboBox *combo = dynamic_cast<const ComboBox *>(GetParent()))
+            label_at_show = combo->GetLabel();
+        escape_registered = true;
+        DSKY::CustomMenuMouseFilter::RegisterEscapePopup(this, [this]() { closeOnEscape(); });
+    }
+    else if (!IsShown() && escape_registered)
+    {
+        escape_registered = false;
+        DSKY::CustomMenuMouseFilter::UnregisterEscapePopup(this);
+    }
+    return changed;
+}
+
+void DropDown::closeOnEscape()
+{
+    if (!IsShown())
+        return;
+    // The arrow keys and type-ahead move the selection while the list is open; Escape undoes that
+    if (selection != selection_at_show)
+    {
+        if (ComboBox *combo = dynamic_cast<ComboBox *>(GetParent()))
+        {
+            if (selection_at_show >= 0)
+                combo->SetSelection(selection_at_show);
+            else
+                combo->SetValue(label_at_show);
+        }
+        else
+            SetSelection(selection_at_show);
+    }
+    DismissAndNotify();
 }
 
 void DropDown::Invalidate(bool clear)

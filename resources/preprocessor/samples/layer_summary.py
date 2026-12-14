@@ -1,3 +1,7 @@
+#/|/ Copyright (c) preFlight 2025+ oozeBot, LLC
+#/|/
+#/|/ Released under AGPLv3 or higher
+#/|/
 """Walk the G-code layer by layer and annotate every layer with a summary comment.
 
 Sample script - a demonstration of the layer text range API. Safe on any

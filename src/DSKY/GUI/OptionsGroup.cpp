@@ -13,8 +13,11 @@
 #include "OptionsGroup.hpp"
 #include "Search.hpp"
 #include "GUI_App.hpp"
+#include "BedTypesDialog.hpp"
+#include "NozzlesDialog.hpp"
 #include "Plater.hpp"
 #include "Sidebar.hpp"
+#include "Tab.hpp"
 #include "luminary/presets/app_config/AppConfig.hpp"
 #ifdef _WIN32
 #include "DarkMode.hpp"
@@ -28,6 +31,8 @@
 #include "Widgets/CheckBox.hpp"
 #include "format.hpp"
 
+#include <algorithm>
+#include <cmath>
 #include <utility>
 #include <wx/bookctrl.h> // IWYU pragma: keep
 #include <wx/dcclient.h>
@@ -37,6 +42,8 @@
 #include "DSKY/GUI/Search.hpp" // IWYU pragma: keep
 #include "DSKY/GUI/Field.hpp"
 #include "luminary/core/Exception.hpp"
+#include "luminary/config/nozzles/TunedNozzles.hpp"
+#include "luminary/macro/custom_parameters/CustomParametersHandling.hpp"
 #include "luminary/presets/app_config/AppConfig.hpp"
 #include "luminary/presets/preset/Preset.hpp"
 #include "I18N.hpp"
@@ -346,8 +353,9 @@ Option::Option(const ConfigOptionDef &_opt, t_config_option_key id) : opt(_opt),
         tooltip += _(opt.tooltip);
         if (opt.opt_key.rfind("custom_parameters_", 0) == 0)
         {
-            //"custom_parameters_*" contains just a template tooltip which has to be formated after localization
-            tooltip = format_wxstr(tooltip, opt.opt_key);
+            //"custom_parameters_*" contains just a template tooltip which has to be formated after localization,
+            // with the prefix the parser puts before each key
+            tooltip = format_wxstr(tooltip, Luminary::custom_parameter_prefix(opt.opt_key));
         }
 
         opt.tooltip = into_u8(tooltip);
@@ -548,7 +556,20 @@ void OptionsGroup::activate_line(Line &line)
                 break;
             }
         if (has_sidetext)
-            sidetext_width = Field::def_width_thinner();
+        {
+            // The narrow width, widened only when a unit text on the line would not fit in it (it would wrap)
+            int width = Field::def_width_thinner();
+            const int em = std::max(1, wxGetApp().em_unit());
+            for (const auto &opt : option_set)
+                if (!opt.opt.sidetext.empty())
+                {
+                    const int text_em = int(
+                        std::ceil(double(custom_ctrl->GetTextExtent(_(opt.opt.sidetext)).x) / double(em)));
+                    if (text_em > width)
+                        width = text_em + 1;
+                }
+            sidetext_width = std::max(sidetext_width, width);
+        }
     }
 
     // if we have a single option with no label, no sidetext just add it directly to sizer
@@ -935,10 +956,49 @@ void ConfigOptionsGroup::on_change_OG(const t_config_option_key &opt_id, const b
     OptionsGroup::on_change_OG(opt_id, value);
 }
 
+// The Nozzle line of an Extruder page is the line of nozzle_diameter#<extruder>, which has no field: its marks act
+// through the nozzle editor's history, not on a value of the line's own
+static bool is_nozzle_line(const std::string &opt_key, size_t &extruder)
+{
+    const size_t hash = opt_key.find('#');
+    if (hash == std::string::npos || opt_key.substr(0, hash) != "nozzle_diameter")
+        return false;
+    extruder = size_t(std::atoi(opt_key.c_str() + hash + 1));
+    return true;
+}
+
+// The Tuned for nozzle line has no field and its value is a list of records: its undo and lock write the pin of the
+// given config through the Print tab's one write path
+static void set_tuned_nozzle_from(const DynamicPrintConfig &config)
+{
+    auto *tab = dynamic_cast<TabPrint *>(wxGetApp().get_tab(Preset::TYPE_PRINT));
+    if (tab == nullptr)
+        return;
+    tab->set_tuned_nozzle(read_tuned_nozzles(config).nozzles);
+}
+
 void ConfigOptionsGroup::back_to_initial_value(const std::string &opt_key)
 {
+    // The Nozzle line's arrow takes back the editor's last OK, whichever extruder's line is clicked
+    if (size_t extruder = 0; is_nozzle_line(opt_key, extruder))
+    {
+        wxGetApp().undo_nozzles();
+        return;
+    }
+    // The build plate line's arrow takes back the build plates editor's last change; the line has no value of its own
+    if (opt_key == "bed_type")
+    {
+        wxGetApp().undo_bed_types();
+        return;
+    }
     if (get_initial_config == nullptr)
         return;
+    // The Tuned for nozzle line's arrow writes the saved preset's pin
+    if (opt_key == "print_nozzles")
+    {
+        set_tuned_nozzle_from(get_initial_config());
+        return;
+    }
     back_to_config_value(get_initial_config(), opt_key);
 }
 
@@ -948,15 +1008,39 @@ void ConfigOptionsGroup::back_to_sys_value(const std::string &opt_key)
         return;
     if (!have_sys_config())
         return;
+    // The Nozzle line's lock installs the system preset's nozzle on its extruder, as an OK of the editor would
+    if (size_t extruder = 0; is_nozzle_line(opt_key, extruder))
+    {
+        wxGetApp().install_nozzle_identity(extruder, printer_nozzle_identity(get_sys_config(), extruder));
+        return;
+    }
+    // The build plate line's lock installs the system preset's plate, as an OK of the editor would
+    if (opt_key == "bed_type")
+    {
+        wxGetApp().install_bed_type(printer_installed_bed_type(get_sys_config()));
+        return;
+    }
+    // The Tuned for nozzle line's lock writes the system preset's pin
+    if (opt_key == "print_nozzles")
+    {
+        set_tuned_nozzle_from(get_sys_config());
+        return;
+    }
     back_to_config_value(get_sys_config(), opt_key);
 }
 
 void ConfigOptionsGroup::back_to_config_value(const DynamicPrintConfig &config, const std::string &opt_key)
 {
+    // A per-extruder line of an option without a field (the Nozzle line on the extruder's diameter) has no value of
+    // its own to restore
+    if (const size_t hash = opt_key.find('#');
+        hash != std::string::npos && is_option_without_field(opt_key.substr(0, hash)))
+        return;
+
     boost::any value;
     if (opt_key == "bed_shape")
     {
-        for (const std::string &key : {"bed_custom_texture", "bed_custom_model"})
+        for (const std::string key : {"bed_custom_texture", "bed_custom_model"})
         {
             value = config.opt_string(key);
             this->change_opt_value(key, value);
@@ -978,6 +1062,9 @@ void ConfigOptionsGroup::back_to_config_value(const DynamicPrintConfig &config, 
     }
     else
     {
+        // A number is copied from the preset, never read back from the rounded text its field shows
+        if (restore_number_from(config, opt_key))
+            return;
         auto opt_id = m_opt_map.find(opt_key)->first;
         std::string opt_short_key = m_opt_map.at(opt_id).first;
         int opt_index = m_opt_map.at(opt_id).second;
@@ -986,6 +1073,78 @@ void ConfigOptionsGroup::back_to_config_value(const DynamicPrintConfig &config, 
 
     set_value(opt_key, value);
     on_change_OG(opt_key, get_value(opt_key));
+}
+
+// The types whose field shows the value rounded to its displayed decimals
+static bool field_rounds_number(ConfigOptionType type)
+{
+    switch (type)
+    {
+    case coFloat:
+    case coFloats:
+    case coPercent:
+    case coPercents:
+    case coFloatOrPercent:
+    case coFloatsOrPercents:
+        return true;
+    default:
+        return false;
+    }
+}
+
+bool ConfigOptionsGroup::restore_number_from(const DynamicPrintConfig &config, const std::string &opt_id)
+{
+    const auto it = m_opt_map.find(opt_id);
+    if (m_disabled || m_config == nullptr || it == m_opt_map.end())
+        return false;
+    const std::string &opt_key = it->second.first;
+    const int opt_index = it->second.second;
+    // A line without an index edits the first element of a vector option
+    const size_t idx = opt_index == -1 ? 0 : size_t(opt_index);
+
+    DynamicPrintConfig &edited = const_cast<DynamicPrintConfig &>(*m_config);
+    const ConfigOption *source = config.option(opt_key);
+    ConfigOption *target = edited.option(opt_key);
+    if (source == nullptr || target == nullptr || source->type() != target->type() ||
+        !field_rounds_number(target->type()))
+        return false;
+
+    if (target->is_scalar())
+        target->set(source);
+    else
+    {
+        if (static_cast<const ConfigOptionVectorBase *>(source)->empty())
+            return false;
+        static_cast<ConfigOptionVectorBase *>(target)->set_at(source, idx, idx);
+    }
+    if (m_modelconfig)
+        m_modelconfig->touch();
+
+    // The field shows the copied number; its text is not read back
+    set_value(opt_id, get_config_value(*m_config, opt_key, opt_index));
+
+    // The value the line's field hands on for an edit: a number, or the text of a float or percent
+    boost::any value;
+    switch (target->type())
+    {
+    case coFloat:
+    case coPercent:
+        value = target->getFloat();
+        break;
+    case coFloats:
+    case coPercents:
+        value = static_cast<const ConfigOptionVector<double> *>(target)->get_at(idx);
+        break;
+    default:
+    {
+        const boost::any text = get_config_value(*m_config, opt_key, opt_index);
+        if (const wxString *shown = boost::any_cast<wxString>(&text))
+            value = into_u8(*shown);
+        break;
+    }
+    }
+    OptionsGroup::on_change_OG(opt_id, value);
+    return true;
 }
 
 void ConfigOptionsGroup::on_kill_focus(const std::string &opt_key)
@@ -1338,6 +1497,12 @@ boost::any ConfigOptionsGroup::get_config_value(const DynamicPrintConfig &config
             ret = text_value;
             break;
         }
+        // The tuned nozzles are a list of records without a field, often empty: the whole vector, never one record
+        if (opt_key == "print_nozzles")
+        {
+            ret = str_opt->values;
+            break;
+        }
         if (opt_key == "compatible_printers" || opt_key == "compatible_prints" || opt_key == "gcode_substitutions")
         {
             ret = str_opt->values;
@@ -1454,8 +1619,16 @@ bool OptionsGroup::launch_browser(const std::string &path_end)
 
 // list of options, which doesn't have a related filed
 static const std::set<std::string> options_without_field = {
-    "compatible_printers", "compatible_prints", "bed_shape", "filament_ramming_parameters",
-    "gcode_substitutions", "thumbnails", // edited via the ThumbnailsDialog button, no inline field
+    "compatible_printers",
+    "compatible_prints",
+    "bed_shape",
+    "filament_ramming_parameters",
+    "gcode_substitutions",
+    "thumbnails",      // edited via the ThumbnailsDialog button, no inline field
+    "bed_type",        // chosen in the build plate selector or its editor, no inline field
+    "nozzle_diameter", // written by the nozzle editor, which each Extruder page's field opens, no inline field
+    // set by the Tuned for nozzle line's gear dialog, no inline field
+    "print_nozzles",
 };
 
 bool OptionsGroup::is_option_without_field(const std::string &opt_key)

@@ -115,7 +115,7 @@ void OptionsSearcher::append_options(DynamicPrintConfig *config, Preset::Type ty
             suffix_local = " " + _(suffix);
             suffix = " " + suffix;
         }
-        else if (gc.group == "Overhang speed" && id >= 0)
+        else if (gc.group == "Dynamic overhang speeds" && id >= 0)
         {
             suffix = " " + std::to_string(id + 1);
             suffix_local = suffix;
@@ -420,12 +420,15 @@ const Option &OptionsSearcher::get_option(size_t pos_in_filter) const
     return options[found[pos_in_filter].option_idx];
 }
 
-const Option &OptionsSearcher::get_option(const std::string &opt_key, Preset::Type type) const
+const Option *OptionsSearcher::get_option(const std::string &opt_key, Preset::Type type) const
 {
-    auto it = std::lower_bound(options.begin(), options.end(), Option({boost::nowide::widen(get_key(opt_key, type))}));
-    assert(it != options.end());
+    // Expects the options sorted by key; nullptr when no entry has the key
+    const std::wstring key = boost::nowide::widen(get_key(opt_key, type));
+    auto it = std::lower_bound(options.begin(), options.end(), Option({key}));
+    if (it == options.end() || it->key != key)
+        return nullptr;
 
-    return options[it - options.begin()];
+    return &*it;
 }
 
 static Option create_option(const std::string &opt_key, const wxString &label, Preset::Type type,
@@ -457,29 +460,32 @@ static Option create_option(const std::string &opt_key, const wxString &label, P
                   DSKY::Tab::translate_category(category, type).ToStdWstring()};
 }
 
-Option OptionsSearcher::get_option(const std::string &opt_key, const wxString &label, Preset::Type type) const
+std::optional<Option> OptionsSearcher::get_option(const std::string &opt_key, const wxString &label,
+                                                  Preset::Type type) const
 {
+    // Expects the options sorted by key; a key with no entry is built from its group and category, else nullopt
     std::string key = get_key(opt_key, type);
-    auto it = std::lower_bound(options.begin(), options.end(), Option({boost::nowide::widen(key)}));
-    if (it->key == boost::nowide::widen(key))
-        return options[it - options.begin()];
+    const std::wstring wkey = boost::nowide::widen(key);
+    auto it = std::lower_bound(options.begin(), options.end(), Option({wkey}));
+    if (it != options.end() && it->key == wkey)
+        return *it;
     if (groups_and_categories.find(key) == groups_and_categories.end())
     {
         size_t pos = key.find('#');
         if (pos == std::string::npos)
-            return options[it - options.begin()];
+            return std::nullopt;
 
         std::string zero_opt_key = key.substr(0, pos + 1) + "0";
 
         if (groups_and_categories.find(zero_opt_key) == groups_and_categories.end())
-            return options[it - options.begin()];
+            return std::nullopt;
 
         return create_option(opt_key, label, type, groups_and_categories.at(zero_opt_key));
     }
 
     const GroupAndCategory &gc = groups_and_categories.at(key);
     if (gc.group.IsEmpty() || gc.category.IsEmpty())
-        return options[it - options.begin()];
+        return std::nullopt;
 
     return create_option(opt_key, label, type, gc);
 }
@@ -1036,7 +1042,7 @@ SearchDialog::SearchDialog(OptionsSearcher *searcher, wxWindow *parent)
 
     // Initialize category icons, in the order icon_idxs indexes them
     int icon_id = 0;
-    for (const std::string &icon : {"cog", "printer", "spool", "notification_preferences"})
+    for (const std::string icon : {"cog", "printer", "spool", "notification_preferences"})
         m_icons[icon_id++] = ScalableBitmap(this, icon);
 
     // Filter input field within the dialog
@@ -1270,7 +1276,7 @@ void SearchDialog::msw_rescale()
 
     // Re-create icons at new DPI
     int icon_id = 0;
-    for (const std::string &icon : {"cog", "printer", "spool", "notification_preferences"})
+    for (const std::string icon : {"cog", "printer", "spool", "notification_preferences"})
         m_icons[icon_id++] = ScalableBitmap(this, icon);
 
     if (m_filter_input)

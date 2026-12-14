@@ -38,11 +38,14 @@
 #include "luminary/geometry/triangulate/Tesselate.hpp"
 #include "luminary/config/catalog/PrintConfig.hpp"
 #include "luminary/model/beds/MultipleBeds.hpp"
+#include "luminary/calibration/CalibrationPlate.hpp"
 
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <assert.h>
+
+#include <algorithm>
 
 #include <boost/log/trivial.hpp>
 
@@ -514,6 +517,28 @@ void GLVolume::render_non_manifold_edges()
     m_non_manifold_edges.render();
 }
 
+#ifdef PREFLIGHT_TEST_HOOKS
+// Keeps on the volume the centre line of each box of the drawn model it was given, from the vertices the model is made
+// from: the first four vertices of a box lie about its first point and the next four about its second, two of each four
+// at its top. Also keeps the model's number of triangles, which tells whether the model is still the one they came from
+static void keep_shown_lines(GLVolume &volume, const CalibrationShownMesh &shown)
+{
+    const std::vector<stl_vertex> &vertices = shown.mesh.vertices;
+    const auto end_centre = [](const stl_vertex *four)
+    {
+        const float top = std::max({four[0].z(), four[1].z(), four[2].z(), four[3].z()});
+        return Vec3f(0.25f * (four[0].x() + four[1].x() + four[2].x() + four[3].x()),
+                     0.25f * (four[0].y() + four[1].y() + four[2].y() + four[3].y()), top);
+    };
+    // A count of boxes beyond the vertices reads no vertex that is not there
+    const size_t boxes = std::min(shown.boxes, vertices.size() / 8);
+    volume.shown_lines.reserve(boxes);
+    for (size_t box = 0; box < boxes; ++box)
+        volume.shown_lines.push_back({end_centre(&vertices[8 * box]), end_centre(&vertices[8 * box + 4])});
+    volume.shown_lines_triangles = shown.mesh.indices.size();
+}
+#endif
+
 std::vector<int> GLVolumeCollection::load_object(const ModelObject *model_object, int obj_idx,
                                                  const std::vector<int> &instance_idxs)
 {
@@ -537,15 +562,26 @@ int GLVolumeCollection::load_object_volume(const ModelObject *model_object, int 
     v.set_color(color_from_model_volume(*model_volume));
     // apply printable value from the instance
     v.printable = instance->printable;
+    // The body of a drawn calibration test is drawn as the beads of its pattern, with flat normals. Picking still uses
+    // the volume's own mesh, and the bed checks still use its own convex hull
+    const CalibrationShownMesh shown = calibration_shown_mesh(*model_object, size_t(volume_idx));
+    if (shown.state == CalibrationShown::Mesh)
+    {
+        v.model.init_from(shown.mesh);
+#ifdef PREFLIGHT_TEST_HOOKS
+        keep_shown_lines(v, shown);
+#endif
+    }
+    else
+    {
 #if ENABLE_SMOOTH_NORMALS
-    v.model.init_from(*mesh, true);
-    if (m_use_raycasters)
-        v.mesh_raycaster = std::make_unique<DSKY::MeshRaycaster>(mesh);
+        v.model.init_from(*mesh, true);
 #else
-    v.model.init_from(*mesh);
+        v.model.init_from(*mesh);
+#endif // ENABLE_SMOOTH_NORMALS
+    }
     if (m_use_raycasters)
         v.mesh_raycaster = std::make_unique<DSKY::MeshRaycaster>(mesh);
-#endif // ENABLE_SMOOTH_NORMALS
     v.composite_id = GLVolume::CompositeID(obj_idx, volume_idx, instance_idx);
     if (model_volume->is_model_part())
     {

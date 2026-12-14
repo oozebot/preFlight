@@ -7,8 +7,12 @@
 #include "GUI_App.hpp"
 #include "I18N.hpp"
 #include "MsgDialog.hpp"
+#include "ProfileExistsDialog.hpp"
+#include "format.hpp"
 #include "Widgets/TextInput.hpp"
 #include "Widgets/UIColors.hpp"
+
+#include <algorithm>
 
 #include "luminary/presets/orca/OrcaConfigImporter.hpp"
 #include "luminary/presets/bundle/PresetBundle.hpp"
@@ -113,7 +117,7 @@ void OrcaImportResultsDialog::build_ui(const OrcaConfigImporter::ImportResult &r
     wxBoxSizer *main_sizer = new wxBoxSizer(wxVERTICAL);
 
     // --- Errors section (at top, if any) ---
-    if (!result.errors.empty())
+    if (!result.errors.empty() || !result.not_saved.empty())
     {
         wxStaticText *error_label = new wxStaticText(content, wxID_ANY, _L("Errors:"));
         error_label->SetFont(error_label->GetFont().Bold());
@@ -123,6 +127,20 @@ void OrcaImportResultsDialog::build_ui(const OrcaConfigImporter::ImportResult &r
         for (const auto &err : result.errors)
         {
             wxStaticText *item = new wxStaticText(content, wxID_ANY, wxString::FromUTF8(err));
+            m_error_labels.push_back(item);
+            main_sizer->Add(item, 0, wxLEFT | wxRIGHT | wxBOTTOM, 12);
+        }
+
+        // A profile whose file could not be saved, with the system's own sentence when it gave one
+        for (const auto &profile : result.not_saved)
+        {
+            // TRN: In the import's list of errors. %1% is the profile's name, %2% the file's path, and %3% the
+            // system's own sentence on why the file could not be saved, which can be empty.
+            wxString line = format_wxstr(_L("The profile \"%1%\" was not imported because the file \"%2%\" could not "
+                                            "be saved. %3%"),
+                                         profile.name, profile.file, system_error_sentence(profile.error));
+            line.Trim();
+            wxStaticText *item = new wxStaticText(content, wxID_ANY, wxControl::EscapeMnemonics(line));
             m_error_labels.push_back(item);
             main_sizer->Add(item, 0, wxLEFT | wxRIGHT | wxBOTTOM, 12);
         }
@@ -139,14 +157,26 @@ void OrcaImportResultsDialog::build_ui(const OrcaConfigImporter::ImportResult &r
         summary_label->SetFont(summary_label->GetFont().Bold());
         main_sizer->Add(summary_label, 0, wxALL, 8);
 
-        auto add_count = [&](const wxString &type, const std::vector<std::string> &names)
+        // The width a line may take: the window's, less the margins of the scroll area and of the lines and the
+        // scroll bar
+        const int line_width = std::max(FromDIP(200), GetClientSize().GetWidth() - 2 * 5 - 2 * 12 - FromDIP(20));
+        auto add_count = [&](const wxString &type, const std::vector<OrcaConfigImporter::ImportedProfile> &profiles)
         {
-            if (names.empty())
+            if (profiles.empty())
                 return;
-            wxString text = wxString::Format("  %s: %zu", type, names.size());
-            for (const auto &n : names)
-                text += "\n    - " + wxString::FromUTF8(n);
+            wxString text = wxString::Format("  %s: %zu", type, profiles.size());
+            for (const auto &profile : profiles)
+            {
+                wxString line = wxString::FromUTF8(profile.name);
+                if (!profile.renamed_from.empty())
+                    // TRN: In the list of imported profiles. %1% is the name the profile is stored under, %2% the
+                    // name the OrcaSlicer bundle gave it.
+                    line = format_wxstr(_L("%1% (renamed from \"%2%\")"), profile.name, profile.renamed_from);
+                // A name may hold "&", which a label would read as a mnemonic
+                text += "\n    - " + wxControl::EscapeMnemonics(line);
+            }
             wxStaticText *item = new wxStaticText(content, wxID_ANY, text);
+            item->Wrap(line_width);
             main_sizer->Add(item, 0, wxLEFT | wxRIGHT | wxBOTTOM, 12);
         };
 
@@ -177,13 +207,77 @@ void OrcaImportResultsDialog::build_ui(const OrcaConfigImporter::ImportResult &r
                         _L("These settings have no preFlight counterpart: they exist only in OrcaSlicer, or they "
                            "control a feature preFlight does not offer. They cannot be imported."));
 
-        // --- Section 4: Unresolved inheritance warnings ---
-        if (!result.unresolved_inheritance.empty())
+        // --- Section 4: profiles to check before printing, grouped by type: filaments imported with the build plate
+        // not heated, and profiles whose OrcaSlicer parent was not found ---
+        if (!result.parents_not_found.empty() || !result.bed_not_heated.empty())
         {
-            std::vector<std::string> warnings;
-            for (const auto &parent : result.unresolved_inheritance)
-                warnings.push_back("Parent '" + parent + "' not found - check temperatures and settings");
-            add_section(main_sizer, content, _L("Unresolved Inheritance (Check Settings)"), warnings, 60);
+            std::vector<std::string> entries;
+            // Each profile's lines stay together, the profiles in the order they first appear. The group's label and
+            // its count of profiles open its first profile's entry, on a line of their own.
+            auto add_group = [&](Preset::Type type, const wxString &label)
+            {
+                std::vector<std::pair<std::string, std::vector<wxString>>> group;
+                auto add_line = [&group](const std::string &name, const wxString &line)
+                {
+                    auto it = std::find_if(group.begin(), group.end(),
+                                           [&name](const auto &profile) { return profile.first == name; });
+                    if (it == group.end())
+                    {
+                        group.emplace_back(name, std::vector<wxString>());
+                        it = std::prev(group.end());
+                    }
+                    it->second.push_back(line);
+                };
+                if (type == Preset::TYPE_FILAMENT)
+                    for (const std::string &name : result.bed_not_heated)
+                        // TRN: In the import's list of profiles to check. %1% is the name the filament profile is
+                        // stored under. In OrcaSlicer a build plate temperature of 0 means the plate is not heated.
+                        add_line(name, format_wxstr(_L("\"%1%\" sets its build plate temperature to 0 in OrcaSlicer, "
+                                                       "so it was imported with the build plate not heated. If the "
+                                                       "build plate should be heated, set its build plate "
+                                                       "temperatures before printing."),
+                                                    name));
+                for (const auto &profile : result.parents_not_found)
+                {
+                    if (profile.type != type)
+                        continue;
+                    if (type == Preset::TYPE_FILAMENT)
+                        // TRN: In the import's list of profiles to check. %1% is the name the filament profile is
+                        // stored under, %2% the name of the OrcaSlicer built-in profile it is based on.
+                        add_line(profile.name,
+                                 format_wxstr(_L("\"%1%\" is based on the OrcaSlicer profile \"%2%\", which preFlight "
+                                                 "cannot reference, so only the changed settings in \"%1%\" were "
+                                                 "imported. Check its temperatures and other settings before "
+                                                 "printing."),
+                                              profile.name, profile.parent));
+                    else
+                        // TRN: In the import's list of profiles to check. %1% is the name the printer or process
+                        // profile is stored under, %2% the name of the OrcaSlicer built-in profile it is based on.
+                        add_line(profile.name,
+                                 format_wxstr(_L("\"%1%\" is based on the OrcaSlicer profile \"%2%\", which preFlight "
+                                                 "cannot reference, so only the changed settings in \"%1%\" were "
+                                                 "imported. Check its settings before printing."),
+                                              profile.name, profile.parent));
+                }
+                // One entry for each profile, its lines one under the other
+                for (size_t i = 0; i < group.size(); ++i)
+                {
+                    wxString entry;
+                    for (const wxString &line : group[i].second)
+                    {
+                        if (!entry.empty())
+                            entry += "\n";
+                        entry += line;
+                    }
+                    if (i == 0)
+                        entry = wxString::Format("%s (%zu)", label, group.size()) + "\n" + entry;
+                    entries.push_back(into_u8(entry));
+                }
+            };
+            add_group(Preset::TYPE_PRINTER, _L("Printer profiles"));
+            add_group(Preset::TYPE_FILAMENT, _L("Filament profiles"));
+            add_group(Preset::TYPE_PRINT, _L("Process profiles"));
+            add_section(main_sizer, content, _L("Profiles to Check"), entries, 120, true);
         }
 
         // --- Section 5: GCode warnings ---
@@ -305,6 +399,11 @@ void import_orca_bundle(wxWindow *parent)
     wxString file_path = file_dlg.GetPath();
     wxGetApp().app_config->update_config_dir(boost::filesystem::path(file_path.ToUTF8().data()).parent_path().string());
 
+    import_orca_bundle_file(parent, file_path);
+}
+
+void import_orca_bundle_file(wxWindow *parent, const wxString &file_path)
+{
     // Step 4: Quick-read the manifest to show a preview dialog
     mz_zip_archive zip;
     memset(&zip, 0, sizeof(zip));
@@ -414,74 +513,19 @@ void import_orca_bundle(wxWindow *parent)
     }
 
     OrcaConfigImporter importer;
-    bool overwrite_all = false;
-    bool skip_all = false;
-    auto confirm_overwrite = [parent, &overwrite_all, &skip_all](const std::string &name) -> int
-    {
-        if (overwrite_all)
-            return 1;
-        if (skip_all)
-            return 0;
+    // One intake for the import: it asks when a profile's name is already the user's and keeps the answer the
+    // user gives for every later profile
+    ProfileIntake intake(_u8L("Untitled"), [parent](const std::string &existing_name)
+                         { return ask_profile_exists(parent, existing_name); });
 
-        // Custom 4-button dialog for bulk import overwrite decisions
-        enum
-        {
-            ID_YES_TO_ALL = wxID_HIGHEST + 1,
-            ID_NO_TO_ALL
-        };
-
-        wxString msg = wxString::Format(_L("A preset named '%s' already exists. Do you want to overwrite it?"),
-                                        wxString::FromUTF8(name));
-        wxDialog dialog(parent, wxID_ANY, _L("Overwrite Preset?"), wxDefaultPosition, wxDefaultSize,
-                        wxDEFAULT_DIALOG_STYLE);
-        wxBoxSizer *sizer = new wxBoxSizer(wxVERTICAL);
-        wxBoxSizer *btn_sizer = new wxBoxSizer(wxHORIZONTAL);
-
-        sizer->Add(new wxStaticText(&dialog, wxID_ANY, msg), 0, wxALL, 15);
-
-        btn_sizer->AddStretchSpacer();
-        auto add_btn = [&](wxWindowID id, const wxString &label, bool focus)
-        {
-            wxButton *btn = new wxButton(&dialog, id, label);
-            if (focus)
-            {
-                btn->SetFocus();
-                btn->SetDefault();
-            }
-            btn_sizer->Add(btn, 0, wxLEFT, 5);
-            btn->Bind(wxEVT_BUTTON, [&dialog, id](wxCommandEvent &) { dialog.EndModal(id); });
-        };
-        add_btn(wxID_YES, _L("Yes"), true);
-        add_btn(ID_YES_TO_ALL, _L("Yes to All"), false);
-        add_btn(wxID_NO, _L("No"), false);
-        add_btn(ID_NO_TO_ALL, _L("No to All"), false);
-
-        sizer->Add(btn_sizer, 0, wxEXPAND | wxALL, 10);
-        dialog.SetSizerAndFit(sizer);
-        wxGetApp().UpdateDlgDarkUI(&dialog);
-        dialog.CenterOnParent();
-
-        int result = dialog.ShowModal();
-        if (result == wxID_YES)
-            return 1;
-        if (result == ID_YES_TO_ALL)
-        {
-            overwrite_all = true;
-            return 1;
-        }
-        if (result == ID_NO_TO_ALL)
-        {
-            skip_all = true;
-            return 0;
-        }
-        return 0; // wxID_NO or close button
-    };
+    // Each extruder's filament is a pointer into the collection and the import's stores move the presets, so the
+    // names are taken before the import and the extruders are set from them after it
+    wxGetApp().preset_bundle->cache_extruder_filaments_names();
 
     OrcaConfigImporter::ImportResult import_result;
     try
     {
-        import_result = importer.import_bundle(file_path.ToUTF8().data(), *wxGetApp().preset_bundle, opts,
-                                               confirm_overwrite);
+        import_result = importer.import_bundle(file_path.ToUTF8().data(), *wxGetApp().preset_bundle, opts, intake);
     }
     catch (const std::exception &ex)
     {
@@ -497,7 +541,6 @@ void import_orca_bundle(wxWindow *parent)
     // load_current_presets iterate them (would crash on out-of-bounds access).
     try
     {
-        wxGetApp().preset_bundle->cache_extruder_filaments_names();
         wxGetApp().preset_bundle->reset_extruder_filaments();
         wxGetApp().preset_bundle->update_compatible(PresetSelectCompatibleType::Never);
         wxGetApp().load_current_presets();
@@ -510,6 +553,11 @@ void import_orca_bundle(wxWindow *parent)
     // Step 8: Show results dialog
     OrcaImportResultsDialog results_dlg(parent, import_result);
     results_dlg.ShowModal();
+
+    // The notice lists every imported value that changed on its way in: held to its range, converted as a load
+    // converts it, or replaced by its default because it could not be saved
+    if (!import_result.substitutions.empty())
+        show_substitutions_info(import_result.substitutions);
 }
 
 } // namespace DSKY

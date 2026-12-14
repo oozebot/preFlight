@@ -30,8 +30,10 @@
 
 #include "luminary/core/Prelude.hpp"
 #include "luminary/config/catalog/PrintConfig.hpp"
+#include "luminary/config/nozzles/TunedNozzles.hpp"
 #include "luminary/presets/bundle/PresetBundle.hpp"
 #include "luminary/colour/rgb/Color.hpp"
+#include "luminary/core/diagnostics/DebugCounters.hpp"
 
 #include "GUI.hpp"
 #include "GUI_App.hpp"
@@ -46,6 +48,7 @@
 #include "BitmapCache.hpp"
 #include "PhysicalPrinterDialog.hpp"
 #include "MsgDialog.hpp"
+#include "NozzlesDialog.hpp"
 // #include "UserAccount.hpp"
 
 #include "Widgets/ComboBox.hpp"
@@ -65,6 +68,16 @@ namespace DSKY
 using namespace Luminary;
 
 #define BORDER_W 10
+
+// A print preset combo's tooltip: the name, then the selected print preset's tuned nozzles on a second line when its
+// pin is not empty
+static wxString print_combo_tooltip(const wxString &name, const PresetCollection &prints)
+{
+    const DynamicPrintConfig &config = prints.get_selected_preset().config;
+    if (read_tuned_nozzles(config).nozzles.empty())
+        return name;
+    return name + "\n" + _L("Tuned for nozzle") + ": " + tuned_nozzle_text(config);
+}
 
 // ---------------------------------
 // ***  PresetComboBox  ***
@@ -488,7 +501,7 @@ void PresetComboBox::fill_width_height()
     thin_icon_width = 8;
     wide_icon_width = norm_icon_width + thin_icon_width;
 
-    null_icon_width = 2 * norm_icon_width;
+    null_icon_width = norm_icon_width; // one icon, no lock slot
 
     space_icon_width = 2;
     thin_space_icon_width = 4;
@@ -537,19 +550,17 @@ wxBitmapBundle *PresetComboBox::get_bmp(std::string bitmap_key, bool wide_icons,
                 get_solid_bmp_bundle(is_single_bar ? wide_icon_width : norm_icon_width, icon_height, filament_rgb));
             if (!is_single_bar)
                 bmps.emplace_back(get_solid_bmp_bundle(thin_icon_width, icon_height, extruder_rgb));
-            // Paint a lock at the system presets.
+            // A gap before the text
             bmps.emplace_back(get_empty_bmp_bundle(space_icon_width, icon_height));
         }
         else
         {
-            // Paint the color bars.
+            // The preset type's icon with a gap on each side
             bmps.emplace_back(get_empty_bmp_bundle(thin_space_icon_width, icon_height));
             bmps.emplace_back(get_bmp_bundle(main_icon_name));
-            // Paint a lock at the system presets.
             bmps.emplace_back(get_empty_bmp_bundle(wide_space_icon_width, icon_height));
         }
-        bmps.emplace_back(is_system ? get_bmp_bundle("lock_closed")
-                                    : get_empty_bmp_bundle(norm_icon_width, icon_height));
+        // No lock slot: every preset is editable, so the icon is as wide as its bars and gaps
         bmp_bndl = bitmap_cache().insert_bndl(bitmap_key, bmps);
     }
 
@@ -578,8 +589,7 @@ wxBitmapBundle *PresetComboBox::get_bmp(std::string bitmap_key, const std::strin
         bmps.emplace_back(m_type == Preset::TYPE_PRINTER ? get_bmp_bundle(main_icon_name)
                           : is_compatible                ? m_bitmapCompatible
                                                          : m_bitmapIncompatible);
-        bmps.emplace_back(is_system ? get_bmp_bundle(next_icon_name)
-                                    : get_empty_bmp_bundle(norm_icon_width, icon_height));
+        // No lock slot: every preset is editable
         bmp = bitmap_cache().insert_bndl(bitmap_key, bmps);
     }
 
@@ -862,7 +872,8 @@ void PlaterPresetComboBox::update()
                                                       : m_collection->get_selected_idx() != size_t(-1) &&
                                                             !m_collection->get_selected_preset().is_compatible;
 
-    null_icon_width = (wide_icons ? 3 : 2) * norm_icon_width + thin_space_icon_width + wide_space_icon_width;
+    // The width of an item's icon strip without a lock slot, so items without a bitmap align with the rest
+    null_icon_width = (wide_icons ? 2 : 1) * norm_icon_width + thin_space_icon_width + wide_space_icon_width;
 
     struct PresetData
     {
@@ -1009,6 +1020,9 @@ void PlaterPresetComboBox::update()
     update_selection();
     Thaw();
 
+    // update_selection() set the name alone as the tooltip; the print combo's second line follows it
+    if (m_type == Preset::TYPE_PRINT && !tooltip.IsEmpty())
+        tooltip = print_combo_tooltip(tooltip, *m_collection);
     if (!tooltip.IsEmpty())
     {
 #ifdef __WXMSW__
@@ -1096,6 +1110,13 @@ wxString TabPresetComboBox::get_preset_name(const Preset &preset)
 // If an incompatible preset is selected, it is shown as well.
 void TabPresetComboBox::update()
 {
+    // A filament dropdown whose extruder has no slot is left as it was
+    if (m_type == Preset::TYPE_FILAMENT && m_preset_bundle->extruders_filaments.size() <= (size_t) m_extruder_idx)
+    {
+        DBG_COUNT_LOAD("TAB_FILAMENT_DROPDOWN_EXTRUDER_OUT_OF_RANGE");
+        return;
+    }
+
     Freeze();
     Clear();
     invalidate_selection();
@@ -1235,6 +1256,16 @@ void TabPresetComboBox::update()
 
     update_selection();
     Thaw();
+
+    // update_selection() set the name alone as the tooltip; the print combo's second line follows it
+    if (m_type == Preset::TYPE_PRINT && m_last_selected >= 0 && m_last_selected < int(GetCount()))
+    {
+#ifdef __WXMSW__
+        // A tooltip set again on the preset combo shows only after the previous one is removed
+        SetToolTip(NULL);
+#endif
+        SetToolTip(print_combo_tooltip(GetString(m_last_selected), *m_collection));
+    }
 }
 
 void TabPresetComboBox::msw_rescale()

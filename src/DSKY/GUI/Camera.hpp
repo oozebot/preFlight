@@ -90,6 +90,9 @@ public:
     void set_scene_box(const BoundingBoxf3 &box) { m_scene_box = box; }
 
     void select_view(const std::string &direction);
+    // True when the camera is turned as select_view(direction) turns it, within half a degree; the target and the
+    // zoom do not count
+    bool is_oriented_as(const std::string &direction) const;
 
     const std::array<int, 4> &get_viewport() const { return m_viewport; }
     const Transform3d &get_view_matrix() const { return m_view_matrix; }
@@ -140,8 +143,9 @@ public:
     // rotate the camera around three axes parallel to the camera local axes and passing through m_target
     void rotate_local_around_target(const Vec3d &rotation_rad);
 
-    // returns true if the camera z axis (forward) is pointing in the negative direction of the world z axis
-    bool is_looking_downward() const { return get_dir_forward().dot(Vec3d::UnitZ()) < 0.0; }
+    // True when the camera looks down or level, so a flat side view sees the bed's top and not its underside. A
+    // level view's forward z is zero, or a rounding residue of either sign, so it is compared with a tolerance.
+    bool is_looking_downward() const { return get_dir_forward().dot(Vec3d::UnitZ()) < EPSILON; }
 
     // forces camera right vector to be parallel to XY plane
     void recover_from_free_camera()

@@ -3,7 +3,6 @@
 ///|/
 ///|/ preFlight is based on PrusaSlicer and released under AGPLv3 or higher
 ///|/
-#pragma once
 
 #include <luminary/arrange/packing/NFP.hpp>
 #include <luminary/arrange/packing/NFPConcave_Tesselate.hpp>

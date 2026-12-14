@@ -173,8 +173,8 @@ GalleryDialog::~GalleryDialog()
 
 int GalleryDialog::show(bool show_from_menu)
 {
-    m_ok_btn->SetLabel(show_from_menu ? _L("Add to bed") : _L("OK"));
-    m_ok_btn->SetToolTip(show_from_menu ? _L("Add selected shape(s) to the bed") : "");
+    m_ok_btn->SetLabel(show_from_menu ? _L("Add to build plate") : _L("OK"));
+    m_ok_btn->SetToolTip(show_from_menu ? _L("Add selected shape(s) to the build plate") : "");
 
     return this->ShowModal();
 }

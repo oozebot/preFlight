@@ -291,6 +291,9 @@ SceneRaycaster::HitResult SceneRaycaster::hit(const Vec2d &mouse_pos, const Came
     {
         if (camera.is_looking_downward() && !m_bed.empty())
             test_raycasters(EType::Bed, mouse_pos, camera, ret);
+        else
+            // No bed is tested from below, so no bed is under the pointer
+            s_multiple_beds.set_last_hovered_bed(-1);
         if (!m_volumes.empty())
             test_raycasters(EType::Volume, mouse_pos, camera, ret);
     }

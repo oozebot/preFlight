@@ -92,8 +92,6 @@ void ScrollBar::OnPaint(wxPaintEvent &event)
     dc.SetBackground(wxBrush(bgColor));
     dc.Clear();
 
-    const wxSize size = GetClientSize();
-
     // Don't draw if there's nothing to scroll
     if (m_range <= m_thumbSize)
         return;

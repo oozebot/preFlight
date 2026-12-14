@@ -81,6 +81,8 @@ public:
     static Http get(std::string url);
     static Http post(std::string url);
     static Http put(std::string url);
+    // A DELETE request with no body ("delete" is a keyword).
+    static Http del(const std::string &url);
     ~Http();
 
     Http(const Http &) = delete;
@@ -137,6 +139,10 @@ public:
     // This can be used for hosts which do not support multipart requests.
     // If the file cannot be read, the request is not performed and the error callback reports it.
     Http &set_put_body(const boost::filesystem::path &path);
+
+    // Set the PUT request body from memory.
+    // The data is used verbatim and sent with its length; an empty body goes out as Content-Length: 0.
+    Http &set_put_body(const std::string &body);
 
     // Callback called on HTTP request complete
     Http &on_complete(CompleteFn fn);

@@ -1,3 +1,7 @@
+#/|/ Copyright (c) preFlight 2025+ oozeBot, LLC
+#/|/
+#/|/ Released under AGPLv3 or higher
+#/|/
 """Per-feature jerk control - tune jerk/junction values by extrusion role.
 
 Sample script - jerk values are printer-specific. Calibrate your own

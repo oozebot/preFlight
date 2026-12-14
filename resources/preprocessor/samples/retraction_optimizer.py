@@ -1,3 +1,7 @@
+#/|/ Copyright (c) preFlight 2025+ oozeBot, LLC
+#/|/
+#/|/ Released under AGPLv3 or higher
+#/|/
 """Context-aware retraction tuning.
 
 Sample script - adjust the travel thresholds and retraction factors

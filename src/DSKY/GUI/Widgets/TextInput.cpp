@@ -310,6 +310,36 @@ void TextInput::SetLabel(const wxString &label)
     Refresh();
 }
 
+void TextInput::SetDisplayOnly(bool enable)
+{
+    if (text_ctrl == nullptr || display_only == enable)
+        return;
+    display_only = enable;
+    // The hidden inner control keeps the value; render() draws the window label in its place
+    const bool had_focus = enable && text_ctrl->HasFocus();
+    text_ctrl->Show(!enable);
+    // A hidden native control would keep the keyboard focus and take typing
+    if (had_focus)
+        text_ctrl->Navigate();
+    wxWindow::SetLabel(enable ? text_ctrl->GetValue() : wxString());
+    messureSize();
+    Refresh();
+}
+
+int TextInput::DisplayWidthFor(const wxString &sample) const
+{
+    // As render() lays them out: the margin, the edit control's margin (none when display-only), the left icon and
+    // the margin after it, the text, the gap before the right icon (half a margin when display-only), the right icon
+    // and its inset from the edge
+    const int small_margin = GetScaledSmallMargin();
+    const int text_start = small_margin + ((display_only || text_ctrl == nullptr) ? 0 : text_ctrl->GetMargins().x);
+    const int left_icon = icon.IsOk() ? get_preferred_size(icon, m_parent).x + small_margin : 0;
+    const int right_gap = display_only ? small_margin / 2 : small_margin;
+    const wxSize icon_size = drop_down_icon.bmp().IsOk() ? drop_down_icon.GetSize() : wxSize(0, 0);
+    const int icon_inset = icon_size.y > 0 ? (GetSize().y - icon_size.y) / 2 : 0;
+    return text_start + left_icon + GetTextExtent(sample).x + right_gap + icon_size.x + icon_inset + 1;
+}
+
 bool TextInput::SetBackgroundColour(const wxColour &colour)
 {
     // Use UIColors for disabled background - NOT legacy constants!
@@ -349,6 +379,13 @@ void TextInput::SetValue(const wxString &value)
 {
     if (text_ctrl)
         text_ctrl->SetValue(value);
+    // A display-only field draws the value as its label
+    if (display_only)
+    {
+        wxWindow::SetLabel(value);
+        messureSize();
+        Refresh();
+    }
 }
 
 wxString TextInput::GetValue()
@@ -379,7 +416,10 @@ void TextInput::SysColorsChanged()
 #ifdef __APPLE__
     // Update label color for current theme.
     // Constructor defaults are light-mode colors; macOS needs explicit update.
-    wxColour lbl_clr = is_dark ? UIColors::SecondaryTextDark() : UIColors::SecondaryTextLight();
+    // A read-only combo or a display-only field draws its value as the label; a unit beside an edit stays secondary
+    const bool label_is_value = display_only || (text_ctrl != nullptr && !text_ctrl->IsShown());
+    wxColour lbl_clr = label_is_value ? fg_normal
+                                      : (is_dark ? UIColors::SecondaryTextDark() : UIColors::SecondaryTextLight());
     wxColour lbl_dis = is_dark ? wxColour(0x6E, 0x76, 0x81) : wxColour(0x90, 0x90, 0x90);
     label_color = StateColor(std::make_pair(lbl_dis, (int) StateColor::Disabled),
                              std::make_pair(lbl_clr, (int) StateColor::Normal));
@@ -592,6 +632,21 @@ bool TextInput::Enable(bool enable)
 #endif
 }
 
+bool TextInput::AcceptsFocus() const
+{
+    return !display_only && wxNavigationEnabled<StaticBox>::AcceptsFocus();
+}
+
+bool TextInput::AcceptsFocusRecursively() const
+{
+    return !display_only && wxNavigationEnabled<StaticBox>::AcceptsFocusRecursively();
+}
+
+bool TextInput::AcceptsFocusFromKeyboard() const
+{
+    return !display_only && wxNavigationEnabled<StaticBox>::AcceptsFocusFromKeyboard();
+}
+
 void TextInput::SetMinSize(const wxSize &size)
 {
     wxSize size2 = size;
@@ -685,7 +740,8 @@ void TextInput::render(wxDC &dc)
     bool align_right = GetWindowStyle() & wxRIGHT;
     const int small_margin = GetScaledSmallMargin();
     // start draw
-    wxPoint pt = {small_margin + text_ctrl->GetMargins().x, 0};
+    // A display-only field has no edit control to align with, so its text starts at the margin alone
+    wxPoint pt = {small_margin + (display_only ? 0 : text_ctrl->GetMargins().x), 0};
     if (icon.IsOk())
     {
         wxSize szIcon = get_preferred_size(icon, m_parent);
@@ -712,7 +768,8 @@ void TextInput::render(wxDC &dc)
         pt_r.x -= szIcon.x + pt_r.y;
         dd_icon_rect = wxRect(pt_r, szIcon);
         dc.DrawBitmap(drop_down_icon.get_bitmap(), pt_r);
-        pt_r.x -= GetScaledSmallMargin();
+        // Half the gap before the icon when the text is drawn, which has no caret to keep clear of it
+        pt_r.x -= display_only ? GetScaledSmallMargin() / 2 : GetScaledSmallMargin();
     }
 
     auto text = wxWindow::GetLabel();
@@ -726,13 +783,21 @@ void TextInput::render(wxDC &dc)
         }
         else
         {
-            if (pt.x + labelSize.x > pt_r.x)
+            if (ellipsize_label && pt.x + labelSize.x > pt_r.x)
                 text = wxControl::Ellipsize(text, dc, wxELLIPSIZE_END, pt_r.x - pt.x);
             pt.y = (size.y - labelSize.y) / 2;
         }
         dc.SetTextForeground(label_color.colorForStates(states));
         dc.SetFont(GetFont());
-        dc.DrawText(text, pt);
+        if (!ellipsize_label && !align_right)
+        {
+            // Cut at the field's edge instead of shortening with an ellipsis
+            dc.SetClippingRegion(pt.x, 0, std::max(0, pt_r.x - pt.x), size.y);
+            dc.DrawText(text, pt);
+            dc.DestroyClippingRegion();
+        }
+        else
+            dc.DrawText(text, pt);
     }
 }
 

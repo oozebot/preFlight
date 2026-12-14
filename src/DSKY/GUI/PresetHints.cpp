@@ -9,6 +9,8 @@
 #include "luminary/toolpath/flow/Flow.hpp"
 #include "luminary/model/slicing/Slicing.hpp"
 #include "luminary/core/Prelude.hpp"
+#include "luminary/gcode/emit/OverhangRoles.hpp"
+#include "luminary/gcode/emit/SpeedLimits.hpp"
 
 #include "PresetHints.hpp"
 
@@ -97,7 +99,7 @@ static const ConfigOptionFloatOrPercent &first_positive(const ConfigOptionFloatO
     return (v1 != nullptr && v1->value > 0) ? *v1 : ((v2.value > 0) ? v2 : v3);
 }
 
-std::string PresetHints::maximum_volumetric_flow_description(const PresetBundle &preset_bundle)
+std::string PresetHints::maximum_volumetric_flow_description(const PresetBundle &preset_bundle, bool high_flow)
 {
     // Find out, to which nozzle index is the current filament profile assigned.
     int idx_extruder = 0;
@@ -126,6 +128,8 @@ std::string PresetHints::maximum_volumetric_flow_description(const PresetBundle 
                                                                          support_material_speed);
     double bridge_speed = print_config.opt_float("bridge_speed");
     double bridge_flow_ratio = print_config.opt_float("bridge_flow_ratio");
+    // Flow ratio multiplies every flow the print lays, so the hint shows the flow the engine prints
+    const double flow_ratio = flow_ratio_factor(print_config.opt_float("print_flow_ratio"));
     double perimeter_speed = print_config.opt_float("perimeter_speed");
     double external_perimeter_speed = print_config.get_abs_value("external_perimeter_speed", perimeter_speed);
     // double gap_fill_speed                   = print_config.opt_bool("gap_fill_enabled") ? print_config.opt_float("gap_fill_speed") : 0.;
@@ -133,9 +137,37 @@ std::string PresetHints::maximum_volumetric_flow_description(const PresetBundle 
     double small_perimeter_speed = print_config.get_abs_value("small_perimeter_speed", perimeter_speed);
     double solid_infill_speed = print_config.get_abs_value("solid_infill_speed", infill_speed);
     double top_solid_infill_speed = print_config.get_abs_value("top_solid_infill_speed", solid_infill_speed);
+    // Overhang perimeter speeds: a positive value is mm/s or a % of the wall's speed; 0 is the wall's speed. An
+    // automatic wall speed (auto speed on, or the speed at 0) is derived from the filament's maximum flow, which
+    // this hint annotates and does not read, so 0 or a percentage of it resolves to 0 here (not evaluated).
+    // With dynamic overhang speeds on, the overhang speed curve starts at the wall's speed and the overhang
+    // speed fields are not used.
+    const bool auto_speed = print_config.opt_bool("auto_speed");
+    const bool dynamic_overhang_speeds = print_config.opt_bool("enable_dynamic_overhang_speeds");
+    auto overhang_speed = [&print_config, auto_speed, dynamic_overhang_speeds](const char *key, double wall_speed)
+    {
+        ExtrusionProcessor::OverhangBandReference reference;
+        reference.speed = wall_speed;
+        reference.automatic = auto_speed || wall_speed == 0;
+        const auto *opt = print_config.option<ConfigOptionFloatOrPercent>(key);
+        if (dynamic_overhang_speeds || opt == nullptr)
+            return reference.automatic ? 0. : wall_speed;
+        // No flow is passed, so a percentage of an automatic wall speed resolves to 0
+        return overhang_key_speed(*opt, reference, 0.).speed;
+    };
+    double overhang_perimeter_speed = overhang_speed("overhang_perimeter_speed", perimeter_speed);
+    double overhang_external_perimeter_speed = overhang_speed("overhang_external_perimeter_speed",
+                                                              external_perimeter_speed);
     // Maximum print speed when auto-speed is enabled. Filament override takes precedence when set.
     double max_print_speed = print_config.opt_float("max_print_speed");
     double filament_max_print_speed = filament_config.opt_float("filament_max_print_speed", 0);
+    // The high flow value replaces the standard one when set; zero falls back to the standard value.
+    if (high_flow)
+    {
+        const double high_flow_max_print_speed = filament_config.opt_float("filament_max_print_speed_high_flow", 0);
+        if (high_flow_max_print_speed > 0)
+            filament_max_print_speed = high_flow_max_print_speed;
+    }
     if (filament_max_print_speed > 0)
         max_print_speed = filament_max_print_speed;
 
@@ -196,8 +228,9 @@ std::string PresetHints::maximum_volumetric_flow_description(const PresetBundle 
             return (speed_normal > 0.) ? speed_normal : speed_max;
         };
         bool pct_of_nozzle = print_config.opt_bool("extrusion_width_percent_of_nozzle");
-        auto test_flow = [first_layer_extrusion_width_ptr, extrusion_width, nozzle_diameter, lh, bridging, bridge_speed,
-                          bridge_flow_ratio, limit_by_first_layer_speed, max_print_speed, &max_flow,
+        // In the bridging pass the caller passes the speed the bridging bead prints at.
+        auto test_flow = [first_layer_extrusion_width_ptr, extrusion_width, nozzle_diameter, lh, bridging,
+                          bridge_flow_ratio, flow_ratio, limit_by_first_layer_speed, max_print_speed, &max_flow,
                           &max_flow_extrusion_type,
                           pct_of_nozzle](FlowRole flow_role, const ConfigOptionFloatOrPercent &this_extrusion_width,
                                          double speed, const char *err_msg)
@@ -207,34 +240,47 @@ std::string PresetHints::maximum_volumetric_flow_description(const PresetBundle 
                                                                first_positive(first_layer_extrusion_width_ptr,
                                                                               this_extrusion_width, extrusion_width),
                                                                nozzle_diameter, lh, pct_of_nozzle);
-            double volumetric_flow = flow.mm3_per_mm() *
-                                     (bridging ? bridge_speed : limit_by_first_layer_speed(speed, max_print_speed));
+            double volumetric_flow = flow.mm3_per_mm() * flow_ratio *
+                                     (bridging ? speed : limit_by_first_layer_speed(speed, max_print_speed));
             if (max_flow < volumetric_flow)
             {
                 max_flow = volumetric_flow;
                 max_flow_extrusion_type = DSKY::into_u8(_(err_msg));
             }
         };
-        if (perimeter_extruder_active)
+        if (perimeter_extruder_active && !bridging)
         {
             test_flow(frExternalPerimeter, external_perimeter_extrusion_width,
                       std::max(external_perimeter_speed, small_perimeter_speed), L("external perimeters"));
             test_flow(frPerimeter, perimeter_extrusion_width, std::max(perimeter_speed, small_perimeter_speed),
                       L("perimeters"));
         }
+        // Overhanging walls print the bridging bead at their overhang speeds; a small loop's overhang
+        // pieces take the small perimeter speed. An auto-derived overhang speed (0) is not evaluated.
+        if (perimeter_extruder_active && bridging)
+        {
+            if (overhang_external_perimeter_speed > 0)
+                test_flow(frExternalPerimeter, external_perimeter_extrusion_width,
+                          std::max(overhang_external_perimeter_speed, small_perimeter_speed),
+                          L("overhang external perimeters"));
+            if (overhang_perimeter_speed > 0)
+                test_flow(frPerimeter, perimeter_extrusion_width,
+                          std::max(overhang_perimeter_speed, small_perimeter_speed), L("overhang perimeters"));
+        }
         if (!bridging && infill_extruder_active)
             test_flow(frInfill, infill_extrusion_width, infill_speed, L("infill"));
         if (solid_infill_extruder_active)
         {
-            test_flow(frInfill, solid_infill_extrusion_width, solid_infill_speed, L("solid infill"));
+            test_flow(frInfill, solid_infill_extrusion_width, bridging ? bridge_speed : solid_infill_speed,
+                      L("solid infill"));
             if (!bridging)
                 test_flow(frInfill, top_infill_extrusion_width, top_solid_infill_speed, L("top solid infill"));
         }
         if (!bridging && support_material_extruder_active)
             test_flow(frSupportMaterial, support_material_extrusion_width, support_material_speed, L("support"));
         if (support_material_interface_extruder_active)
-            test_flow(frSupportMaterialInterface, support_material_extrusion_width, support_material_interface_speed,
-                      L("support interface"));
+            test_flow(frSupportMaterialInterface, support_material_extrusion_width,
+                      bridging ? bridge_speed : support_material_interface_speed, L("support interface"));
         // gap_fill_speed is not part of this hint.
         if (!out.empty())
             out += "\n";

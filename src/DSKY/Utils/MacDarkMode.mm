@@ -108,11 +108,6 @@ int mac_get_outlineview_name_width(void *nsview_handle)
         ? [scrollView.contentView bounds].size.width
         : [outlineView bounds].size.width;
 
-    // Sum widths of all columns except column 0
-    CGFloat otherColumnsWidth = 0;
-    for (NSInteger i = 1; i < outlineView.numberOfColumns; i++)
-        otherColumnsWidth += [[outlineView.tableColumns objectAtIndex:i] width];
-
     // Empirically measure NSOutlineView's overhead (intercell spacing, outline
     // indentation, internal padding) by temporarily forcing column 0 wide,
     // reading the resulting frame, and computing everything-except-column-0.

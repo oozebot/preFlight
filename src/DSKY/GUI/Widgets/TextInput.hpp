@@ -22,6 +22,10 @@ class TextInput : public wxNavigationEnabled<StaticBox>
     ScalableBitmap drop_down_icon;
     StateColor label_color;
     StateColor text_color;
+    // A label too long for the field is shortened with an ellipsis, or cut at the field's edge
+    bool ellipsize_label{true};
+    // The value is drawn as the label and the inner control is hidden; the field takes no focus
+    bool display_only{false};
     DSKY::ThemedTextCtrl *text_ctrl{nullptr};
     ScrollBar *m_scrollbar{nullptr}; // Custom themed scrollbar for multiline
 
@@ -46,6 +50,17 @@ public:
 
     void SetLabel(const wxString &label) wxOVERRIDE;
 
+    // Whether a label too long for the field ends in an ellipsis (the default) or is cut at the edge
+    void SetEllipsizeLabel(bool ellipsize) { ellipsize_label = ellipsize; }
+
+    // The field shows its value (set with SetValue) as drawn text and cannot be typed into or focused; the right
+    // icon still takes clicks. A long value ends in an ellipsis, or is cut with SetEllipsizeLabel(false)
+    void SetDisplayOnly(bool enable = true);
+    bool IsDisplayOnly() const { return display_only; }
+    // The width at which a field that draws its label (display-only, or a read-only combo) shows sample whole
+    // beside its icons, in the field's font, as render() lays them out for the field's mode
+    int DisplayWidthFor(const wxString &sample) const;
+
     void SetIcon(const wxBitmapBundle &icon);
 
     void SetLabelColor(StateColor const &color);
@@ -61,6 +76,11 @@ public:
     bool SetFont(const wxFont &font) override;
 
     virtual bool Enable(bool enable = true) override;
+
+    // A display-only field is skipped by a click, by Tab and by a parent handing the focus to a child
+    bool AcceptsFocus() const override;
+    bool AcceptsFocusRecursively() const override;
+    bool AcceptsFocusFromKeyboard() const override;
 
     virtual void SetMinSize(const wxSize &size) override;
 

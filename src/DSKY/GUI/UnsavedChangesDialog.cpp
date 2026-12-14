@@ -12,6 +12,7 @@
 #include <vector>
 #include <algorithm>
 #include <boost/algorithm/string.hpp>
+#include <boost/log/trivial.hpp>
 #include <boost/optional.hpp>
 
 #include <wx/tokenzr.h>
@@ -19,17 +20,20 @@
 #include "luminary/config/catalog/PrintConfig.hpp"
 #include "luminary/presets/bundle/PresetBundle.hpp"
 #include "luminary/colour/rgb/Color.hpp"
+#include "luminary/core/diagnostics/DebugCounters.hpp"
 #include "DSKY/GUI/Sidebar.hpp" // IWYU pragma: keep
 #include "format.hpp"
 #include "GUI_App.hpp"
 #include "ThemePalette.hpp"
 #include "Plater.hpp"
 #include "Tab.hpp"
+#include "NozzlesDialog.hpp"
 #include "ExtraRenderers.hpp"
 #include "wxExtensions.hpp"
 #include "SavePresetDialog.hpp"
 #include "MainFrame.hpp"
 #include "MsgDialog.hpp"
+#include "GuiTestHooks.hpp" // PREFLIGHT_DOOR_NAME: the names the test hooks reach the dialog's controls by
 
 #include "PresetComboBoxes.hpp"
 
@@ -542,20 +546,6 @@ unsigned int DiffModel::GetChildren(const wxDataViewItem &parent, wxDataViewItem
     return array.Count();
 }
 
-wxString DiffModel::GetColumnType(unsigned int col) const
-{
-    switch (col)
-    {
-    case colToggle:
-        return "bool";
-    case colIconText:
-    case colOldValue:
-    case colNewValue:
-    default:
-        return "DataViewBitmapText"; //"string";
-    }
-}
-
 static void rescale_children(ModelNode *parent)
 {
     if (parent->IsContainer())
@@ -692,7 +682,7 @@ void DiffViewCtrl::AppendBmpTextColumn(const wxString &label, unsigned model_col
     rd->EnableMarkup(true);
 #endif
     wxDataViewColumn *column = new wxDataViewColumn(label, rd, model_column, width * m_em_unit, wxALIGN_TOP,
-                                                    wxDATAVIEW_COL_RESIZABLE | wxDATAVIEW_CELL_INERT);
+                                                    int(wxDATAVIEW_COL_RESIZABLE) | int(wxDATAVIEW_CELL_INERT));
 #else
     wxDataViewColumn *column = new wxDataViewColumn(label, new BitmapTextRenderer(true, wxDATAVIEW_CELL_INERT),
                                                     model_column, width * m_em_unit, wxALIGN_TOP,
@@ -838,7 +828,7 @@ std::vector<std::string> DiffViewCtrl::options(Preset::Type type, bool selected)
     for (auto item : m_items_map)
     {
         if (item.second.type == type && model->IsEnabledItem(item.first) == selected)
-            ret.emplace_back(get_pure_opt_key(item.second.opt_key));
+            ret.emplace_back(item.second.opt_key);
     }
 
     return ret;
@@ -850,10 +840,103 @@ std::vector<std::string> DiffViewCtrl::selected_options()
 
     for (auto item : m_items_map)
         if (model->IsEnabledItem(item.first))
-            ret.emplace_back(get_pure_opt_key(item.second.opt_key));
+            ret.emplace_back(item.second.opt_key);
 
     return ret;
 }
+
+#ifdef PREFLIGHT_TEST_HOOKS
+bool DiffViewCtrl::untick_row_for_test(const std::string &key, Preset::Type type)
+{
+    bool found = false;
+    for (const auto &[item, data] : m_items_map)
+        if (data.opt_key == key && data.type == type)
+        {
+            wxVariant variant = false;
+            model->SetValue(variant, item, DiffModel::colToggle);
+            update_item_enabling(item);
+            found = true;
+        }
+    return found;
+}
+
+std::vector<DiffViewCtrl::RowForTest> DiffViewCtrl::rows_for_test()
+{
+    std::vector<RowForTest> rows;
+    for (const auto &[item, data] : m_items_map)
+        rows.push_back({data.opt_key, data.type, model->IsEnabledItem(item)});
+    // The map is ordered by item address; the type and the key give the same order on every run
+    std::sort(rows.begin(), rows.end(), [](const RowForTest &a, const RowForTest &b)
+              { return a.type != b.type ? a.type < b.type : a.key < b.key; });
+    return rows;
+}
+
+static std::string preset_type_name_for_test(Preset::Type type)
+{
+    return type == Preset::TYPE_PRINT      ? "print"
+           : type == Preset::TYPE_FILAMENT ? "filament"
+           : type == Preset::TYPE_PRINTER  ? "printer"
+                                           : std::to_string(int(type));
+}
+
+bool DiffViewCtrl::tick_node_for_test(const std::string &node, bool value)
+{
+    for (const auto &[item, data] : m_items_map)
+        if (preset_type_name_for_test(data.type) + "/" + data.opt_key == node)
+        {
+            model->ChangeValue(wxVariant(value), item, DiffModel::colToggle);
+            return true;
+        }
+    return false;
+}
+
+std::string DiffViewCtrl::node_for_test(const wxDataViewItem &item) const
+{
+    if (!item.IsOk())
+        return std::string();
+    if (const auto it = m_items_map.find(item); it != m_items_map.end())
+        return preset_type_name_for_test(it->second.type) + "/" + it->second.opt_key;
+    // The texts of the nodes above the rows, their markup left out
+    std::string path;
+    ModelNode *node = static_cast<ModelNode *>(item.GetID());
+    for (; node != nullptr && !node->IsRoot(); node = node->GetParent())
+    {
+        std::string text;
+        bool in_tag = false;
+        for (const char c : into_u8(node->text()))
+        {
+            if (c == '<')
+                in_tag = true;
+            else if (c == '>')
+                in_tag = false;
+            else if (!in_tag)
+                text += c;
+        }
+        path = "/" + text + path;
+    }
+    return (node != nullptr ? preset_type_name_for_test(node->type()) : std::string()) + path;
+}
+
+std::vector<std::pair<std::string, bool>> DiffViewCtrl::upper_nodes_for_test()
+{
+    std::vector<std::pair<std::string, bool>> nodes;
+    // Depth first, each node before its children
+    std::vector<wxDataViewItem> pending{wxDataViewItem(nullptr)};
+    while (!pending.empty())
+    {
+        const wxDataViewItem parent = pending.back();
+        pending.pop_back();
+        if (parent.IsOk())
+            nodes.emplace_back(node_for_test(parent), model->IsEnabledItem(parent));
+        wxDataViewItemArray children;
+        model->GetChildren(parent, children);
+        for (size_t i = children.GetCount(); i > 0; --i)
+            if (m_items_map.find(children[i - 1]) == m_items_map.end())
+                pending.push_back(children[i - 1]);
+    }
+    return nodes;
+}
+#endif
 
 //------------------------------------------
 //          UnsavedChangesDialog
@@ -878,49 +961,70 @@ UnsavedChangesDialog::UnsavedChangesDialog(const wxString &caption, const wxStri
         m_exit_action = def_action == ActTransfer ? Action::Transfer
                         : def_action == ActSave   ? Action::Save
                                                   : Action::Discard;
-        if (m_exit_action != Action::Discard)
-            save(nullptr, m_exit_action == Action::Save);
+        if (m_exit_action != Action::Discard && !save(nullptr, m_exit_action == Action::Save))
+        {
+            ask_instead_of_stored_answer();
+            this->CenterOnScreen();
+        }
     }
     wxGetApp().UpdateDlgDarkUI(this);
 }
 
 UnsavedChangesDialog::UnsavedChangesDialog(Preset::Type type, PresetCollection *dependent_presets,
-                                           const std::string &new_selected_preset)
+                                           const std::string &new_selected_preset, bool use_stored_answer)
     : DPIDialog(static_cast<wxWindow *>(wxGetApp().mainframe), wxID_ANY, _L("Switching Presets: Unsaved Changes"),
                 wxDefaultPosition, wxDefaultSize, wxDEFAULT_DIALOG_STYLE | wxRESIZE_BORDER)
 {
-    m_app_config_key = "default_action_on_select_preset";
+    // Without the stored answer the key stays empty: no "Remember my choice" box, nothing read or written
+    if (use_stored_answer)
+        m_app_config_key = "default_action_on_select_preset";
 
     build(type, dependent_presets, new_selected_preset);
 
-    const std::string &def_action = wxGetApp().app_config->get(m_app_config_key);
-    if (def_action == none)
-    {
-        if (wxGetApp().mainframe->is_dlg_layout() && wxGetApp().mainframe->m_settings_dialog.HasFocus())
-            this->SetPosition(wxGetApp().mainframe->m_settings_dialog.GetPosition());
-        this->CenterOnScreen();
-    }
-    else
+    const std::string &def_action = m_app_config_key.empty() ? none : wxGetApp().app_config->get(m_app_config_key);
+    if (def_action != none)
     {
         m_exit_action = def_action == ActTransfer ? Action::Transfer
                         : def_action == ActSave   ? Action::Save
                                                   : Action::Discard;
         const PresetCollection &printers = wxGetApp().preset_bundle->printers;
-        if (m_exit_action == Action::Save ||
-            (m_exit_action == Action::Transfer && dependent_presets &&
-             (type == dependent_presets->type()
-                  ? dependent_presets->get_edited_preset().printer_technology() !=
-                        dependent_presets->find_preset(new_selected_preset)->printer_technology()
-                  : printers.get_edited_preset().printer_technology() !=
-                        printers.find_preset(new_selected_preset)->printer_technology())))
-            save(dependent_presets);
+        if ((m_exit_action == Action::Save ||
+             (m_exit_action == Action::Transfer && dependent_presets &&
+              (type == dependent_presets->type()
+                   ? dependent_presets->get_edited_preset().printer_technology() !=
+                         dependent_presets->find_preset(new_selected_preset)->printer_technology()
+                   : printers.get_edited_preset().printer_technology() !=
+                         printers.find_preset(new_selected_preset)->printer_technology()))) &&
+            !save(dependent_presets))
+            ask_instead_of_stored_answer();
+    }
+    // The dialog is placed for showing when no answer is stored, or when the stored answer was given up
+    if (def_action == none || m_stored_answer_cancelled)
+    {
+        if (wxGetApp().mainframe->is_dlg_layout() && wxGetApp().mainframe->m_settings_dialog.HasFocus())
+            this->SetPosition(wxGetApp().mainframe->m_settings_dialog.GetPosition());
+        this->CenterOnScreen();
     }
     wxGetApp().UpdateDlgDarkUI(this);
+}
+
+void UnsavedChangesDialog::ask_instead_of_stored_answer()
+{
+    m_exit_action = Action::Undef;
+    m_stored_answer_cancelled = true;
+    // As with no stored answer, the box starts unticked, so the stored answer changes only if the user ticks it
+    if (m_remember_choice)
+        m_remember_choice->SetValue(false);
+    DBG_COUNT_LOAD("PRESET_STORED_SAVE_NAME_CANCELLED");
+    BOOST_LOG_TRIVIAL(info) << "Unsaved changes: PRESET_STORED_SAVE_NAME_CANCELLED reason=" << m_app_config_key;
 }
 
 void UnsavedChangesDialog::build(Preset::Type type, PresetCollection *dependent_presets,
                                  const std::string &new_selected_preset, const wxString &header)
 {
+#ifdef PREFLIGHT_TEST_HOOKS
+    m_dependent_presets = dependent_presets;
+#endif
     this->SetFont(wxGetApp().normal_font());
 
     int em = em_unit();
@@ -939,6 +1043,8 @@ void UnsavedChangesDialog::build(Preset::Type type, PresetCollection *dependent_
     m_action_line->SetFont(wxGetApp().bold_font());
 
     m_tree = new DiffViewCtrl(this, wxSize(em * (add_new_value_column ? 80 : 60), em * 30));
+    // Test hook name of the tree
+    PREFLIGHT_DOOR_NAME(m_tree, "door.dlg.unsaved.tree");
     m_tree->AppendToggleColumn_(L"\u2714", DiffModel::colToggle, wxLinux ? 9 : 6);
     m_tree->AppendBmpTextColumn("", DiffModel::colIconText, 28);
     m_tree->AppendBmpTextColumn(_L("Original value"), DiffModel::colOldValue, 12);
@@ -997,6 +1103,9 @@ void UnsavedChangesDialog::build(Preset::Type type, PresetCollection *dependent_
     }
     if (!m_transfer_btn && (ActionButtons::KEEP & m_buttons))
         add_btn(&m_transfer_btn, m_move_btn_id, "paste_menu", Action::Transfer, _L("Keep"));
+    // Test hook name of the Transfer or Keep button
+    if (m_transfer_btn)
+        PREFLIGHT_DOOR_NAME(m_transfer_btn, "door.dlg.unsaved.transfer");
 
     { // "Don't save" / "Discard" button
         std::string btn_icon = (ActionButtons::DONT_SAVE & m_buttons)                     ? ""
@@ -1004,11 +1113,17 @@ void UnsavedChangesDialog::build(Preset::Type type, PresetCollection *dependent_
                                                                                           : "exit";
         wxString btn_label = (ActionButtons::DONT_SAVE & m_buttons) ? _L("Don't save") : _L("Discard");
         add_btn(&m_discard_btn, m_continue_btn_id, btn_icon, Action::Discard, btn_label, false);
+        // Test hook name of the Discard or Don't save button
+        PREFLIGHT_DOOR_NAME(m_discard_btn, "door.dlg.unsaved.discard");
     }
 
     // "Save" button
     if (ActionButtons::SAVE & m_buttons)
+    {
         add_btn(&m_save_btn, m_save_btn_id, "save", Action::Save, _L("Save"));
+        // Test hook name of the Save button
+        PREFLIGHT_DOOR_NAME(m_save_btn, "door.dlg.unsaved.save");
+    }
 
     ScalableButton *cancel_btn = new ScalableButton(this, wxID_CANCEL, "cross", _L("Cancel"), wxDefaultSize,
                                                     wxDefaultPosition, wxBORDER_DEFAULT, 24);
@@ -1024,6 +1139,8 @@ void UnsavedChangesDialog::build(Preset::Type type, PresetCollection *dependent_
     if (!m_app_config_key.empty())
     {
         m_remember_choice = new wxCheckBox(this, wxID_ANY, _L("Remember my choice"));
+        // Test hook name of the box
+        PREFLIGHT_DOOR_NAME(m_remember_choice, "door.dlg.unsaved.remember");
         m_remember_choice->SetValue(wxGetApp().app_config->get(m_app_config_key) != none);
         m_remember_choice->Bind(
             wxEVT_CHECKBOX,
@@ -1139,7 +1256,8 @@ bool UnsavedChangesDialog::save(PresetCollection *dependent_presets, bool show_s
             SavePresetDialog save_dlg(this, {preset.type});
             if (save_dlg.ShowModal() != wxID_OK)
             {
-                m_exit_action = Action::Discard;
+                // A cancelled name form chooses no action
+                m_exit_action = Action::Undef;
                 return false;
             }
             name = save_dlg.get_name();
@@ -1170,7 +1288,8 @@ bool UnsavedChangesDialog::save(PresetCollection *dependent_presets, bool show_s
             SavePresetDialog save_dlg(this, types_for_save);
             if (save_dlg.ShowModal() != wxID_OK)
             {
-                m_exit_action = Action::Discard;
+                // A cancelled name form chooses no action
+                m_exit_action = Action::Undef;
                 return false;
             }
 
@@ -1298,6 +1417,9 @@ static wxString get_string_value(std::string opt_key, const DynamicPrintConfig &
         return from_u8(config.opt_string(opt_key));
     case coStrings:
     {
+        // The print profile's tuned nozzles are one list of records, not a per-extruder value
+        if (opt_key == "print_nozzles")
+            return tuned_nozzle_text(config);
         const ConfigOptionStrings *strings = config.opt<ConfigOptionStrings>(opt_key);
         if (strings)
         {
@@ -1487,6 +1609,19 @@ void UnsavedChangesDialog::update_tree(Preset::Type type, PresetCollection *pres
             dirty_options.erase(std::remove_if(dirty_options.begin(), dirty_options.end(), [](const std::string &key)
                                                { return key.find("nozzle_high_flow") != std::string::npos; }),
                                 dirty_options.end());
+            // The installed nozzle's identifier and hardened flag, written by the nozzle editor into both preset
+            // copies; matched by the base key ("nozzle#0"), so nozzles and nozzle_width_warning_* stay listed
+            dirty_options.erase(std::remove_if(dirty_options.begin(), dirty_options.end(),
+                                               [](const std::string &key)
+                                               {
+                                                   const std::string base = key.substr(0, key.find('#'));
+                                                   return base == "nozzle" || base == "nozzle_hardened";
+                                               }),
+                                dirty_options.end());
+            // The build plate list and the installed plate, written by the build plates editor into both copies
+            dirty_options.erase(std::remove_if(dirty_options.begin(), dirty_options.end(), [](const std::string &key)
+                                               { return key == "bed_type" || key == "bed_types"; }),
+                                dirty_options.end());
         }
 
         // process changes of extruders count
@@ -1513,14 +1648,15 @@ void UnsavedChangesDialog::update_tree(Preset::Type type, PresetCollection *pres
 
         for (const std::string &opt_key : dirty_options)
         {
-            const Search::Option &option = searcher.get_option(opt_key, type);
-            if (option.opt_key() != opt_key)
+            const Search::Option *found = searcher.get_option(opt_key, type);
+            if (!found)
             {
-                // When founded option isn't the correct one.
+                // No entry has the key.
                 // It can be for dirty_options: "default_print_profile", "printer_model", "printer_settings_id",
                 // because of they don't exist in searcher
                 continue;
             }
+            const Search::Option &option = *found;
 
             if (custom_gcode_local_name.IsEmpty() && boost::nowide::narrow(option.category) == "Custom G-code")
                 custom_gcode_local_name = option.category_local;
@@ -1553,6 +1689,68 @@ wxString UnsavedChangesDialog::msg_success_saved_modifications(size_t saved_pres
     return _L_PLURAL("The preset modifications are successfully saved",
                      "The presets modifications are successfully saved", static_cast<unsigned int>(saved_presets_cnt));
 }
+
+#ifdef PREFLIGHT_TEST_HOOKS
+static UnsavedChangesDialog::ScriptedAnswer s_scripted_answer;
+static bool s_scripted_answer_pending = false;
+static bool s_scripted_answer_taken = false;
+static std::vector<UnsavedChangesDialog::ScriptedRow> s_scripted_rows;
+
+void UnsavedChangesDialog::set_scripted_answer(const ScriptedAnswer &answer)
+{
+    s_scripted_answer = answer;
+    s_scripted_answer_pending = true;
+    s_scripted_answer_taken = false;
+    s_scripted_rows.clear();
+}
+
+bool UnsavedChangesDialog::scripted_answer_taken()
+{
+    return s_scripted_answer_taken;
+}
+
+std::vector<UnsavedChangesDialog::ScriptedRow> UnsavedChangesDialog::last_scripted_rows()
+{
+    return s_scripted_rows;
+}
+
+int UnsavedChangesDialog::ShowModal()
+{
+    if (!s_scripted_answer_pending)
+        return DPIDialog::ShowModal();
+
+    // The scripted answer serves this one dialog
+    const ScriptedAnswer answer = s_scripted_answer;
+    s_scripted_answer = ScriptedAnswer();
+    s_scripted_answer_pending = false;
+    s_scripted_answer_taken = true;
+
+    // The named rows unticked as a click on their box does, in every preset type that lists them
+    for (const std::string &key : answer.unticked_keys)
+        for (const Preset::Type type : {Preset::TYPE_PRINT, Preset::TYPE_FILAMENT, Preset::TYPE_PRINTER})
+            m_tree->untick_row_for_test(key, type);
+
+    s_scripted_rows.clear();
+    for (const DiffViewCtrl::RowForTest &row : m_tree->rows_for_test())
+        s_scripted_rows.push_back({row.key, row.type, row.ticked});
+
+    if (answer.action == Action::Undef)
+        return wxID_CANCEL;
+
+    // What the button's handler does, without the window and without remembering the choice. Save and Transfer
+    // are enabled only while a row is ticked; a save that is not completed leaves the dialog open, which a
+    // scripted run answers as Cancel
+    if (answer.action != Action::Discard && !m_tree->has_selection())
+        return wxID_CANCEL;
+    const bool save_names_and_types = answer.action == Action::Save ||
+                                      (answer.action == Action::Transfer && (ActionButtons::KEEP & m_buttons));
+    if (save_names_and_types && !save(m_dependent_presets, answer.action == Action::Save))
+        return wxID_CANCEL;
+
+    m_exit_action = answer.action;
+    return wxID_CLOSE;
+}
+#endif
 
 void UnsavedChangesDialog::on_dpi_changed(const wxRect &suggested_rect)
 {
@@ -1969,6 +2167,26 @@ DiffPresetDialog::DiffPresetDialog(MainFrame *mainframe)
 
 void DiffPresetDialog::update_controls_visibility(Preset::Type type /* = Preset::TYPE_INVALID*/)
 {
+    // The filament dropdowns show the Filament tab's extruder, or extruder 1 when the tab is gone, its extruder
+    // is not known or either bundle has no slot of that number
+    bool filament_extruder_counted = false;
+    auto filament_extruder = [this, &filament_extruder_counted]()
+    {
+        const TabFilament *tab = dynamic_cast<TabFilament *>(wxGetApp().get_tab(Preset::TYPE_FILAMENT));
+        if (tab == nullptr)
+            return 0;
+        const int extruder = tab->get_active_extruder();
+        if (extruder < 0 || size_t(extruder) >= m_preset_bundle_left.extruders_filaments.size() ||
+            size_t(extruder) >= m_preset_bundle_right.extruders_filaments.size())
+        {
+            if (!filament_extruder_counted)
+                DBG_COUNT_LOAD("COMPARE_FILAMENT_EXTRUDER_OUT_OF_RANGE");
+            filament_extruder_counted = true;
+            return 0;
+        }
+        return extruder;
+    };
+
     for (auto preset_combos : m_preset_combos)
     {
         Preset::Type cb_type = preset_combos.presets_left->get_type();
@@ -1986,8 +2204,7 @@ void DiffPresetDialog::update_controls_visibility(Preset::Type type /* = Preset:
             {
                 int extruder_id = 0;
                 if (type == Preset::TYPE_FILAMENT)
-                    extruder_id =
-                        dynamic_cast<TabFilament *>(wxGetApp().get_tab(Preset::TYPE_FILAMENT))->get_active_extruder();
+                    extruder_id = filament_extruder();
                 preset_combos.presets_left->set_extruder_idx(extruder_id);
                 preset_combos.presets_right->set_extruder_idx(extruder_id);
             }
@@ -2168,19 +2385,21 @@ void DiffPresetDialog::update_tree()
             wxString left_val = get_string_value(opt_key, left_config);
             wxString right_val = get_string_value(opt_key, right_congig);
 
-            Search::Option option = searcher.get_option(opt_key, get_full_label(opt_key, left_config), type);
-            if (option.opt_key() != opt_key)
+            std::optional<Search::Option> found = searcher.get_option(opt_key, get_full_label(opt_key, left_config),
+                                                                      type);
+            if (!found)
             {
 #ifdef _DEBUG
                 // temporary solution, just for testing
                 m_tree->Append(opt_key, type, _L("Undef category"), _L("Undef group"), opt_key, left_val, right_val, "",
                                "question");
 #endif
-                // When founded option isn't the correct one.
+                // No entry, group or category has the key.
                 // It can be for dirty_options: "default_print_profile", "printer_model", "printer_settings_id",
                 // because of they don't exist in searcher
                 continue;
             }
+            const Search::Option &option = *found;
             m_tree->Append(opt_key, type, option.category_local, option.group_local, option.label_local, left_val,
                            right_val, "", category_icon_map.at(option.category));
         }

@@ -93,6 +93,8 @@ struct PerimeterPoint
     PointType type{PointType::common};
     PointClassification classification{PointClassification::common};
     AngleType angle_type{AngleType::smooth};
+    // An enforcer point painted freehand (the seam follows the paint layer by layer).
+    bool freehand{false};
 };
 
 using PerimeterPoints = std::vector<PerimeterPoint>;
@@ -130,7 +132,6 @@ namespace Luminary::Seams::Perimeters
 
 struct PerimeterParams
 {
-    double elephant_foot_compensation{};
     double oversampling_max_distance{};
     double embedding_threshold{};
     double overhang_threshold{};
@@ -186,6 +187,9 @@ struct Perimeter
     std::vector<PointType> point_types{};
     std::vector<PointClassification> point_classifications{};
     std::vector<AngleType> angle_types{};
+    // Per point, true for an enforcer painted freehand. Empty when no point is: every enforcer is
+    // then straightened.
+    std::vector<bool> freehand{};
 
     PointTrees enforced_points{};
     PointTrees common_points{};
@@ -206,6 +210,11 @@ using LayerPerimeters = std::vector<BoundedPerimeters>;
 LayerPerimeters create_perimeters(const std::vector<Geometry::BoundedPolygons> &polygons,
                                   const std::vector<LayerInfo> &layer_infos, const ModelInfo::Painting &painting,
                                   const PerimeterParams &params);
+
+inline bool is_freehand(const Perimeter &perimeter, const std::size_t index)
+{
+    return index < perimeter.freehand.size() && perimeter.freehand[index];
+}
 
 inline std::vector<Vec2d> extract_points(const Perimeter &perimeter, const PointType point_type)
 {

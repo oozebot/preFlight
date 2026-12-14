@@ -16,6 +16,7 @@
 
 #include "luminary/platform/host/Platform.hpp"
 #include "luminary/core/diagnostics/DebugCounters.hpp"
+#include "luminary/platform/crash/CrashReport.hpp"
 
 #include <glad/gl.h>
 
@@ -598,6 +599,8 @@ bool OpenGLManager::init_gl()
 wxGLContext *OpenGLManager::init_glcontext(wxGLCanvas &canvas, const std::pair<int, int> &required_opengl_version,
                                            bool enable_compatibility_profile, bool enable_debug)
 {
+    // A fault while the driver creates the context counts as drawing the 3D view
+    const Luminary::crash::DrawingScope drawing;
     if (m_context == nullptr)
     {
         m_debug_enabled = enable_debug;
@@ -691,6 +694,8 @@ wxGLContext *OpenGLManager::init_glcontext(wxGLCanvas &canvas, const std::pair<i
 
 wxGLCanvas *OpenGLManager::create_wxglcanvas(wxWindow &parent, int msaa_samples)
 {
+    // A fault in the pixel format probe or the canvas creation counts as drawing the 3D view
+    const Luminary::crash::DrawingScope drawing;
     wxGLAttributes attribList;
     // Only probe MSAA once - subsequent calls reuse the cached result.
     // Each IsDisplaySupported call creates/destroys a temporary WGL context,

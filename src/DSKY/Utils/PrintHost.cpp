@@ -11,6 +11,8 @@
 #include "PrintHost.hpp"
 
 #include <vector>
+#include <algorithm>
+#include <cstdlib>
 #include <thread>
 #include <exception>
 #include <condition_variable>
@@ -26,6 +28,11 @@
 #include <wx/arrstr.h>
 
 #include "luminary/config/catalog/PrintConfig.hpp"
+#include "luminary/core/diagnostics/DebugCounters.hpp"
+#include "luminary/io/printhost/DuetFileList.hpp"
+#include "luminary/io/printhost/PrintHostDeleteTree.hpp"
+#include "luminary/platform/concurrency/Thread.hpp"
+#include "DSKY/GUI/I18N.hpp"
 #include "OctoPrint.hpp"
 #include "Duet.hpp"
 #include "FlashAir.hpp"
@@ -103,6 +110,251 @@ wxString PrintHost::format_error(const std::string &body, const std::string &err
     {
         return wxString::FromUTF8(error.data());
     }
+}
+
+namespace
+{
+// A host's error text on one line, for the walk's English reason in the log.
+std::string reason_text(const char *what, const wxString &error)
+{
+    std::string text(error.ToUTF8().data());
+    std::replace(text.begin(), text.end(), '\n', ' ');
+    return text.empty() ? std::string(what) : std::string(what) + ": " + text;
+}
+
+std::size_t delete_tree_entry_cap()
+{
+#ifdef PREFLIGHT_TEST_HOOKS
+    // The test hooks' PREFLIGHT_PRINTHOST_DELETE_CAP=<n> lowers the walk's entry cap to n; read once.
+    static const std::size_t cap = []()
+    {
+        const char *value = std::getenv("PREFLIGHT_PRINTHOST_DELETE_CAP");
+        if (value == nullptr || *value == '\0')
+            return PrintHostIO::DELETE_TREE_MAX_ENTRIES;
+        char *end = nullptr;
+        const unsigned long long n = std::strtoull(value, &end, 10);
+        if (end == value || *end != '\0' || n >= PrintHostIO::DELETE_TREE_MAX_ENTRIES)
+            return PrintHostIO::DELETE_TREE_MAX_ENTRIES;
+        return static_cast<std::size_t>(n);
+    }();
+    return cap;
+#else
+    return PrintHostIO::DELETE_TREE_MAX_ENTRIES;
+#endif
+}
+
+// Ends the walk's browse session on every path out of it.
+class BrowseSessionGuard
+{
+public:
+    explicit BrowseSessionGuard(const PrintHost &host) : m_host(host) { m_host.begin_browse_session(); }
+    ~BrowseSessionGuard()
+    {
+        try
+        {
+            m_host.end_browse_session();
+        }
+        catch (...)
+        {
+            BOOST_LOG_TRIVIAL(error) << "Print host delete: ending the browse session threw";
+        }
+    }
+    BrowseSessionGuard(const BrowseSessionGuard &) = delete;
+    BrowseSessionGuard &operator=(const BrowseSessionGuard &) = delete;
+
+private:
+    const PrintHost &m_host;
+};
+} // namespace
+
+PrintHostBrowseResult print_host_delete_tree(const PrintHost &host, const std::string &storage, const std::string &dir,
+                                             wxString &error, const std::atomic<bool> *cancel,
+                                             const std::function<bool(const std::string &, size_t)> &progress,
+                                             Luminary::PrintHostIO::DeleteTreeSummary &summary)
+{
+    using Luminary::PrintHostIO::DeleteTreeOutcome;
+    using Luminary::PrintHostIO::EntryResult;
+    summary = Luminary::PrintHostIO::DeleteTreeSummary();
+    error.clear();
+
+    // The root and a path that is not normalised are refused before any request.
+    std::string normalized;
+    const bool readable = Luminary::PrintHostIO::normalize_path(dir, normalized);
+    const bool root = readable && normalized.empty();
+    if (!readable || root || normalized != dir)
+    {
+        BOOST_LOG_TRIVIAL(warning) << "Print host delete refused: "
+                                   << (root ? "the top folder" : "the path is not valid");
+        DBG_COUNT_LOAD("PRINTHOST_DELETE_REFUSED");
+        summary.stopped_at_is_dir = true;
+        summary.reason = root ? "root" : "path";
+        error = root ? _L("The top folder cannot be deleted") : _L("The folder path is not valid");
+        return PrintHostBrowseResult::Failed;
+    }
+
+    // The error of the host call that stopped the walk, shown as it is.
+    wxString stop_error;
+    // The call in progress, for a stop by an exception, which the walk cannot place.
+    std::string current_path;
+    bool current_is_dir = true;
+    // Set when the folder itself was gone before the walk listed it.
+    bool dir_gone = false;
+
+    const auto to_entry_result =
+        [&stop_error](PrintHostBrowseResult result, const wxString &call_error, const char *what, std::string &reason)
+    {
+        switch (result)
+        {
+        case PrintHostBrowseResult::Ok:
+            return EntryResult::Ok;
+        case PrintHostBrowseResult::NotFound:
+            return EntryResult::NotFound;
+        case PrintHostBrowseResult::Unsupported:
+            stop_error = _L("The printer's reply could not be handled");
+            reason = std::string(what) + ": not supported by this host";
+            return EntryResult::Failed;
+        case PrintHostBrowseResult::Failed:
+        default:
+            stop_error = call_error;
+            reason = reason_text(what, call_error);
+            return EntryResult::Failed;
+        }
+    };
+
+    const Luminary::PrintHostIO::ListFn list =
+        [&](const std::string &path, std::vector<PrintHostDirEntry> &entries, std::string &reason)
+    {
+        current_path = path;
+        current_is_dir = true;
+        wxString call_error;
+        const PrintHostBrowseResult result = host.list_directory(storage, path, entries, call_error, cancel);
+        if (result == PrintHostBrowseResult::NotFound && path == dir)
+            dir_gone = true;
+        return to_entry_result(result, call_error, "listing", reason);
+    };
+    const Luminary::PrintHostIO::DeleteFn del = [&](const std::string &path, bool is_dir, std::string &reason)
+    {
+        current_path = path;
+        current_is_dir = is_dir;
+        wxString call_error;
+        const PrintHostBrowseResult result = host.delete_entry(storage, path, is_dir, call_error, cancel);
+        return to_entry_result(result, call_error, "delete", reason);
+    };
+    // Before each folder's listing: the printer must not be printing a file inside it.
+    const Luminary::PrintHostIO::CheckFn check = [&](const std::string &path, std::string &reason)
+    {
+        current_path = path;
+        current_is_dir = true;
+        std::string job;
+        wxString call_error;
+        const PrintHostBrowseResult result = host.job_file(storage, job, call_error, cancel);
+        // A host that cannot tell what it prints counts as idle.
+        if (result == PrintHostBrowseResult::Unsupported)
+            return true;
+        if (result != PrintHostBrowseResult::Ok)
+        {
+            // The host counted the unreadable answer; the walk stops on it.
+            stop_error = call_error;
+            reason = reason_text("printed file", call_error);
+            return false;
+        }
+        if (!job.empty() && Luminary::PrintHostIO::job_file_covers(job, path, true, host.names_ignore_case()))
+        {
+            BOOST_LOG_TRIVIAL(warning) << "Print host delete refused: the folder holds the file the printer is printing";
+            DBG_COUNT_LOAD("PRINTHOST_DELETE_REFUSED");
+            stop_error = _L("The folder holds the file the printer is printing");
+            reason = "the folder holds the printed file";
+            return false;
+        }
+        return true;
+    };
+    const Luminary::PrintHostIO::ProgressFn report = [&progress](const std::string &path, std::size_t done)
+    {
+        return !progress || progress(path, done);
+    };
+
+    const std::size_t entry_cap = delete_tree_entry_cap();
+    DeleteTreeOutcome outcome = DeleteTreeOutcome::Failed;
+    bool threw = false;
+    try
+    {
+        // The session ends when the walk returns or throws, before a handler below runs.
+        BrowseSessionGuard session(host);
+        outcome = Luminary::PrintHostIO::delete_tree(dir, list, del, check, cancel, report, summary,
+                                                     Luminary::PrintHostIO::DELETE_TREE_MAX_DEPTH, entry_cap);
+    }
+    catch (const std::exception &ex)
+    {
+        threw = true;
+        DBG_COUNT_LOAD("PRINTHOST_HOOK_EXCEPTION");
+        BOOST_LOG_TRIVIAL(error) << "Print host delete: a host call threw: " << ex.what();
+        wxString detail = wxString::FromUTF8(ex.what());
+        if (detail.empty())
+            detail = wxString(ex.what());
+        stop_error = _L("The printer's reply could not be handled") + "\n" + detail;
+        summary.reason = ex.what();
+    }
+    catch (...)
+    {
+        threw = true;
+        DBG_COUNT_LOAD("PRINTHOST_HOOK_EXCEPTION");
+        BOOST_LOG_TRIVIAL(error) << "Print host delete: a host call threw an unknown exception";
+        stop_error = _L("The printer's reply could not be handled") + "\nunknown exception";
+        summary.reason = "unknown exception";
+    }
+    if (threw)
+    {
+        outcome = DeleteTreeOutcome::Failed;
+        // The walk counted what it deleted but could not place the stop.
+        if (summary.stopped_at.empty() && !current_path.empty())
+        {
+            summary.stopped_at = current_path;
+            summary.stopped_at_is_dir = current_is_dir;
+        }
+    }
+
+    const std::size_t deleted = summary.files_deleted + summary.folders_deleted;
+    if (outcome == DeleteTreeOutcome::Ok)
+    {
+        if (dir_gone && deleted == 0)
+        {
+            error = _L("The entry was already gone from the printer");
+            return PrintHostBrowseResult::NotFound;
+        }
+        return PrintHostBrowseResult::Ok;
+    }
+
+    if (deleted > 0)
+        DBG_COUNT_LOAD("PRINTHOST_DELETE_TREE_PARTIAL");
+    // A host call that saw the cancel itself returns Failed; the walk was cancelled all the same.
+    if (outcome == DeleteTreeOutcome::Cancelled || (!threw && cancel != nullptr && cancel->load()))
+    {
+        summary.cancelled = true;
+        BOOST_LOG_TRIVIAL(info) << "Print host delete cancelled after " << deleted << " deletions";
+        error = _L("The request was cancelled");
+        return PrintHostBrowseResult::Failed;
+    }
+    if (summary.reason == "depth" || summary.reason == "entries")
+    {
+        DBG_COUNT_LOAD("PRINTHOST_DELETE_TREE_CAP");
+        BOOST_LOG_TRIVIAL(warning) << "Print host delete stopped at the " << summary.reason << " cap after " << deleted
+                                   << " deletions";
+        const std::string detail = summary.reason == "depth"
+                                       ? "more than " + std::to_string(Luminary::PrintHostIO::DELETE_TREE_MAX_DEPTH) +
+                                             " nested folders"
+                                       : "more than " + std::to_string(entry_cap) + " entries";
+        error = _L("The folder is too large to delete") + "\n" + wxString::FromUTF8(detail.c_str());
+        return PrintHostBrowseResult::Failed;
+    }
+    BOOST_LOG_TRIVIAL(warning) << "Print host delete stopped after " << deleted << " deletions: " << summary.reason;
+    // The detail lines are English technical text, as every browse error's.
+    if (!stop_error.empty())
+        error = stop_error;
+    else if (summary.reason == "name")
+        error = _L("The folder could not be deleted") + "\na listed name is not valid";
+    else
+        error = _L("The folder could not be deleted") + "\n" + wxString::FromUTF8(summary.reason.c_str());
+    return PrintHostBrowseResult::Failed;
 }
 
 // A locking queue with a blocking pop, used for the job and cancel queues below. The background
@@ -266,7 +518,7 @@ void PrintHostJobQueue::priv::start_bg_thread()
     }
 
     std::shared_ptr<priv> p2 = q->p;
-    bg_thread = std::thread([p2]() { p2->bg_thread_main(); });
+    bg_thread = start_thread("pf_upload_queue", [p2]() { p2->bg_thread_main(); });
 }
 
 void PrintHostJobQueue::priv::stop_bg_thread()
@@ -303,7 +555,17 @@ void PrintHostJobQueue::priv::bg_thread_main()
 
             if (!job.cancelled)
             {
-                perform_job(std::move(job));
+                // A job that throws fails on its own, so the jobs queued after it still run.
+                try
+                {
+                    perform_job(std::move(job));
+                }
+                catch (const std::exception &e)
+                {
+                    BOOST_LOG_TRIVIAL(error) << "PrintHostJobQueue/bg_thread: job " << job_id << " threw: " << e.what();
+                    DBG_COUNT_LOAD("PRINTHOST_UPLOAD_JOB_THREW");
+                    emit_error(e.what());
+                }
             }
 
             remove_source();

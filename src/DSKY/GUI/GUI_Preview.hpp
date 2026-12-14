@@ -10,8 +10,10 @@
 
 #include "luminary/geometry/primitives/Point.hpp"
 #include "luminary/model/custom_gcode/CustomGCode.hpp"
+#include "ViewButton.hpp"
 
 #include <memory>
+#include <optional>
 #include <string>
 #include "luminary/gcode/interpret/GCodeProcessor.hpp"
 
@@ -112,7 +114,18 @@ class Preview : public wxPanel
     bool m_preview_release_deferred{false};
     // Bed whose result the GPU holds; another bed's freed result cannot be shown from memory.
     int m_preview_gpu_bed{-1};
-    int m_last_layer_pos{-1};
+    // The view a reslice started from the Preview returns to: each thumb's height, or its end of the slider.
+    // A thumb on the empty bed holds a negative height.
+    struct LayerHold
+    {
+        double z_low{0.};
+        double z_high{0.};
+        bool low_at_min{true};
+        bool high_at_max{true};
+    };
+    std::optional<LayerHold> m_layer_hold;
+    // The next layers loaded start on the full object instead of keeping the thumbs where they are.
+    bool m_show_full_object{false};
 
     std::unique_ptr<DoubleSlider::DSForLayers> m_layers_slider{nullptr};
     std::unique_ptr<DoubleSlider::DSForGcode> m_moves_slider{nullptr};
@@ -151,6 +164,11 @@ public:
 
     void load_print(bool keep_z_range = false);
     void reload_print();
+    // A reslice started from the Preview keeps the view: the next layers loaded put each thumb on the layer
+    // nearest the height it shows now. Kept as is while the slider shows no layers (a reslice already running).
+    void hold_layers();
+    // Any other slice shows the full object: drops a held view and resets both thumbs at the next load.
+    void release_layers();
     // The tool palette and the color print palette (filament colors, then the color changes) a G-code load of the
     // active bed's result is given, as color strings
     void get_color_strings(std::vector<std::string> &tool_colors, std::vector<std::string> &color_print_colors);
@@ -162,6 +180,8 @@ public:
     void render_sliders(GLCanvas3D &canvas);
     float get_layers_slider_width(bool disregard_visibility = false) const;
     float get_moves_slider_height() const;
+    // Where the moves slider is drawn on the canvas, or nothing while it is not drawn
+    std::optional<ViewButton::SliderRect> get_moves_slider_rect(const GLCanvas3D &canvas) const;
 
     bool is_loaded() const { return m_loaded; }
 

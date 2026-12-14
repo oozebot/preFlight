@@ -7,3 +7,6 @@
 
 // Translate function callback, set at runtime by the UI layer.
 Luminary::I18N::translate_fn_type Luminary::I18N::translate_fn = nullptr;
+
+// The UI layer sets the plural translation callback at runtime.
+Luminary::I18N::translate_plural_fn_type Luminary::I18N::translate_plural_fn = nullptr;

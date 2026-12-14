@@ -103,6 +103,9 @@ public:
         debug_print_z = print_z;
     }
 
+    // The minimum bead width the widening step gives a thin feature, in scaled units.
+    coord_t min_bead_width_scaled() const { return min_bead_width; }
+
     using ExtrusionLineSet =
         ankerl::unordered_dense::set<std::pair<const ExtrusionLine *, const ExtrusionLine *>,
                                      boost::hash<std::pair<const ExtrusionLine *, const ExtrusionLine *>>>;

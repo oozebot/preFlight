@@ -32,6 +32,11 @@ using ExPolygons = std::vector<ExPolygon>;
 
 // Used by chain_expolygons()
 std::vector<size_t> chain_points(const Points &points, const Point *start_near = nullptr);
+// Shortens an order of points read as a closed tour (the last point is followed by the first): the order
+// given and a greedy tour from each of up to 64 starts, each improved by 2-opt and Or-opt moves, the
+// shortest kept. The first point stays first and every point stays in the order once. Over 300 points,
+// 2-opt alone on the order given (counted).
+void improve_closed_tour(const Points &points, std::vector<size_t> &order);
 // Used to give layer islands a print order.
 std::vector<size_t> chain_expolygons(const ExPolygons &expolygons);
 

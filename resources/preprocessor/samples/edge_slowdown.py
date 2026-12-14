@@ -1,3 +1,7 @@
+#/|/ Copyright (c) preFlight 2025+ oozeBot, LLC
+#/|/
+#/|/ Released under AGPLv3 or higher
+#/|/
 """Edge slowdown - reduce speed near bed edges based on actual bed geometry.
 
 Sample script - adjust EDGE_SPEED_FACTOR and MARGIN_MM for your printer's

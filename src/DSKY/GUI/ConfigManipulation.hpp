@@ -72,8 +72,10 @@ public:
     // FFF print
     // changed_opt_key: If provided, only validates extrusion widths when the changed key is relevant
     // (an extrusion width key or nozzle_diameter). Empty string means validate all.
+    // previous_value: the value of changed_opt_key before the edit. A layer height the checks reject is put
+    // back to it when it is valid itself, and reset to a safe value otherwise.
     void update_print_fff_config(DynamicPrintConfig *config, const bool is_global_config = false,
-                                 const std::string &changed_opt_key = "");
+                                 const std::string &changed_opt_key = "", const ConfigOption *previous_value = nullptr);
     // The enable rules of the row specification applied to the preset's config: every row that
     // names a rule is toggled with the rule's reason. The printer rules take the extruder count
     // for the per-extruder rows.
@@ -100,4 +102,3 @@ public:
 };
 
 } // namespace DSKY
-

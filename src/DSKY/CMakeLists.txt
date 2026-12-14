@@ -46,6 +46,8 @@ set(PREFLIGHT_GUI_SOURCES
     GUI/RenderDiagnostics.cpp
     GUI/RenderCrashGuard.hpp
     GUI/RenderCrashGuard.cpp
+    GUI/CrashRecovery.hpp
+    GUI/CrashRecovery.cpp
     GUI/GLShader.cpp
     GUI/GLShader.hpp    
     GUI/EventTypes.hpp
@@ -62,6 +64,8 @@ set(PREFLIGHT_GUI_SOURCES
     GUI/Timer_wx.cpp
     GUI/GLCanvas3D.hpp
     GUI/GLCanvas3D.cpp
+    GUI/ViewButton.hpp
+    GUI/ViewButton.cpp
     GUI/LayerHeightTexture.hpp
     GUI/LayerHeightTexture.cpp
     GUI/Technologies.hpp
@@ -169,6 +173,8 @@ set(PREFLIGHT_GUI_SOURCES
     GUI/MainFrame.hpp
     GUI/OrcaImportDialog.cpp
     GUI/OrcaImportDialog.hpp
+    GUI/ProfileExistsDialog.cpp
+    GUI/ProfileExistsDialog.hpp
     GUI/UpdatesUIManager.cpp
     GUI/UpdatesUIManager.hpp
     GUI/FrequentlyChangedParameters.cpp
@@ -209,6 +215,12 @@ set(PREFLIGHT_GUI_SOURCES
     GUI/Tab.hpp
     GUI/ConfigManipulation.cpp
     GUI/ConfigManipulation.hpp
+    # The fields an open calibration test takes over, merged into the Settings tabs and the sidebar's panels
+    GUI/CalibrationFields.cpp
+    GUI/CalibrationFields.hpp
+    # The calibration window, drawn on the 3D canvas from the rows of the open test
+    GUI/CalibrationWindow.cpp
+    GUI/CalibrationWindow.hpp
     GUI/Field.cpp
     GUI/Field.hpp
     GUI/OptionsGroup.cpp
@@ -219,6 +231,14 @@ set(PREFLIGHT_GUI_SOURCES
     GUI/BedShapeDialog.hpp
     GUI/ThumbnailsDialog.cpp
     GUI/ThumbnailsDialog.hpp
+    GUI/BedTypesDialog.cpp
+    GUI/BedTypesDialog.hpp
+    GUI/NozzlesDialog.cpp
+    GUI/NozzlesDialog.hpp
+    GUI/OverhangSpeedOrder.cpp
+    GUI/OverhangSpeedOrder.hpp
+    GUI/OverhangCurvePanel.cpp
+    GUI/OverhangCurvePanel.hpp
     GUI/2DBed.cpp
     GUI/2DBed.hpp
     GUI/3DBed.cpp
@@ -273,6 +293,8 @@ set(PREFLIGHT_GUI_SOURCES
     GUI/ConfigWizard_private.hpp
     GUI/MsgDialog.cpp
     GUI/MsgDialog.hpp
+    GUI/ReleaseNotesDialog.cpp
+    GUI/ReleaseNotesDialog.hpp
     GUI/UpdateDialogs.cpp
     GUI/UpdateDialogs.hpp
     GUI/PrintHostDialogs.cpp
@@ -355,6 +377,7 @@ set(PREFLIGHT_GUI_SOURCES
     GUI/Widgets/CustomMenu.hpp
     GUI/Widgets/CustomMenuBar.cpp
     GUI/Widgets/CustomMenuBar.hpp
+    GUI/Widgets/CustomMenuChain.hpp
     GUI/Widgets/DropDown.cpp
     GUI/Widgets/DropDown.hpp
     GUI/Widgets/StateColor.cpp
@@ -481,10 +504,33 @@ else() # Linux
     )
 endif ()
 
+# The crash recovery's platform half, with the crash report (PREFLIGHT_CRASH_REPORT); GUI/CrashRecovery.cpp, in the
+# list above, is the same on every platform
+if (PREFLIGHT_CRASH_REPORT)
+    if (WIN32)
+        list(APPEND PREFLIGHT_GUI_SOURCES
+                GUI/CrashRecoveryWin.cpp
+        )
+    elseif (CMAKE_SYSTEM_NAME STREQUAL "Linux")
+        list(APPEND PREFLIGHT_GUI_SOURCES
+                GUI/CrashRecoveryLinux.cpp
+        )
+    elseif (APPLE)
+        # The .mm half holds the AppKit calls of the top-level check; it compiles as Objective-C++ by its
+        # extension and skips the precompiled header like the other .mm sources
+        list(APPEND PREFLIGHT_GUI_SOURCES
+                GUI/CrashRecoveryMac.cpp
+                GUI/CrashRecoveryMac.mm
+        )
+    endif ()
+endif ()
+
 # The GUI test hooks, in debug builds only (PREFLIGHT_TEST_HOOKS)
 if (PREFLIGHT_TEST_HOOKS)
     list(APPEND PREFLIGHT_GUI_SOURCES GUI/GuiTestHooks.cpp GUI/GuiTestHooks.hpp GUI/RenderPassTimer.cpp
                                       GUI/RenderPassTimer.hpp)
+    # The calibration test hook's script, the same on every platform
+    list(APPEND PREFLIGHT_GUI_SOURCES GUI/CalibrationTestHooks.cpp GUI/CalibrationTestHooks.hpp)
 endif ()
 
 add_library(dsky STATIC ${PREFLIGHT_GUI_SOURCES})
@@ -501,7 +547,8 @@ encoding_check(dsky)
 target_link_libraries(
     dsky
     PUBLIC
-    luminary
+    # The GUI compiles against the engine and is linked into the image that contains it.
+    luminary_api
     libcereal
     imgui
     libvgcode

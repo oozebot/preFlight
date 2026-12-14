@@ -4,6 +4,7 @@
 ///|/ preFlight is based on PrusaSlicer and released under AGPLv3 or higher
 ///|/
 #include "ViewTables.hpp"
+#include "PoolThreads.hpp"
 #include "PreparedLoadData.hpp"
 
 #include <algorithm>
@@ -503,20 +504,7 @@ ViewIndex build_view_index(const std::vector<PathVertex> &vertices, unsigned thr
         if (threads == 0)
             threads = std::max(1u, std::thread::hardware_concurrency());
         const size_t helpers = blocks > 1 ? std::min<size_t>(threads, blocks) - 1 : 0;
-        std::vector<std::thread> pool;
-        try
-        {
-            pool.reserve(helpers);
-            for (size_t t = 0; t < helpers; ++t)
-                pool.emplace_back(worker);
-        }
-        catch (...)
-        {
-            // The threads started share the blocks with the calling thread
-        }
-        worker();
-        for (std::thread &thread : pool)
-            thread.join();
+        run_on_pool(helpers, [&worker](bool) { worker(); });
         if (failed.load())
             return index;
 

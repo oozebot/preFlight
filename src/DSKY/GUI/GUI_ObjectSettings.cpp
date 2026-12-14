@@ -33,8 +33,16 @@
 #include "luminary/config/catalog/PrintConfig.hpp"
 #include "luminary/core/Raii.hpp"
 #include "luminary/core/diagnostics/DebugCounters.hpp"
+// The crash report's user action for an override edit
+#include "luminary/platform/crash/CrashReport.hpp"
+// Which objects belong to the open calibration test
+#include "luminary/calibration/Calibration.hpp"
+// Where the open test is in the Calibration menu
+#include "luminary/calibration/CalibrationWindowModel.hpp"
 
 #include <boost/algorithm/string.hpp>
+// The registry dump's file
+#include <boost/nowide/fstream.hpp>
 
 #include <wx/button.h>
 #include <wx/dcbuffer.h>
@@ -129,6 +137,25 @@ static void set_tooltip_once(wxWindow *window, wxString &last, const wxString &t
 // member of the object or region config, so the row is built by hand.
 static const char *EXTRUDER_KEY = "extruder";
 
+// The rows whose text field holds a number (create_control's field with units): it shows the
+// number as the Settings pages do and reads either decimal separator
+static bool is_numeric_text_row(const ConfigOptionDef *def)
+{
+    return def != nullptr && (def->type == coFloat || def->type == coFloatOrPercent || def->type == coPercent);
+}
+
+wxString calibration_line_text(const ModelObject *object)
+{
+    const CalibrationPtr &calibration = wxGetApp().model().calibration();
+    if (object == nullptr || !calibration || !calibration->owns(object->id()))
+        return wxString();
+    const std::string place = calibration_menu_path(calibration->recipe(), wxGetApp().plater()->calibration_language());
+    // TRN: Shown in place of the settings of an object of a calibration test. %1% is where the test is in the
+    // Calibration menu: its title, or for a test in a submenu of several tests, the submenu's name, then > and the
+    // title, as in Flow > Extrusion multiplier.
+    return format_wxstr(_L("Set by the test \"%1%\""), from_u8(place));
+}
+
 // ----------------------------------------------------------------------------
 // ObjectSettings: the override panel
 // ----------------------------------------------------------------------------
@@ -164,6 +191,14 @@ ObjectSettings::ObjectSettings(wxWindow *parent) : wxPanel(parent, wxID_ANY)
     m_close->Bind(wxEVT_BUTTON, [](wxCommandEvent &) { wxGetApp().obj_list()->close_overrides(); });
     header->Add(m_close, 0, wxALIGN_CENTER_VERTICAL | wxLEFT | wxRIGHT, em / 4);
     main->Add(header, 0, wxEXPAND | wxTOP | wxBOTTOM, em / 4);
+
+    // The line shown in the place of the category bar and the rows for a calibration test's object
+    m_calibration_line = new wxStaticText(this, wxID_ANY, wxEmptyString, wxDefaultPosition, wxDefaultSize,
+                                          wxST_ELLIPSIZE_END);
+    m_calibration_line->SetBackgroundColour(bg);
+    m_calibration_line->SetMinSize(wxSize(1, -1));
+    m_calibration_line->Hide();
+    main->Add(m_calibration_line, 0, wxEXPAND | wxLEFT | wxRIGHT | wxBOTTOM, em / 2);
 
     m_categories = new CategoryBar(this, panel_background);
     m_categories->SetOnChanged([this](int index) { show_page(index); });
@@ -557,7 +592,7 @@ void ObjectSettings::update_extruder_row()
             if (auto *spin = dynamic_cast<SpinInput *>(row->control))
             {
                 const int min_val = row->def->min > INT_MIN ? int(row->def->min) : 0;
-                const int max_val = row->def->max < INT_MAX ? int(row->def->max) : 10000;
+                const int max_val = row->def->max < float(INT_MAX) ? int(row->def->max) : 10000;
                 if (const int role_max = wxGetApp().extruder_role_max(row->key, max_val); role_max != max_val)
                     spin->SetRange(min_val, role_max);
             }
@@ -598,6 +633,16 @@ void ObjectSettings::refresh()
     apply_scope();
     refresh_header();
     refresh_rows();
+    // A calibration test's object shows one line in the place of the category bar, the rows and Reset all: no row
+    // is shown, so none can edit the test's settings
+    const wxString line_text = calibration_line_text(model_object());
+    m_calibration_line->SetLabel(line_text);
+    if (!line_text.IsEmpty())
+        m_calibration_line->SetToolTip(line_text);
+    m_calibration_line->Show(!line_text.IsEmpty());
+    m_categories->Show(line_text.IsEmpty());
+    m_scroll->Show(line_text.IsEmpty());
+    m_reset_all->Show(line_text.IsEmpty());
     Layout();
 }
 
@@ -810,8 +855,13 @@ bool ObjectSettings::continue_build(std::optional<std::chrono::milliseconds> bud
             if (build.group == nullptr || build.group->title != row->group)
                 build.group = create_group(*build.page, row->group);
             const ConfigOptionDef *def = print_config_def.get(row->key);
+            // This panel draws no composite lines, so a row that sits on one shows its full label, which
+            // names what the line's label would
+            const bool full = def != nullptr && row->line != nullptr && !def->full_label.empty();
             prime_row(*add_row(*build.group, build.page->panel, row->key,
-                               def != nullptr ? _L(def->label) : wxString(row->key)));
+                               def == nullptr ? wxString(row->key)
+                               : full         ? _L(def->full_label)
+                                              : _L(def->label)));
             continue;
         }
         // The page is complete
@@ -1113,7 +1163,8 @@ wxWindow *ObjectSettings::create_control(wxWindow *parent, wxSizer *sizer, Row &
     {
         const int min_val = row.def->min > INT_MIN ? int(row.def->min) : 0;
         // An option naming an extruder stops at the printer's extruder count (update_extruder_row)
-        const int max_val = wxGetApp().extruder_role_max(row.key, row.def->max < INT_MAX ? int(row.def->max) : 10000);
+        const int max_val = wxGetApp().extruder_role_max(row.key,
+                                                         row.def->max < float(INT_MAX) ? int(row.def->max) : 10000);
         auto *spin = new SpinInput(parent, "0", "", wxDefaultPosition, wxSize(input_width(), -1), 0, min_val, max_val,
                                    0);
         if (row.def->step > 1)
@@ -1225,7 +1276,7 @@ void ObjectSettings::set_control_value(Row &row, const std::string &serialized)
         break;
     default:
         if (auto *text = dynamic_cast<::TextInput *>(row.control))
-            text->SetValue(from_u8(serialized));
+            text->SetValue(is_numeric_text_row(row.def) ? numeric_field_text(serialized) : from_u8(serialized));
         break;
     }
 }
@@ -1487,15 +1538,72 @@ void ObjectSettings::write_extruder(ModelConfig &config, int extruder)
     }
 }
 
+// The crash report's scope code of an override scope
+static crash::SettingScope crash_setting_scope(OverrideScope scope)
+{
+    switch (scope)
+    {
+    case OverrideScope::Object:
+        return crash::SettingScope::Object;
+    case OverrideScope::Part:
+        return crash::SettingScope::Part;
+    case OverrideScope::Modifier:
+        return crash::SettingScope::Modifier;
+    case OverrideScope::LayerRange:
+        return crash::SettingScope::LayerRange;
+    }
+    return crash::SettingScope::None;
+}
+
+// Notes an override edit in the crash report's user actions: the first setting, in key order, whose override differs
+// between `before` and `after`, and how many differ, by their place among the print configuration's definitions. No
+// key or value is stored. An edit that changed nothing, or whose setting has no definition, is noted as a plain
+// other edit and counted.
+static void note_override_edit(OverrideScope scope, const DynamicPrintConfig &before, const DynamicPrintConfig &after)
+{
+    size_t count = 0;
+    std::string first;
+    const auto compare = [&](const std::string &key)
+    {
+        const ConfigOption *was = before.option(key);
+        const ConfigOption *now = after.option(key);
+        if (was != nullptr && now != nullptr && *was == *now)
+            return;
+        if (count++ == 0 || key < first)
+            first = key;
+    };
+    for (const std::string &key : before.keys())
+        compare(key);
+    for (const std::string &key : after.keys())
+        if (!before.has(key))
+            compare(key);
+    const int64_t payload = crash::setting_edit_payload(print_config_def.options, first, crash_setting_scope(scope),
+                                                        count);
+    if (payload == 0)
+        DBG_COUNT_LOAD("CRASH_SETTING_EDIT_UNNAMED");
+    crash::note_action(crash::Action::EditOther, payload);
+}
+
 void ObjectSettings::commit(const wxString &snapshot, const std::string &changed_key,
                             const std::function<void()> &write)
 {
     if (item_config() == nullptr)
         return;
-    wxGetApp().plater()->take_snapshot(snapshot);
-    write();
+    // The value the edit replaces, which a rejected edit is put back to
+    std::unique_ptr<ConfigOption> previous_value;
     if (!changed_key.empty())
-        apply_consistency(changed_key);
+        if (const DynamicPrintConfig before = effective_config(); before.has(changed_key))
+            previous_value.reset(before.option(changed_key)->clone());
+    {
+        // The crash report notes this edit by its setting after the write, not as an other edit
+        Plater::CrashActionNote crash_note(crash::Action::EditOther, false);
+        wxGetApp().plater()->take_snapshot(snapshot);
+    }
+    const DynamicPrintConfig overrides_before = item_config()->get();
+    write();
+    note_override_edit(m_scope, overrides_before, item_config()->get());
+    if (!changed_key.empty())
+        apply_consistency(changed_key, previous_value.get());
     // The extruder takes the list column's path (a full plater update); every other key the
     // legacy panel's (reload the scene, schedule the re-slice of the owning object)
     if (changed_key == EXTRUDER_KEY)
@@ -1514,7 +1622,7 @@ void ObjectSettings::commit(const wxString &snapshot, const std::string &changed
 // spiral vase, automatic widths, Serpentine). A key they change becomes an override of the item;
 // a declined change leaves the row ticked with the value the check put back, as the main
 // settings leave the field.
-void ObjectSettings::apply_consistency(const std::string &changed_key)
+void ObjectSettings::apply_consistency(const std::string &changed_key, const ConfigOption *previous_value)
 {
     ModelConfig *own = item_config();
     if (own == nullptr || changed_key == EXTRUDER_KEY)
@@ -1533,7 +1641,7 @@ void ObjectSettings::apply_consistency(const std::string &changed_key)
         before = effective;
     };
     ConfigManipulation manipulation(load_config, nullptr, nullptr, nullptr, wxGetApp().mainframe);
-    manipulation.update_print_fff_config(&effective, true, changed_key);
+    manipulation.update_print_fff_config(&effective, true, changed_key, previous_value);
 
     // Serpentine: confirm on enable and revert if declined, select the Athena generator on
     // enable, and turn Serpentine off when the generator moves away from Athena
@@ -1637,18 +1745,74 @@ void ObjectSettings::on_value_changed(Row &row)
     if (!own->has(row.key))
         return;
     std::unique_ptr<ConfigOption> option(own->option(row.key)->clone());
-    if (!option->deserialize(value))
+    const std::string stored = own->opt_serialize(row.key);
+    if (!option->deserialize(is_numeric_text_row(row.def) ? typed_numeric_field_value(row.def, from_u8(value), stored)
+                                                          : value))
     {
         // The text is not a value of this type: show the stored value again
         row.last_value.clear();
         refresh();
         return;
     }
+    // A number outside the option's declared limits takes the limit
+    const ConfigOptionDef *def = row.def;
+    const HeldNumbers held = def != nullptr ? hold_option_to_range(*def, *option) : HeldNumbers{};
     if (*option == *own->option(row.key))
-        return;
-    commit(format_wxstr(_L("Change override: %1%"), row.label), row.key,
-           [&]() { own->set_key_value(row.key, option.release()); });
+    {
+        // A numeric field, and a field whose number took a limit, shows the stored value as the panel formats it
+        if (is_numeric_text_row(row.def) || held.any())
+            set_control_value(row, stored);
+    }
+    else
+        commit(format_wxstr(_L("Change override: %1%"), row.label), row.key,
+               [&]() { own->set_key_value(row.key, option.release()); });
+    if (held.any())
+    {
+        DBG_COUNT_LOAD("FIELD_NUMBER_HELD_TO_RANGE");
+        // Reported as the Settings pages report it, once the handler has ended; an integer is held silently, as
+        // the pages' spin controls hold it
+        if (held.outside > 0 && def->type != coInt && def->type != coInts)
+            wxGetApp().CallAfter([]() { show_error(wxGetApp().mainframe, _L("Input value is out of range")); });
+    }
 }
+
+#ifdef PREFLIGHT_TEST_HOOKS
+bool ObjectSettings::set_override_for_test(const std::string &key, const std::string &text)
+{
+    if (!m_open || !m_built)
+        return false;
+    const auto found = std::find_if(m_rows.begin(), m_rows.end(),
+                                    [&key](const std::unique_ptr<Row> &r) { return r->key == key; });
+    // A row the open item's scope hides, or whose box a toggle rule disables, cannot be clicked
+    if (found == m_rows.end() || !overridable_at(m_scope, key) || !(*found)->enable->IsEnabled())
+        return false;
+    Row *row = found->get();
+    auto *field = dynamic_cast<::TextInput *>(row->control);
+    if (field == nullptr)
+        return false;
+
+    // The box set and its own event sent as a click sends it, so the row's handler writes the override
+    if (!row->enable->GetValue())
+    {
+        row->enable->SetValue(true);
+        wxCommandEvent tick(wxEVT_CHECKBOX, row->enable->GetId());
+        tick.SetEventObject(row->enable);
+        tick.SetInt(1);
+        row->enable->GetEventHandler()->ProcessEvent(tick);
+    }
+    // The tick's commit refreshes the panel, which can close it
+    if (!m_open || !valid_row(row))
+        return false;
+
+    // The text put into the field, then the focus loss of its text control, which the row commits on
+    field->SetValue(from_u8(text));
+    wxWindow *target = field->GetTextCtrl() != nullptr ? static_cast<wxWindow *>(field->GetTextCtrl()) : field;
+    wxFocusEvent lost(wxEVT_KILL_FOCUS, target->GetId());
+    lost.SetEventObject(target);
+    target->GetEventHandler()->ProcessEvent(lost);
+    return true;
+}
+#endif
 
 void ObjectSettings::on_reset_all()
 {
@@ -1675,6 +1839,63 @@ void ObjectSettings::on_reset_all()
                    write_extruder(*own, 0);
            });
 }
+
+// ---- registry dump --------------------------------------------------------
+
+#ifdef PREFLIGHT_TEST_HOOKS
+void ObjectSettings::dump_registry(const std::string &path)
+{
+    // A value or a text may hold tabs and newlines; the dump keeps one row per line
+    const auto escape = [](const std::string &value)
+    {
+        std::string out;
+        out.reserve(value.size());
+        for (char c : value)
+        {
+            if (c == '\t')
+                out += "\\t";
+            else if (c == '\n')
+                out += "\\n";
+            else if (c != '\r')
+                out += c;
+        }
+        return out;
+    };
+    boost::nowide::ofstream out(path);
+    out << "page\tgroup\torder\tkey\twidget\tshown\tenabled\tvalue\tline\tdoc\tfull\ttip\treason\n";
+    if (!m_open)
+        return;
+    int order = 0;
+    // The line shown in the rows' place: a row with no key, its text in the column line
+    if (m_calibration_line->IsShown())
+        out << "" << '\t' << "" << '\t' << order++ << '\t' << "" << '\t'
+            << into_u8(wxString(m_calibration_line->GetClassInfo()->GetClassName())) << '\t' << 1 << '\t'
+            << (m_calibration_line->IsEnabled() ? 1 : 0) << '\t' << "" << '\t'
+            << escape(into_u8(m_calibration_line->GetLabel())) << '\t' << "" << '\t' << 1 << '\t' << "" << '\t' << ""
+            << '\n';
+    // The rows the open item's scope shows, on the pages the category bar offers; none while the rows are hidden
+    if (!m_scroll->IsShown())
+        return;
+    for (int p : m_bar_pages)
+    {
+        const Page &page = *m_pages[p];
+        for (const auto &group : page.groups)
+            for (const Row *row : group->rows)
+            {
+                if (!group->sizer->IsShown(row->row_sizer))
+                    continue;
+                const std::string widget = row->control != nullptr
+                                               ? into_u8(wxString(row->control->GetClassInfo()->GetClassName()))
+                                               : std::string("none");
+                out << into_u8(_L(page.title.c_str())) << '\t' << into_u8(_L(group->title.c_str())) << '\t' << order++
+                    << '\t' << row->key << '\t' << widget << '\t' << 1 << '\t'
+                    << ((row->control != nullptr && row->control->IsEnabled()) ? 1 : 0) << '\t'
+                    << escape(read_control_value(*row)) << '\t' << "" << '\t' << "" << '\t' << 0 << '\t'
+                    << escape(into_u8(row->tip_control)) << '\t' << escape(into_u8(row->reason)) << '\n';
+            }
+    }
+}
+#endif
 
 // ---- theme and scale ------------------------------------------------------
 

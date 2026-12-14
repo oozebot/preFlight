@@ -24,6 +24,11 @@ namespace GCode
 // The name an object's label lines carry for this label style and firmware flavour
 std::string label_name_for_gcode(std::string name, LabelObjectsStyle style, GCodeFlavor flavor);
 
+// Makes Klipper label names pairwise distinct. In order, a name equal to an earlier one gets "_2",
+// "_3", ...: the first number no other name of the list ends in after a name that may differ from
+// this one only in letter case. Returns the number of names changed.
+size_t make_klipper_labels_unique(std::vector<std::string> &names);
+
 class LabelObjects
 {
 public:

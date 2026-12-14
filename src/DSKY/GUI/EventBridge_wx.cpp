@@ -266,7 +266,8 @@ void SlicingEventPoster_wx::postExportBegan()
 
 void SlicingEventPoster_wx::postProcessCompleted(SlicingCompletedStatus status, std::exception_ptr exception)
 {
-    SlicingProcessCompletedEvent::StatusType wx_status;
+    // The switch sets every value of the status; the initial value only keeps g++ from warning.
+    SlicingProcessCompletedEvent::StatusType wx_status = SlicingProcessCompletedEvent::Error;
     switch (status)
     {
     case SlicingCompletedStatus::Finished:

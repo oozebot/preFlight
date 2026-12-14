@@ -20,8 +20,12 @@
 
 #include "luminary/model/scene/Model.hpp"
 #include "luminary/layer/print/Print.hpp"
+#include "luminary/calibration/Calibration.hpp"
+#include "luminary/core/diagnostics/DebugCounters.hpp"
+#include "luminary/core/diagnostics/DebugOutput.hpp"
 #include "admesh/stl.h"
 #include "luminary/config/model/Config.hpp"
+#include "luminary/config/filament_overrides/HighFlowOverrides.hpp"
 #include "luminary/model/custom_gcode/CustomGCode.hpp"
 #include "luminary/geometry/transform/Geometry.hpp"
 #include "luminary/core/ObjectID.hpp"
@@ -30,6 +34,7 @@
 #include "luminary/layer/print/PrintBase.hpp"
 #include "luminary/config/catalog/PrintConfig.hpp"
 #include "luminary/model/slicing/Slicing.hpp"
+#include "luminary/supports/backend/SupportCommon.hpp"
 #include "luminary/mesh/paint/TriangleSelector.hpp"
 #include "luminary/core/Prelude.hpp"
 #include "luminary/macro/custom_parameters/CustomParametersHandling.hpp"
@@ -220,12 +225,29 @@ static bool layer_height_ranges_equal(const t_layer_config_ranges &lr1, const t_
     {
         const auto &kvp2 = *it2++;
         if (std::abs(kvp1.first.first - kvp2.first.first) > EPSILON ||
-            std::abs(kvp1.first.second - kvp2.first.second) > EPSILON ||
-            (check_layer_height && std::abs(kvp1.second.option("layer_height")->getFloat() -
-                                            kvp2.second.option("layer_height")->getFloat()) > EPSILON))
+            std::abs(kvp1.first.second - kvp2.first.second) > EPSILON)
             return false;
+        if (check_layer_height)
+        {
+            // A range may lack the layer_height key: it differs in height from a range that holds the key, and two
+            // ranges without it are equal in height.
+            const ConfigOption *height1 = kvp1.second.option("layer_height");
+            const ConfigOption *height2 = kvp2.second.option("layer_height");
+            if ((height1 == nullptr) != (height2 == nullptr) ||
+                (height1 != nullptr && std::abs(height1->getFloat() - height2->getFloat()) > EPSILON))
+                return false;
+        }
     }
     return true;
+}
+
+// Whether two object configurations differ in holding a seam gap key. The seam gap's precedence asks whether the
+// object holds the key, so a key given or removed at the project's value changes the G-code while no value of the
+// print object's configuration changes.
+static bool seam_gap_keys_held_differ(const ModelConfig &old_config, const ModelConfig &new_config)
+{
+    return old_config.has("seam_gap_distance") != new_config.has("seam_gap_distance") ||
+           old_config.has("external_seam_gap_distance") != new_config.has("external_seam_gap_distance");
 }
 
 // Returns true if va == vb when all CustomGCode items that are not the specified type (not_ignore_type) are ignored.
@@ -1308,9 +1330,26 @@ Print::ApplyStatus Print::apply_once(const Model &model, DynamicPrintConfig new_
     new_full_config.option("physical_printer_settings_id", true);
     new_full_config.normalize_fdm();
 
+    // The engine's config: on an extruder whose installed nozzle is high flow, the filament's
+    // high-flow values replace their standard twins. The full config keeps the profile's values, so
+    // the G-code trailer, a saved project and the object and region defaults never carry them.
+    DynamicPrintConfig engine_config = new_full_config;
+    resolve_high_flow_overrides_into(engine_config);
+
     // Find modified keys of the various configs. Resolve overrides extruder retract values by filament profiles.
     DynamicPrintConfig filament_overrides;
-    t_config_option_keys print_diff = print_config_diffs(m_config, new_full_config, filament_overrides);
+    t_config_option_keys print_diff = print_config_diffs(m_config, engine_config, filament_overrides);
+    // The placeholder parser layers filament_overrides over the full config, so custom G-code sees the
+    // resolved values as it sees the resolved retraction
+    for (const char *key : {"filament_max_volumetric_flow", "filament_max_volumetric_speed", "filament_max_print_speed",
+                            "filament_infill_max_speed", "filament_infill_max_crossing_speed",
+                            "filament_enable_pressure_advance", "filament_pressure_advance"})
+    {
+        const ConfigOption *resolved = engine_config.option(key);
+        const ConfigOption *standard = new_full_config.option(key);
+        if (resolved != nullptr && standard != nullptr && *resolved != *standard)
+            filament_overrides.set_key_value(key, resolved->clone());
+    }
     t_config_option_keys full_config_diff = full_print_config_diffs(m_full_print_config, new_full_config);
     // If just a physical printer was changed, but printer preset is the same, then there is no need to apply whole print
     // Fix for object modifier issue
@@ -1348,6 +1387,10 @@ Print::ApplyStatus Print::apply_once(const Model &model, DynamicPrintConfig new_
     if (!full_config_diff.empty())
     {
         update_apply_status(this->invalidate_step(psGCodeExport));
+        // The skirt's loop count depends on the project's Flow ratio, which changes no region when every
+        // object has its own, so the skirt is regenerated here before the region defaults are written.
+        if (std::find(region_diff.begin(), region_diff.end(), "print_flow_ratio") != region_diff.end())
+            update_apply_status(this->invalidate_step(psSkirtBrim));
         m_placeholder_parser.clear_config();
         // Set the profile aliases for the PrintBase::output_filename()
         m_placeholder_parser.set("print_preset", new_full_config.option("print_settings_id")->clone());
@@ -1358,7 +1401,7 @@ Print::ApplyStatus Print::apply_once(const Model &model, DynamicPrintConfig new_
         // We want the filament overrides to be applied over their respective extruder parameters by the PlaceholderParser.
         m_placeholder_parser.apply_config(filament_overrides);
         // It is also safe to change m_config now after this->invalidate_state_by_config_options() call.
-        m_config.apply_only(new_full_config, print_diff, true);
+        m_config.apply_only(engine_config, print_diff, true);
 
         try
         {
@@ -1397,6 +1440,25 @@ Print::ApplyStatus Print::apply_once(const Model &model, DynamicPrintConfig new_
     m_placeholder_parser.set("wipe_tower_y", model.wipe_tower().position.y());
     m_placeholder_parser.set("wipe_tower_rotation_angle", model.wipe_tower().rotation);
 
+    // The calibration test this print carries. One that differs in what the print compares or in its object ids
+    // stops a running slice in whatever step it is, invalidates the export, and only then replaces the member, so
+    // no thread is left reading the one released. An equal one changes nothing and keeps the pointer.
+    {
+        const CalibrationPtr carried = calibration_for_print(model);
+        const CalibrationPtr &held = m_model.calibration();
+        if (carried != nullptr || held != nullptr)
+        {
+            const bool equal = carried != nullptr && held != nullptr && carried->equal_for_print(*held) &&
+                               carried->object_ids() == held->object_ids();
+            if (!equal)
+            {
+                this->call_cancel_callback();
+                update_apply_status(this->invalidate_step(psGCodeExport));
+                m_model.set_calibration(carried);
+            }
+        }
+    }
+
     ModelObjectStatusDB model_object_status_db;
 
     // 1) Synchronize model objects.
@@ -1415,7 +1477,10 @@ Print::ApplyStatus Print::apply_once(const Model &model, DynamicPrintConfig new_
         }
         m_objects.clear();
         print_regions_reshuffled = true;
+        // The copy brings the model's own calibration test; the print keeps the one the comparison above left
+        CalibrationPtr kept = m_model.calibration();
         m_model.assign_copy(model);
+        m_model.set_calibration(std::move(kept));
         for (const ModelObject *model_object : m_model.objects)
             model_object_status_db.add(*model_object, ModelObjectStatus::New);
     }
@@ -1652,7 +1717,11 @@ Print::ApplyStatus Print::apply_once(const Model &model, DynamicPrintConfig new_
             // Synchronize Object's config.
             bool object_config_changed = !model_object.config.timestamp_matches(model_object_new.config);
             if (object_config_changed)
+            {
+                if (seam_gap_keys_held_differ(model_object.config, model_object_new.config))
+                    update_apply_status(this->invalidate_step(psGCodeExport));
                 model_object.config.assign_config(model_object_new.config);
+            }
             if (!object_diff.empty() || object_config_changed || num_extruders_changed)
             {
                 PrintObjectConfig new_config = PrintObject::object_config_from_model_object(m_default_object_config,
@@ -1660,7 +1729,9 @@ Print::ApplyStatus Print::apply_once(const Model &model, DynamicPrintConfig new_
                                                                                             num_extruders);
                 for (const PrintObjectStatus &print_object_status : print_object_status_db.get_range(model_object))
                 {
-                    t_config_option_keys diff = print_object_status.print_object->config().diff(new_config);
+                    // The object's support step may be running and have written over two of its settings.
+                    t_config_option_keys diff = FFFSupport::object_config_diff(*print_object_status.print_object,
+                                                                               new_config);
                     if (!diff.empty())
                     {
                         update_apply_status(print_object_status.print_object->invalidate_state_by_config_options(
@@ -2022,6 +2093,21 @@ Print::ApplyStatus Print::apply_once(const Model &model, DynamicPrintConfig new_
     return static_cast<ApplyStatus>(apply_status);
 }
 
+// The most passes one apply runs to settle the shrinkage compensation: the first, the one that corrects it, and a
+// last one should that not have settled it.
+static constexpr int APPLY_SHRINKAGE_MAX_PASSES = 3;
+
+// True when some filament compensates shrinkage in X, Y or Z.
+static bool any_shrinkage_compensation(const DynamicPrintConfig &config)
+{
+    for (const char *key : {"filament_shrinkage_compensation_x", "filament_shrinkage_compensation_y",
+                            "filament_shrinkage_compensation_z"})
+        if (const auto *option = config.option<ConfigOptionPercents>(key); option != nullptr)
+            if (std::any_of(option->values.begin(), option->values.end(), [](double value) { return value != 0.; }))
+                return true;
+    return false;
+}
+
 Print::ApplyStatus Print::apply(const Model &model, DynamicPrintConfig new_full_config,
                                 std::vector<std::string> *warnings)
 {
@@ -2029,21 +2115,36 @@ Print::ApplyStatus Print::apply(const Model &model, DynamicPrintConfig new_full_
     // answering for it while other plates are applied
     m_model.pin_to_active_bed();
 
-    // With no print objects yet (the first apply of a print), the shrinkage compensation is
-    // read as none, and the transformations built from it would be replaced on the next apply
-    // by compensated ones: the first slice would print uncompensated and every later apply
-    // would re-slice from the mesh. Apply once more with the same inputs, after the first
-    // pass has released its bookkeeping, so the objects carry the compensation their
-    // extruders call for from the start.
-    const bool may_reapply = m_objects.empty();
+    // The print that carries a calibration test slices with the test's print overrides: every pass below, the
+    // comparison with the last configuration and the G-code read the configuration with them
+    if (const CalibrationPtr carried = calibration_for_print(model); carried != nullptr)
+        apply_calibration_print_overrides(new_full_config, *carried);
+
+    // A pass builds each object's transformation with the compensation of the print objects it finds, which may be
+    // gone or about to change extruders, so the print can report another one once the pass is done. Apply again
+    // until the two agree, so every object carries the compensation the print reports. With every compensation at
+    // 0 the factor is 1 whatever the objects are: one pass, and no copy of the configuration is kept.
+    const bool may_reapply = any_shrinkage_compensation(new_full_config);
     Vec3d shrinkage_applied;
     ApplyStatus status = this->apply_once(model,
                                           may_reapply ? DynamicPrintConfig(new_full_config)
                                                       : std::move(new_full_config),
                                           warnings, shrinkage_applied);
-    if (may_reapply && shrinkage_applied != this->shrinkage_compensation())
+    for (int pass = 1; may_reapply && shrinkage_applied != this->shrinkage_compensation(); ++pass)
     {
-        const ApplyStatus again = this->apply_once(model, std::move(new_full_config), warnings, shrinkage_applied);
+        if (pass == APPLY_SHRINKAGE_MAX_PASSES)
+        {
+            DBG_COUNT_LOAD("APPLY_SHRINKAGE_UNSETTLED");
+            const Vec3d reported = this->shrinkage_compensation();
+            dbg_log(DBG_ALL, 0., "APPLY",
+                    "shrinkage_unsettled passes=%d applied=%.9g,%.9g,%.9g reported=%.9g,%.9g,%.9g", pass,
+                    shrinkage_applied.x(), shrinkage_applied.y(), shrinkage_applied.z(), reported.x(), reported.y(),
+                    reported.z());
+            break;
+        }
+        DBG_COUNT_LOAD("APPLY_SHRINKAGE_REAPPLIED");
+        const ApplyStatus again = this->apply_once(model, DynamicPrintConfig(new_full_config), warnings,
+                                                   shrinkage_applied);
         status = std::max(status, again);
     }
     return status;

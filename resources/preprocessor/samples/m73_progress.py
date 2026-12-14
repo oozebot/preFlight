@@ -1,3 +1,7 @@
+#/|/ Copyright (c) preFlight 2025+ oozeBot, LLC
+#/|/
+#/|/ Released under AGPLv3 or higher
+#/|/
 """M73 progress code insertion - as a pre-processor script.
 
 This is functionally equivalent to what preFlight does natively

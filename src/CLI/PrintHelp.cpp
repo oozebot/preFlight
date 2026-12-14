@@ -46,8 +46,8 @@ static void print_help(
         return wrapped.str();
     };
 
-    // List of opt_keys that should be hidden from the CLI help.
-    const std::vector<std::string> silent_options = {"webdev", "single_instance_on_url"};
+    // List of opt_keys that should be hidden from the CLI help. A test hook's action is never listed.
+    const std::vector<std::string> silent_options = {"webdev", "single_instance_on_url", "import_orca_bundle"};
 
     // get the unique categories
     std::set<std::string> categories;

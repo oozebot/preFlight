@@ -22,5 +22,9 @@ extern void enforce_thread_count(std::size_t count);
 // The parallelism a parallel loop gets: the arena's concurrency, bounded by the active cap or, before the first
 // slice enforces a configured cap, by that cap
 extern std::size_t tbb_parallelism();
+// Registers every TBB worker that enters the main thread's arena with the crash report from now on. It is called on
+// the main thread once the start's thread settings are applied, because the arena it creates keeps the concurrency it
+// starts with. A call on another thread, or a second call, does nothing. Defined in Thread.cpp.
+extern void register_main_thread_pool();
 
 } // namespace Luminary

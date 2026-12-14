@@ -24,9 +24,14 @@
 #include <cstddef>
 #include <cstdlib>
 #include <algorithm>
+#include <array>
+#include <charconv>
 #include <chrono>
 #include <nanosvgrast.h>
 #include <numeric>
+#include <map>
+#include <optional>
+#include <set>
 #include <vector>
 #include <string>
 #include <regex>
@@ -56,8 +61,12 @@
 #include <wx/wupdlock.h>
 #include <wx/numdlg.h>
 #include <wx/debug.h>
+// The calibration's plate is not rebuilt while a mouse button is held on the 3D view
+#include <wx/utils.h>
 #include <wx/busyinfo.h>
 #include <wx/stdpaths.h>
+// A calibration run's record carries its time in UTC
+#include <wx/datetime.h>
 #if wxUSE_SECRETSTORE
 #include <wx/secretstore.h>
 #endif
@@ -74,20 +83,44 @@
 #include "luminary/model/scene/Model.hpp"
 #include "luminary/layer/print/Print.hpp"
 #include "luminary/config/catalog/PrintConfig.hpp"
+#include "luminary/config/nozzles/Nozzles.hpp"
 #include "luminary/core/Raii.hpp"
 #include "luminary/platform/files/FileIO.hpp"
 #include "luminary/platform/paths/Paths.hpp"
 #include "luminary/platform/process/Memory.hpp"
+// The crash report: the taint gates, the user-action breadcrumbs and the recovery copy
+#include "luminary/platform/crash/CrashReport.hpp"
 #include "luminary/presets/bundle/PresetBundle.hpp"
 #include "luminary/io/zip/miniz_extension.hpp"
 #include "luminary/model/edit/ModelProcessing.hpp"
 #include "luminary/format/reader/FileReader.hpp"
 #include "luminary/model/beds/MultipleBeds.hpp"
+// The plate of a calibration test: its typed values, field states, notice and seal
+#include "luminary/calibration/CalibrationPlate.hpp"
+// The calibration window's rows, the test's list of runs, the way in of a calibration file, and a file's name cleaned
+// as a displayed string is
+#include "luminary/calibration/CalibrationRows.hpp"
+#include "luminary/calibration/CalibrationRuns.hpp"
+#include "luminary/calibration/CalibrationWindowModel.hpp"
+#include "luminary/calibration/CalibrationJson.hpp"
+// Where a link of the calibration window lands: a setting's tab page
+#include "luminary/layer/settings_spec/SettingsSpec.hpp"
+#ifdef PREFLIGHT_TEST_HOOKS
+// The calibration test hook's stand-ins read their variables as UTF-8; its probe escapes its texts as JSON and writes
+// its numbers in the C locale
+#include <cmath>
+#include <iomanip>
+#include <locale>
+#include <sstream>
+#include <boost/nowide/cstdlib.hpp>
+#include "luminary/platform/instance/InstanceMessage.hpp"
+#endif
 
 // For stl export
 #include "luminary/gizmo/csg/ModelToCSGMesh.hpp"
 #include "luminary/gizmo/csg/PerformCSGMeshBooleans.hpp"
 
+#include "BedTypesDialog.hpp"
 #include "GUI.hpp"
 #include "GUI_App.hpp"
 #include "GuiBudget.hpp"
@@ -106,8 +139,15 @@
 #include "GUI_Preview.hpp"
 #include "3DBed.hpp"
 #include "Camera.hpp"
+#include "CameraUtils.hpp"
 #include "Mouse3DController.hpp"
 #include "Tab.hpp"
+// The six surfaces merge the fields a calibration test takes over
+#include "CalibrationFields.hpp"
+// The calibration window the plater owns and draws on the canvas that is shown; its field ended when the keyboard
+// leaves the canvas
+#include "CalibrationWindow.hpp"
+#include "ImGuiPureWrap.hpp"
 #include "Jobs/ArrangeJob2.hpp"
 
 #include "Jobs/SeqArrangeJob.hpp"
@@ -128,6 +168,7 @@
 #include "InstanceCheck.hpp"
 #include "NotificationManager.hpp"
 #include "NotesDialog.hpp"
+#include "NozzlesDialog.hpp"
 #include "PresetComboBoxes.hpp"
 #include "MsgDialog.hpp"
 #include "Sidebar.hpp"
@@ -161,8 +202,10 @@
 #include "luminary/model/custom_gcode/CustomGCode.hpp"
 #include "luminary/platform/host/Platform.hpp"
 #include "luminary/gcode/interpret/GCodeObject.hpp"
+#include "luminary/pipeline/validation/SeamGapWarning.hpp"
 
 #include "Widgets/CheckBox.hpp"
+#include "Widgets/RedrawLock.hpp"
 
 #include <glad/gl.h>
 
@@ -343,6 +386,222 @@ struct Plater::priv
 
     std::string label_btn_export;
     std::string label_btn_send;
+#ifdef PREFLIGHT_TEST_HOOKS
+    // The label each action button was last given, by ActionButtonType, for the calibration probe: the sidebar
+    // builds none of these buttons, so no control holds it
+    std::array<std::string, 4> action_labels;
+#endif
+    // Gives a sidebar action button its label
+    void set_action_label(ActionButtonType type, const wxString &label)
+    {
+        sidebar->set_btn_label(type, label);
+#ifdef PREFLIGHT_TEST_HOOKS
+        if (const size_t index = size_t(type); index < action_labels.size())
+            action_labels[index] = into_u8(label);
+#endif
+    }
+
+    // ---- the plate of a calibration test
+    // A commit made while the plate could not be rebuilt, the latest one, kept for the first update that can
+    std::optional<Luminary::CalibrationCommitted> calibration_held_commit;
+    // The calibration window's field in edit, and its text as typed
+    std::optional<std::pair<std::string, std::string>> calibration_pending_edit;
+    // What the lock forbids changing on the test's objects, as taken after the last build or accepted change
+    std::vector<std::string> calibration_seal;
+    // Why the open test cannot slice, as of the last update
+    std::vector<Luminary::CalibrationNoticeLine> calibration_notice_now;
+    // The test's error notifications as they were last raised, one for each issue of the notice
+    std::vector<Luminary::CalibrationErrorLine> calibration_errors_now;
+    // A guard of the resolver or of the builder rose in the last resolve of the test
+    bool calibration_guard_rose{false};
+    // An arrange or fill plate job was pushed and the UI job worker has not been found idle since
+    mutable bool calibration_arrange_running{false};
+    // A stretch of held updates is open, and whether it was counted
+    bool calibration_held_stretch{false};
+    bool calibration_held_stretch_counted{false};
+    // The model's calibration became another object in this update: the six surfaces merge again at its end
+    bool calibration_fields_owed{false};
+    // The X and Y each instance of the test last stood at with the lock's leave, by the instance's id
+    std::map<ObjectID, Vec2d> calibration_kept_places;
+    // The path the plater's path test refused last
+    std::string calibration_target_path;
+    // The reason PRINT_STATUS_KEPT_INVALID last rose with: cancelled or invalidated
+    std::string kept_invalid_reason;
+    // The reasons of the last refusal, hold, gate's no and breach, as the counters' lines give them
+    std::string calibration_lock_site;
+    std::string calibration_held_reason;
+    std::string calibration_gate_reason;
+    std::string calibration_breach_reason;
+#ifdef PREFLIGHT_TEST_HOOKS
+    // The test hook's stand-in for a drag of the 3D view
+    bool calibration_test_drag{false};
+#endif
+
+    // The clause of calibration_can_rebuild that holds the plate now: drag, button, job or snapshot; null when none
+    const char *calibration_hold_clause() const;
+    // A held update counted, at the first of a stretch that a clause other than snapshot holds
+    void note_calibration_held_update(const char *clause);
+    // The head of an update with a calibration open, after the configuration is built and before the print is applied:
+    // a held commit taken, a breach of the lock undone, the test resolved and built, the plate shown
+    void update_calibration_plate(const DynamicPrintConfig &full_config);
+    // The plate shown as the model holds it after a build or a breach: the object list filled again, the scene
+    // reloaded, the selection put back by each object's place and the seal taken
+    void show_calibration_plate(const std::set<unsigned int> &selected);
+    void take_calibration_seal();
+    // True where the plate still holds what its last seal holds
+    bool calibration_seal_whole() const;
+    // Undo and redo reset to one project separator of the plate as it is, named by the test's title
+    void reset_calibration_undo();
+    // The notice of the first bed's print as last applied; first_bed_error is what that print's validation returned
+    void make_calibration_notice(const std::string &first_bed_error);
+    // At either end of an update: the notice made, and the six surfaces merged again where the head found them owed
+    void finish_calibration_update(const std::string &first_bed_error);
+    // The test's error notifications brought in line with the notice: a line no longer given closes, a new line is
+    // raised, and a line that stays is left as it stands. With no test open every one closes.
+    void show_calibration_errors();
+    // A click on an error notification's link, queued from the click: the pending edit committed where the plate can be
+    // rebuilt, then the jump to the setting of the kept line with that text
+    void open_calibration_error_link(const std::string &text);
+    // An action refused because the plate cannot be rebuilt now, counted with the clause that holds it
+    void note_calibration_action_held(const char *action, const char *clause);
+    // The places of the test's instances kept as they now are
+    void keep_calibration_places();
+    // Arrange with a test open: each of the test's objects is put back at the place the builder gives it, its Z kept,
+    // as one step of undo. No arranger runs. A press that can move nothing is counted.
+    void arrange_calibration();
+    // A calibration uses the first bed. Where an instance of the test that moved now stands on another bed, every
+    // instance of the test is put back where it last stood and true is returned; otherwise the places are kept as they
+    // now are. Either way the first bed is left active.
+    // An instance counts as moved when its X or Y differs from the place kept for it. The kept places are the ones
+    // from before the move, because only a build, an accepted move, an undo and Arrange write them, and none of them
+    // runs between a move and this test. An instance with no kept place counts as moved and cannot be put back;
+    // nothing makes such an instance.
+    bool calibration_off_first_bed();
+    // The member emptied with everything the plater kept of the test; true when a test was open
+    bool end_calibration();
+
+    // ---- the calibration window and the way in
+    // The window of the open test, drawn on the canvas that is shown
+    CalibrationWindow calibration_window;
+    // Changes whenever the window's rows must be built again
+    uint64_t calibration_rows_changes{0};
+    // While an open runs the window is sent nothing: the open sends TestOpened once the rows are whole
+    bool calibration_window_quiet{false};
+    // What the last Restore left out, and the run it was of
+    std::vector<Luminary::CalibrationLeftOut> calibration_not_restored;
+    uint64_t calibration_restored_run{0};
+    // What was entered into each run's field while the test is open, by the run's number; never written to a file
+    std::vector<std::pair<uint64_t, std::string>> calibration_measured;
+    // The open test's list of runs, read once a test; the test and the word the last note of an unread list was for
+    std::optional<std::vector<Luminary::CalibrationRun>> calibration_runs_read;
+    std::string calibration_unread_noted_test;
+    std::string calibration_unread_noted_word;
+    // The runs the Runs list last showed for the open test, which it keeps showing while another preFlight holds the
+    // list; the test a wait for that lock is for, when its first attempt was refused, and whether it has been noted
+    std::vector<Luminary::CalibrationRun> calibration_runs_last;
+    std::string calibration_runs_wait_test;
+    std::optional<std::chrono::steady_clock::time_point> calibration_runs_wait_began;
+    bool calibration_runs_wait_noted{false};
+    // Tries the list again every 100 ms while another preFlight holds its lock. Its own owner, as the open's timer is.
+    wxTimer calibration_runs_timer;
+    // The number the plater last took for the open test, and the default output name it last made for it
+    uint64_t calibration_run_taken{0};
+    std::string calibration_default_name;
+    // Empty until a run's number could not be stamped into a finished text, then the last word: line or digits
+    std::string calibration_stamp_reason;
+    // The text of the last note of the calibration window pushed; empty until one is
+    std::string calibration_note_text;
+    // What the build plate breadcrumb on screen says: the printer, the plate a file installed on it and that plate's
+    // Z offset as the build plates editor writes it. Empty while no breadcrumb was raised since the last close.
+    struct BedTypeNotice
+    {
+        std::string printer;
+        std::string plate;
+        std::string offset;
+    };
+    std::optional<BedTypeNotice> bed_type_notice;
+    // What the Build plate row shows now: the selected printer, the plate its edited copy installs and its offset
+    BedTypeNotice bed_type_shown() const;
+    // Closes the breadcrumb and forgets what it said. One still on screen is closed with a trace line that holds what
+    // the row shows; one the user closed writes nothing.
+    void close_bed_type_notice();
+    // True while Restore commits, so that its own commit keeps what it left out
+    bool calibration_restoring{false};
+    // An open that waits until the plate can be rebuilt keeps the latest test's id and the number of its object,
+    // whether its project's questions were asked, and the project's dirty state and objects when the wait began
+    std::optional<std::string> calibration_waiting_id;
+    int calibration_waiting_object{1};
+    bool calibration_waiting_asked{false};
+    bool calibration_waiting_dirty{false};
+    std::vector<ObjectID> calibration_waiting_objects;
+    // Asks again every 100 ms. Its own owner: the plater's handler takes every timer event the plater owns.
+    wxTimer calibration_open_timer;
+    // What the last jump to a link asked for, and shown, none, cancelled or why it did not jump
+    std::string calibration_jump_key;
+    std::string calibration_jump_tab;
+    std::string calibration_jump_page;
+    std::string calibration_jump_field;
+#ifdef PREFLIGHT_TEST_HOOKS
+    // The commits that changed a value
+    uint64_t calibration_test_commits{0};
+    // Each notice of a filament above its extruder's maximum the last validation pushed: its text, a line feed and
+    // its link's text. Written by the validation's const handler.
+    mutable std::vector<std::string> temperature_note_texts;
+#endif
+
+    // The canvas that is shown drawn again, with the window on it
+    void redraw_calibration_window();
+    // The keyboard left one of the two canvases: the window's pending edit is taken by a call queued on the plater, as
+    // a sidebar field commits when the keyboard leaves it
+    void on_canvas_kill_focus(wxFocusEvent &evt);
+    // That call; canvas is the window the keyboard left. A pending edit left pending is counted with why.
+    void take_calibration_edit_after_focus_loss(const wxWindow *canvas);
+    // The plater's tab selected, as a drop selects it, where the tab bar shows another than Prepare or the Preview: no
+    // canvas is drawn on a Settings tab, so nothing there shows the window
+    void show_calibration_plater_tab();
+    // One event of the plater's own sent to the window
+    void send_calibration_window(Luminary::CalibrationWindowEventKind kind);
+    // The window's rows built again at its next frame
+    void raise_calibration_rows();
+    // The pending edit committed where the window did not ask it to: Slice, a change of view and the gate of the exits
+    bool take_calibration_pending_edit();
+    // A note of the calibration window pushed and its text kept as the last one; every such note is pushed here
+    void push_calibration_note(const std::string &text);
+    // The open test's runs as its list was read, once a test; a list that cannot be read is said in one note
+    const std::vector<Luminary::CalibrationRun> &calibration_test_runs();
+    // One attempt to read the open test's list that never waits for its lock. True when the list was read or failed
+    // for another cause; false while another preFlight holds the lock, with the timer then trying again.
+    bool read_calibration_runs();
+    // The timer's tick: one more attempt, and the window's rows raised and drawn again only once there is a result
+    void retry_calibration_runs();
+    // Ends a wait for the list's lock and stops the timer
+    void end_calibration_runs_wait();
+    // The note of a list that could not be read, once for a test and a word
+    void note_calibration_runs_unread(const std::string &test, const std::string &why);
+    // The finished text every exit writes; null where no slice has made one
+    GCodeObject *finished_gcode_text();
+    // With a test open, the finished text's run number: the one it holds, else one taken for the test and written into
+    // it. Where none can be, the text keeps ten zeros, one note says why and the miss is counted.
+    void stamp_calibration_run();
+    // A run that was not stamped or not recorded, counted with its word and said in one note
+    void note_calibration_stamp_missed(const char *reason);
+    void note_calibration_run_not_recorded(const std::string &why);
+    // The open test's default output name: the run's suffix where the finished text holds a number, a folder other
+    // than the one the menu lists, and kept for the probe. Unchanged with no test open.
+    fs::path calibration_default_output(const fs::path &path);
+    // The folder offered for an export: the documents folder in the place of the one the menu lists
+    std::string calibration_offered_folder(const std::string &folder) const;
+    // The record of the first bed's print under the number the text holds, with the name it was written or sent under;
+    // nothing where no test is open or the text holds ten zeros
+    std::optional<Luminary::CalibrationRun> make_calibration_run(std::string_view text, const std::string &file_name);
+    // The run added to its test's list; done or failed, the list is read again and the rows built again
+    void append_calibration_run(const Luminary::CalibrationRun &run);
+    // The objects of the plate by their ids, for a wait's test of the project
+    std::vector<ObjectID> calibration_plate_objects() const;
+    // An open begins to wait, a waiting open is dropped, and the timer runs it once the plate can be rebuilt
+    void wait_calibration_open(const std::string &id, int object, bool asked, const char *clause);
+    void drop_calibration_open(const char *reason);
+    void run_waiting_calibration_open();
 
     bool show_render_statistic_dialog{false};
 
@@ -456,13 +715,6 @@ struct Plater::priv
             view3D->get_canvas3d()->show_labels(show);
     }
 
-    bool is_legend_shown() const { return (current_panel == preview) && preview->get_canvas3d()->is_legend_shown(); }
-    void show_legend(bool show)
-    {
-        if (current_panel == preview)
-            preview->get_canvas3d()->show_legend(show);
-    }
-
     // In the Preview with sidebar processing on, "collapsed" means the legend owns the corner.
     bool is_sidebar_collapsed() const
     {
@@ -472,6 +724,8 @@ struct Plater::priv
     // Show or hide the sidebar floating over the current panel: in the Preview the persisted choice picks it
     // or the legend, in Prepare it shows unless collapsed.
     void apply_sidebar();
+    // Whether the sidebar shows over the current panel, as apply_sidebar() decides
+    bool sidebar_wanted() const;
     // Size and raise the sidebar floating over the current panel's canvas.
     void place_sidebar();
     // The floating sidebar follows its panel's size by hand.
@@ -504,8 +758,11 @@ struct Plater::priv
     void update_main_toolbar_tooltips();
     bool get_config_bool(const std::string &key) const;
 
+    // project_loaded, when given, is set to whether a file of the call was loaded as a project: its settings were
+    // applied as a project's, after the answers the load asked for, its load ran to the end and no object of it was
+    // removed, whether or not it holds one.
     std::vector<size_t> load_files(const std::vector<fs::path> &input_files, bool load_model, bool load_config,
-                                   bool used_inches = false);
+                                   bool used_inches = false, bool *project_loaded = nullptr);
     std::vector<size_t> load_model_objects(const ModelObjectPtrs &model_objects, bool allow_negative_z = false,
                                            bool call_selection_changed = true);
 
@@ -558,6 +815,8 @@ struct Plater::priv
     void allow_snapshots() { m_prevent_snapshots--; }
 
     void process_validation_warning(const std::vector<std::string> &warning) const;
+    // Closes the notices of the typed validation warnings, which the next valid update pushes again
+    void close_typed_validation_warnings() const;
 
     // Sidebar processing: while the Preview is up, the sidebar is available there and its edits re-slice
     // in place. Prepare stays quiet until the user presses Slice.
@@ -567,6 +826,10 @@ struct Plater::priv
     // does. The plater's own shown flag is what the Settings pages clear; the key is what apply_sidebar reads.
     bool background_processing_enabled() const
     {
+        // With a calibration open an edit re-slices in place in the Preview whether the sidebar or the legend is up,
+        // and an edit made from a Settings page over the Preview too
+        if (model.calibration() != nullptr)
+            return sidebar_processing_active();
         return sidebar_processing_active() && q->IsShown() && get_config_bool("preview_sidebar");
     }
     void update_print_volume_state();
@@ -587,7 +850,11 @@ struct Plater::priv
         UPDATE_BACKGROUND_PROCESS_FORCE_RESTART = 8,
         // Restart for G-code export or upload.
         UPDATE_BACKGROUND_PROCESS_FORCE_EXPORT = 16,
+        // With a calibration open the plate could not be rebuilt: nothing was applied, and the update comes again
+        UPDATE_BACKGROUND_PROCESS_HELD = 32,
     };
+    // The configuration an update applies: the presets as they are, with the application's own keys
+    DynamicPrintConfig background_full_config() const;
     // returns bit mask of UpdateBackgroundProcessReturnState
     unsigned int update_background_process(bool force_validation = false, bool postpone_error_messages = false);
     // Restart background processing thread based on a bitmask of UpdateBackgroundProcessReturnState.
@@ -640,6 +907,11 @@ struct Plater::priv
     const GLVolume *preview_shell_at(const Vec2d &logical_pos);
     // A click on an object in the Preview selects it as a click in Prepare does; Shift adds or removes.
     void on_preview_left_click(RBtnEvent &);
+    // A Shift drag over the Preview selects the objects in the rectangle as in Prepare (Ctrl keeps the current
+    // selection), an Alt drag removes them. The corners are in logical canvas pixels.
+    void on_preview_rectangle_select(const Vec2d &corner_min, const Vec2d &corner_max, bool deselect);
+    // The selection changed from the Preview: the object list, the sidebar and the Preview follow it.
+    void preview_selection_changed();
     // Add the "Export G-code" entry (direct save, or a destination submenu mirroring
     // the slice-button dropdown) to a right-click menu. No-op unless there is sliced G-code.
     // `prepend` inserts at the top of the menu instead of appending.
@@ -689,9 +961,15 @@ struct Plater::priv
     // returns the path to project file with the given extension (none if extension == wxEmptyString)
     // extension should contain the leading dot, i.e.: ".3mf"
     wxString get_project_filename(const wxString &extension = wxEmptyString) const;
-    void set_project_filename(const wxString &filename);
+    // A recovery copy opened after a crash is named without a recent-projects entry
+    void set_project_filename(const wxString &filename, bool add_to_recent = true);
     // Call after plater and Canvas#D is initialized
     void init_notification_manager();
+
+    // The open project is a recovery copy no Save As has replaced yet, and the project it was made from
+    // (empty when that project was never saved)
+    bool recovery_copy_open{false};
+    wxString recovery_original;
 
     // Caching last value of show_action_buttons parameter for show_action_buttons(), so that a callback which does not know this state will not override it.
     mutable bool ready_to_slice = {false};
@@ -769,7 +1047,75 @@ static bool preview_prepare_disabled()
     }();
     return disabled;
 }
+
+// PREFLIGHT_CAL_EXPORT=<file> answers the plater's save dialogs, the G-code one and the one of the other exports, with
+// that path, as a user who picked it would: a script cannot answer a system file dialog. Empty when it is not set.
+static wxString calibration_test_export_path()
+{
+    const char *env = boost::nowide::getenv("PREFLIGHT_CAL_EXPORT");
+    return env != nullptr ? from_u8(env) : wxString();
+}
+
+// PREFLIGHT_CAL_NO_STORE=1: Send asks the system's password store nothing and goes on as if it held no password
+static bool calibration_test_no_password_store()
+{
+    const char *env = boost::nowide::getenv("PREFLIGHT_CAL_NO_STORE");
+    return env != nullptr && std::string(env) == "1";
+}
 #endif // PREFLIGHT_TEST_HOOKS
+
+// The value of a registered counter; 0 for a name the registry does not hold, whose site has not fired yet
+static uint64_t registered_counter(const char *name)
+{
+    for (const auto &[row, value] : DbgCounters::inst().values())
+        if (row == name)
+            return value;
+    return 0;
+}
+
+// The folder of the calibration tests' lists of runs, under the data directory
+static fs::path calibration_runs_folder()
+{
+    return fs::path(data_dir()) / "calibration_runs";
+}
+
+// A modal dialog is shown, or the main frame is disabled under one
+static bool calibration_modal_shown(const MainFrame *frame)
+{
+    if (frame == nullptr || !frame->IsEnabled())
+        return true;
+    for (const wxWindow *window : wxTopLevelWindows)
+        if (const auto *dialog = dynamic_cast<const wxDialog *>(window); dialog != nullptr && dialog->IsModal())
+            return true;
+    return false;
+}
+
+// Cleans a file's name the way a menu label is cleaned and replaces each '<' and '>' with '_', for a box about a
+// calibration test, since the box reads its text as markup
+static std::string calibration_box_name(const std::string &file_name)
+{
+    std::string name = Luminary::CalibrationJson::clean(file_name, Luminary::CalibrationJson::CAP_LABEL);
+    std::replace_if(name.begin(), name.end(), [](char c) { return c == '<' || c == '>'; }, '_');
+    return name;
+}
+
+// A calibration file that reaches the plate any way but through the Calibration menu is refused. One box shows the
+// file's name and says to open the test from the menu, and the refusal is counted with the site that refused it. The
+// reader is not run.
+static void show_calibration_as_plain_input(wxWindow *parent, const fs::path &file, const char *site)
+{
+    const bool fault = crash::tainted();
+    DBG_COUNT_LOAD("CAL_PLAIN_INPUT_REFUSED");
+    dbg_log(DBG_ALL, 0., "CALLOCK", fault ? "PLAIN_INPUT_REFUSED site=%s fault=yes" : "PLAIN_INPUT_REFUSED site=%s",
+            site);
+    // While a fault is being recovered the recovery owns the screen: the refusal is counted and no box is shown
+    if (fault)
+        return;
+    // TRN: %1% is the name of a file.
+    show_error(parent, format(_u8L("\"%1%\" is a calibration test. Calibration tests can only be opened from the "
+                                   "Calibration menu."),
+                              calibration_box_name(file.filename().string())));
+}
 
 void Plater::priv::init()
 {
@@ -777,6 +1123,8 @@ void Plater::priv::init()
     {
         gcode_results.emplace_back();
         fff_prints.emplace_back(std::make_unique<Print>());
+        // The crash report's pipeline notes and scopes name the bed each print slices
+        fff_prints.back()->set_bed_index(i);
     }
 
     background_process.set_fff_print(fff_prints.front().get());
@@ -852,6 +1200,11 @@ void Plater::priv::init()
     view3D = new View3D(q, bed, &model, config, &background_process);
     preview = new Preview(q, bed, &model, config, &background_process, &gcode_results,
                           [this]() { schedule_background_process(); });
+#ifdef _WIN32
+    // Hidden before any layout, so it never takes half the row beside the 3D view. The drawing surface of its canvas
+    // would keep that size, and the first switch to the Preview would show it in the corner until the first frame.
+    preview->Hide();
+#endif
 
     // set default view_toolbar icons size equal to GLGizmosManager::Default_Icons_Size
     view_toolbar.set_icons_size(GLGizmosManager::Default_Icons_Size);
@@ -866,6 +1219,10 @@ void Plater::priv::init()
                       if (!this->suppressed_backround_processing_update)
                           this->update_restart_background_process(false, false);
                   });
+    // A calibration file's open that waits asks again at each tick of a timer that is its own owner
+    calibration_open_timer.Bind(wxEVT_TIMER, [this](wxTimerEvent &) { run_waiting_calibration_open(); });
+    // So does a read of the Runs list while another preFlight holds its lock
+    calibration_runs_timer.Bind(wxEVT_TIMER, [this](wxTimerEvent &) { retry_calibration_runs(); });
 
     update();
 
@@ -916,6 +1273,8 @@ void Plater::priv::init()
     }
 
     wxGLCanvas *view3D_canvas = view3D->get_wxglcanvas();
+    // Once for each canvas, never at a change of view; unbound before the frame's teardown hides it
+    view3D_canvas->Bind(wxEVT_KILL_FOCUS, &priv::on_canvas_kill_focus, this);
 
     view3D_event_poster = std::make_unique<CanvasEventPoster_wx>(view3D_canvas);
     view3D->get_canvas3d()->set_event_poster(view3D_event_poster.get());
@@ -998,8 +1357,15 @@ void Plater::priv::init()
         [this]() -> const BuildVolume & { return q->build_volume(); }, [this]() -> Model & { return model; },
         [this](const std::vector<Vec2d> &shape, double h, const std::string &tex, const std::string &mdl, bool force)
         { q->set_bed_shape(shape, h, tex, mdl, force); }, [this] { q->set_default_bed_shape(); });
-    view3D->get_canvas3d()->set_render_callbacks([this] { q->render_notes_dialog(); },
-                                                 [this](GLCanvas3D &canvas) { q->render_sliders(canvas); });
+    // The calibration window is drawn behind the notes, in the frame of the canvas that is shown
+    view3D->get_canvas3d()->set_render_callbacks(
+        [this]
+        {
+            q->render_notes_dialog();
+            if (current_panel == view3D)
+                q->render_calibration_window();
+        },
+        [this](GLCanvas3D &canvas) { q->render_sliders(canvas); });
     view3D->get_canvas3d()->set_misc_callbacks([this] { return q->is_slicing(); },
                                                [this] { return q->get_extruder_colors_from_plater_config(); },
                                                [](std::function<void()> fn) { wxGetApp().CallAfter(std::move(fn)); },
@@ -1072,7 +1438,15 @@ void Plater::priv::init()
                                 else if (this->can_decrease_instances())
                                     this->q->decrease_instances();
                             });
-        view3D_canvas->Bind(EVT_GLCANVAS_INSTANCE_MOVED, [this](SimpleEvent &) { update(); });
+        view3D_canvas->Bind(EVT_GLCANVAS_INSTANCE_MOVED,
+                            [this](SimpleEvent &)
+                            {
+                                // A move that put an instance of a calibration test on another bed is put back and
+                                // refused
+                                if (model.calibration() != nullptr && calibration_off_first_bed())
+                                    q->calibration_refuses("move_other_bed");
+                                update();
+                            });
         view3D_canvas->Bind(EVT_GLCANVAS_FORCE_UPDATE, [this](SimpleEvent &) { update(); });
         view3D_canvas->Bind(EVT_GLCANVAS_WIPETOWER_TOUCHED, [this](SimpleEvent &) { update(); });
         view3D_canvas->Bind(EVT_GLCANVAS_INSTANCE_ROTATED, [this](SimpleEvent &) { update(); });
@@ -1115,11 +1489,11 @@ void Plater::priv::init()
     }
     view3D_canvas->Bind(EVT_GLCANVAS_UPDATE_BED_SHAPE, [this](SimpleEvent &) { q->set_bed_shape(); });
     view3D_canvas->Bind(EVT_GLCANVAS_UPDATE_INFO_ITEMS,
-                        [this](Event<int> &evt) { wxGetApp().obj_list()->update_info_items(evt.data); });
+                        [](Event<int> &evt) { wxGetApp().obj_list()->update_info_items(evt.data); });
     view3D_canvas->Bind(EVT_GLCANVAS_OBJ_LIST_SELECTION_CHANGED,
-                        [this](SimpleEvent &) { wxGetApp().obj_list()->selection_changed(); });
+                        [](SimpleEvent &) { wxGetApp().obj_list()->selection_changed(); });
     view3D_canvas->Bind(EVT_GLCANVAS_UPDATE_SELECTIONS,
-                        [this](SimpleEvent &) { wxGetApp().obj_list()->update_selections(); });
+                        [](SimpleEvent &) { wxGetApp().obj_list()->update_selections(); });
     view3D_canvas->Bind(EVT_GLCANVAS_HIDE_SLICE_BUTTON,
                         [](SimpleEvent &)
                         {
@@ -1137,9 +1511,9 @@ void Plater::priv::init()
     view3D_canvas->Bind(EVT_GLCANVAS_SHOW_AUTOSLICING_ACTION_BUTTONS,
                         [this](SimpleEvent &) { q->show_autoslicing_action_buttons(); });
     view3D_canvas->Bind(EVT_GLCANVAS_SWITCH_TO_AUTOSLICING,
-                        [this](SimpleEvent &) { wxGetApp().sidebar().switch_to_autoslicing_mode(); });
+                        [](SimpleEvent &) { wxGetApp().sidebar().switch_to_autoslicing_mode(); });
     view3D_canvas->Bind(EVT_GLCANVAS_SWITCH_FROM_AUTOSLICING,
-                        [this](SimpleEvent &) { wxGetApp().sidebar().switch_from_autoslicing_mode(); });
+                        [](SimpleEvent &) { wxGetApp().sidebar().switch_from_autoslicing_mode(); });
     view3D_canvas->Bind(EVT_GLCANVAS_OBJECT_LIST_CHANGED, [this](SimpleEvent &) { q->object_list_changed(); });
     view3D_canvas->Bind(EVT_GLCANVAS_COLLAPSE_SIDEBAR_TOGGLE,
                         [this](SimpleEvent &) { q->collapse_sidebar(!q->is_sidebar_collapsed()); });
@@ -1174,6 +1548,8 @@ void Plater::priv::init()
     view3D_canvas->Bind(EVT_GLCANVAS_SCALE_SELECTION_TO_FIT_PRINT_VOLUME,
                         [this](SimpleEvent &) { q->scale_selection_to_fit_print_volume(); });
 
+    // Once for each canvas, never at a change of view; unbound before the frame's teardown hides it
+    preview->get_wxglcanvas()->Bind(wxEVT_KILL_FOCUS, &priv::on_canvas_kill_focus, this);
     preview_event_poster = std::make_unique<CanvasEventPoster_wx>(preview->get_wxglcanvas());
     preview->get_canvas3d()->set_event_poster(preview_event_poster.get());
     preview->get_canvas3d()->set_camera(&camera);
@@ -1231,6 +1607,9 @@ void Plater::priv::init()
     view3D->get_canvas3d()->set_strip_hidden_fn([this]() { return sidebar->is_collapsed; });
     // The object list selects into the Prepare canvas's selection; the Preview draws that selection's bounding box.
     preview->get_canvas3d()->set_shown_selection_fn([this]() { return &view3D->get_canvas3d()->get_selection(); });
+    preview->get_canvas3d()->set_preview_rectangle_select_fn(
+        [this](const Vec2d &corner_min, const Vec2d &corner_max, bool deselect)
+        { on_preview_rectangle_select(corner_min, corner_max, deselect); });
     preview->get_canvas3d()->set_collapse_toolbar(&collapse_toolbar);
     preview->get_canvas3d()->set_view_toolbar(&view_toolbar);
     preview->get_canvas3d()->get_selection().set_obj_manipul_callbacks(
@@ -1271,8 +1650,15 @@ void Plater::priv::init()
         [this]() -> const BuildVolume & { return q->build_volume(); }, [this]() -> Model & { return model; },
         [this](const std::vector<Vec2d> &shape, double h, const std::string &tex, const std::string &mdl, bool force)
         { q->set_bed_shape(shape, h, tex, mdl, force); }, [this] { q->set_default_bed_shape(); });
-    preview->get_canvas3d()->set_render_callbacks([this] { q->render_notes_dialog(); },
-                                                  [this](GLCanvas3D &canvas) { q->render_sliders(canvas); });
+    // The calibration window is drawn behind the notes, in the frame of the canvas that is shown
+    preview->get_canvas3d()->set_render_callbacks(
+        [this]
+        {
+            q->render_notes_dialog();
+            if (current_panel == preview)
+                q->render_calibration_window();
+        },
+        [this](GLCanvas3D &canvas) { q->render_sliders(canvas); });
     preview->get_canvas3d()->set_misc_callbacks([this] { return q->is_slicing(); },
                                                 [this] { return q->get_extruder_colors_from_plater_config(); },
                                                 [](std::function<void()> fn) { wxGetApp().CallAfter(std::move(fn)); },
@@ -1329,11 +1715,11 @@ void Plater::priv::init()
     preview->get_wxglcanvas()->Bind(EVT_GLCANVAS_TAKE_SNAPSHOT,
                                     [this](StringEvent &evt) { this->take_snapshot(evt.data); });
     preview->get_wxglcanvas()->Bind(EVT_GLCANVAS_UPDATE_INFO_ITEMS,
-                                    [this](Event<int> &evt) { wxGetApp().obj_list()->update_info_items(evt.data); });
+                                    [](Event<int> &evt) { wxGetApp().obj_list()->update_info_items(evt.data); });
     preview->get_wxglcanvas()->Bind(EVT_GLCANVAS_OBJ_LIST_SELECTION_CHANGED,
-                                    [this](SimpleEvent &) { wxGetApp().obj_list()->selection_changed(); });
+                                    [](SimpleEvent &) { wxGetApp().obj_list()->selection_changed(); });
     preview->get_wxglcanvas()->Bind(EVT_GLCANVAS_UPDATE_SELECTIONS,
-                                    [this](SimpleEvent &) { wxGetApp().obj_list()->update_selections(); });
+                                    [](SimpleEvent &) { wxGetApp().obj_list()->update_selections(); });
     preview->get_wxglcanvas()->Bind(EVT_GLCANVAS_HIDE_SLICE_BUTTON,
                                     [](SimpleEvent &)
                                     {
@@ -1351,9 +1737,9 @@ void Plater::priv::init()
     preview->get_wxglcanvas()->Bind(EVT_GLCANVAS_SHOW_AUTOSLICING_ACTION_BUTTONS,
                                     [this](SimpleEvent &) { q->show_autoslicing_action_buttons(); });
     preview->get_wxglcanvas()->Bind(EVT_GLCANVAS_SWITCH_TO_AUTOSLICING,
-                                    [this](SimpleEvent &) { wxGetApp().sidebar().switch_to_autoslicing_mode(); });
+                                    [](SimpleEvent &) { wxGetApp().sidebar().switch_to_autoslicing_mode(); });
     preview->get_wxglcanvas()->Bind(EVT_GLCANVAS_SWITCH_FROM_AUTOSLICING,
-                                    [this](SimpleEvent &) { wxGetApp().sidebar().switch_from_autoslicing_mode(); });
+                                    [](SimpleEvent &) { wxGetApp().sidebar().switch_from_autoslicing_mode(); });
     preview->get_wxglcanvas()->Bind(EVT_GLCANVAS_OBJECT_LIST_CHANGED,
                                     [this](SimpleEvent &) { q->object_list_changed(); });
     preview->get_wxglcanvas()->Bind(EVT_GLCANVAS_COLLAPSE_SIDEBAR_TOGGLE,
@@ -1794,13 +2180,20 @@ void Plater::priv::collapse_sidebar(bool collapse)
     }
 }
 
+bool Plater::priv::sidebar_wanted() const
+{
+    // The G-code viewer has no sidebar
+    if (!wxGetApp().is_editor() || current_panel == nullptr)
+        return false;
+    return current_panel == preview ? get_config_bool("preview_sidebar") : !sidebar->is_collapsed;
+}
+
 void Plater::priv::apply_sidebar()
 {
     // The sidebar floats over the current panel's canvas instead of taking a layout slot, so the scene and
-    // its orbit center stay put when it is shown or hidden. The G-code viewer has no sidebar.
+    // its orbit center stay put when it is shown or hidden.
     const bool editor = wxGetApp().is_editor() && current_panel != nullptr;
-    const bool show_sidebar = editor &&
-                              (current_panel == preview ? get_config_bool("preview_sidebar") : !sidebar->is_collapsed);
+    const bool show_sidebar = sidebar_wanted();
 #ifdef _WIN32
     // On Windows the sidebar becomes a child of the panel it floats over: as a sibling of the GL canvas
     // its painting is clipped around it. A window raised over the panel from one level up is painted over
@@ -1932,13 +2325,79 @@ void Plater::notify_capped_printer_presets()
                                                   text);
 }
 
+void Plater::notify_bed_type_installed_by_file()
+{
+    const std::optional<BedTypeInstalledByFile> record = wxGetApp().preset_bundle->take_bed_type_installed_by_file();
+    if (!record)
+        return;
+    // One breadcrumb at a time: the one on screen gives way to the newer
+    p->close_bed_type_notice();
+    const wxString offset = z_offset_text(record->installed.z_offset);
+    const std::string text = into_u8(format_wxstr(
+        // TRN: A notice shown after a project, a configuration file or a G-code is opened. %1% is the file's name,
+        // %2% the build plate it installed on the printer, %3% that plate's Z offset in mm, %4% the build plate it
+        // replaced.
+        _L("Opening \"%1%\" installed the \"%2%\" build plate, with a Z offset of %3% mm, in place of \"%4%\". "
+           "Make sure \"%2%\" is on the printer before you print."),
+        record->file, record->installed.name, offset, record->replaced));
+    get_notification_manager()->push_notification(NotificationType::BedTypeInstalledByFile,
+                                                  NotificationManager::NotificationLevel::WarningNotificationLevel,
+                                                  text);
+    p->bed_type_notice = priv::BedTypeNotice{record->printer, record->installed.name, into_u8(offset)};
+    GuiBudget::event("notification.bed_type_installed: " + text);
+}
+
+void Plater::close_stale_bed_type_notice()
+{
+    if (!p->bed_type_notice)
+        return;
+    const priv::BedTypeNotice shown = p->bed_type_shown();
+    if (shown.printer == p->bed_type_notice->printer && bed_type_names_equal(shown.plate, p->bed_type_notice->plate) &&
+        shown.offset == p->bed_type_notice->offset)
+        return;
+    p->close_bed_type_notice();
+}
+
+void Plater::rename_printer_of_bed_type_notice(const std::string &old_name, const std::string &new_name)
+{
+    if (p->bed_type_notice && p->bed_type_notice->printer == old_name)
+        p->bed_type_notice->printer = new_name;
+}
+
+Plater::priv::BedTypeNotice Plater::priv::bed_type_shown() const
+{
+    const PresetCollection &printers = wxGetApp().preset_bundle->printers;
+    const BedType plate = printer_installed_bed_type(printers.get_edited_preset().config);
+    return {printers.get_selected_preset_name(), plate.name, into_u8(z_offset_text(plate.z_offset))};
+}
+
+void Plater::priv::close_bed_type_notice()
+{
+    if (!bed_type_notice)
+        return;
+    bed_type_notice.reset();
+    // A breadcrumb the user closed is gone already, and nothing is written for it
+    if (!notification_manager->is_notification_shown(NotificationType::BedTypeInstalledByFile))
+        return;
+    notification_manager->close_notification_of_type(NotificationType::BedTypeInstalledByFile);
+    // What the Build plate row shows now, which is why the breadcrumb went
+    const BedTypeNotice shown = bed_type_shown();
+    GuiBudget::event("notification.bed_type_closed: \"" + shown.printer + "\" \"" + shown.plate + "\" \"" +
+                     shown.offset + "\"");
+}
+
 void Plater::reset_extruder_assignments_above(size_t count)
 {
     if (count == 0)
         return;
     // No undo snapshot: the count is not on the undo stack, so undo could only bring back assignments
     // to extruders that no longer exist (update_after_undo_redo resets them again)
+    // The reset is the application's own and no path round the calibration's lock: the seal follows it where it was
+    // whole before, and a change it did not hold stays for the next update to count
+    const bool reseal = p->calibration_seal_whole();
     size_t reset = p->model.reset_extruders_above(count);
+    if (reseal)
+        p->take_calibration_seal();
     DynamicPrintConfig &print = wxGetApp().preset_bundle->prints.get_edited_preset().config;
     if (const size_t in_print = print.reset_extruders_above(count); in_print > 0)
     {
@@ -1957,8 +2416,14 @@ void Plater::reset_extruder_assignments_above(size_t count)
 }
 
 std::vector<size_t> Plater::priv::load_files(const std::vector<fs::path> &input_files, bool load_model,
-                                             bool load_config, bool imperial_units /* = false*/)
+                                             bool load_config, bool imperial_units /* = false*/,
+                                             bool *project_loaded /* = nullptr*/)
 {
+    if (project_loaded != nullptr)
+        *project_loaded = false;
+    // Nothing is added to a calibration's plate; a project opened as a project ends the test before it gets here
+    if (q->calibration_refuses("load_files"))
+        return std::vector<size_t>();
     if (input_files.empty())
     {
         return std::vector<size_t>();
@@ -2068,6 +2533,14 @@ std::vector<size_t> Plater::priv::load_files(const std::vector<fs::path> &input_
                               std::regex_match(path.string(), pattern_zip);
         const bool type_any_amf = !type_3mf && std::regex_match(path.string(), pattern_any_amf);
 
+        // A calibration test opens only from the Calibration menu: a calibration file is refused before the loader
+        // reads it and passed over, and the other files load
+        if (type_3mf && Luminary::is_calibration_3mf(path.string()))
+        {
+            show_calibration_as_plain_input(q, path, "import");
+            continue;
+        }
+
         Luminary::Model model;
         bool is_project_file = false;
 
@@ -2161,11 +2634,27 @@ std::vector<size_t> Plater::priv::load_files(const std::vector<fs::path> &input_
                 config.null_nullables();
                 // and place the loaded config over the base.
                 config += std::move(config_loaded);
+
+                // A newer version may store settings this version does not read, or reads differently
+                if (generator_version && *generator_version > Semver(PREFLIGHT_VERSION))
+                {
+                    DBG_COUNT_LOAD("PROJECT_FROM_NEWER_VERSION");
+                    BOOST_LOG_TRIVIAL(warning) << "Project from a newer version: " << filename.string() << " saved by "
+                                               << generator_version->to_string();
+                    // TRN: %1% is the version of preFlight that saved the project, %2% the version that is running.
+                    MessageDialog dialog(q,
+                                         format_wxstr(_L("This project was saved by preFlight %1%, which is newer than "
+                                                         "this version (%2%). Some of its settings may be missing or "
+                                                         "print differently."),
+                                                      generator_version->to_string(), PREFLIGHT_VERSION),
+                                         _L("Project from a newer version"), wxOK | wxICON_WARNING);
+                    dialog.ShowModal();
+                }
             }
             else
             {
                 // Detection of possible breaking change in 3MF configuration loading sometimes in future.
-                if (generator_version && // set only when loaded with configuration
+                if (generator_version && // set only for a file preFlight saved with a readable version
                     *generator_version > Semver(PREFLIGHT_VERSION))
                 {
                     wxString title = _L("Configuration was not loaded");
@@ -2184,7 +2673,9 @@ std::vector<size_t> Plater::priv::load_files(const std::vector<fs::path> &input_
 
             // Warn when loading a 3mf from another slicer (not preFlight).
             // Some other slicers' files carry a partial config, others carry none.
-            if (type_3mf && !generator_version.has_value() && !load_stats.generator_application.empty())
+            // A preFlight tag with an unreadable version is still preFlight's own file.
+            if (type_3mf && !load_stats.generator_application.empty() &&
+                !is_preflight_application(load_stats.generator_application))
             {
                 if (had_config)
                 {
@@ -2295,11 +2786,14 @@ std::vector<size_t> Plater::priv::load_files(const std::vector<fs::path> &input_
 
             if (!config.empty())
             {
+                PresetBundle *preset_bundle = wxGetApp().preset_bundle;
+                // A project with no build plate list leaves the plates of the printer it is laid over as they are,
+                // so the comparison below finds no plate setting that differs
+                preset_bundle->printers.keep_bed_types_of_named_preset(config);
                 // The objects' assignments to the removed extruders go to default below, with any
                 // other assignment above the count the printer ends up with
                 if (const size_t capped = Preset::normalize(config); capped > 0)
                     q->notify_extruders_capped(into_u8(from_path(filename)), capped);
-                PresetBundle *preset_bundle = wxGetApp().preset_bundle;
 
                 // When loading a project, warn the user if:
                 // 1. The project uses a different printer profile name, OR
@@ -2337,6 +2831,13 @@ std::vector<size_t> Plater::priv::load_files(const std::vector<fs::path> &input_
 
                         for (const std::string &key : Preset::printer_options())
                         {
+                            // The nozzle list grows on its own whenever a project or a print profile installs a
+                            // nozzle the printer lacked, so a difference there is not a setting the user changed.
+                            // The build plate list only gains the plates the project adds, and the printer keeps its
+                            // own Z offset for every plate it has, so a difference there is not a setting the
+                            // project changes. The installed plate is still compared
+                            if (key == "nozzles" || key == "bed_types")
+                                continue;
                             const ConfigOption *current_opt = current_config.option(key);
                             const ConfigOption *project_opt = config.option(key);
 
@@ -2393,6 +2894,7 @@ std::vector<size_t> Plater::priv::load_files(const std::vector<fs::path> &input_
                 }
 
                 preset_bundle->load_config_model(filename.string(), std::move(config));
+                q->notify_bed_type_installed_by_file();
                 q->notify_about_installed_presets();
 
                 //if (loaded_printer_technology == ptFFF && load_model)
@@ -2647,7 +3149,22 @@ std::vector<size_t> Plater::priv::load_files(const std::vector<fs::path> &input_
             }
 
             if (is_project_file)
+            {
                 plater_after_load_auto_arrange.disable();
+                if (project_loaded != nullptr)
+                {
+                    // Not when the load removed objects of the file: the window then holds less than the file does
+                    if (load_stats.deleted_objects_cnt == 0)
+                        *project_loaded = true;
+                    else if (model.objects.empty())
+                    {
+                        // Every object of the file was removed: its settings are applied and it takes no name
+                        DBG_COUNT_LOAD("PROJECT_NOT_NAMED_OBJECTS_REMOVED");
+                        BOOST_LOG_TRIVIAL(warning)
+                            << "Project not named, the load removed every object of it: " << path.string();
+                    }
+                }
+            }
         }
     }
 
@@ -2711,11 +3228,6 @@ std::vector<size_t> Plater::priv::load_files(const std::vector<fs::path> &input_
         }
     }
 
-    if (generator_version && *generator_version < Semver("2.9.0-alpha1"))
-    {
-        BOOST_LOG_TRIVIAL(info) << "Rearranging legacy project...";
-        s_multiple_beds.rearrange_after_load(model, q->build_volume());
-    }
     q->canvas3D()->check_volumes_outside_state();
     s_multiple_beds.ensure_wipe_towers_on_beds(model, fff_prints);
     s_multiple_beds.update_shown_beds(model, q->build_volume());
@@ -2730,6 +3242,9 @@ std::vector<size_t> Plater::priv::load_files(const std::vector<fs::path> &input_
 std::vector<size_t> Plater::priv::load_model_objects(const ModelObjectPtrs &model_objects, bool allow_negative_z,
                                                      bool call_selection_changed /*= true*/)
 {
+    // Nothing is added to a calibration's plate
+    if (q->calibration_refuses("load_objects"))
+        return {};
     const Vec3d bed_size = Luminary::to_3d(this->bed.build_volume().bounding_volume2d().size(), 1.0) -
                            2.0 * Vec3d::Ones();
 
@@ -2822,7 +3337,7 @@ std::vector<size_t> Plater::priv::load_model_objects(const ModelObjectPtrs &mode
     if (scaled_down)
     {
         DSKY::show_info(
-            q, _L("Your object appears to be too large, so it was automatically scaled down to fit your print bed."),
+            q, _L("Your object appears to be too large, so it was automatically scaled down to fit your build plate."),
             _L("Object too large?"));
     }
 
@@ -2857,8 +3372,9 @@ fs::path Plater::priv::get_export_file_path(DSKY::FileType file_type)
 
     fs::path output_file;
     if (file_type == FT_3MF)
-        // for 3mf take the path from the project filename, if any
-        output_file = into_path(get_project_filename(".3mf"));
+        // for 3mf take the path from the project filename, if any; a recovery copy suggests the project it was
+        // made from, never its own folder
+        output_file = into_path(recovery_copy_open ? recovery_original : get_project_filename(".3mf"));
 
     if (output_file.empty())
     {
@@ -2877,6 +3393,14 @@ fs::path Plater::priv::get_export_file_path(DSKY::FileType file_type)
         if (output_file.empty())
             // Use _L("Untitled") name
             output_file = into_path(_L("Untitled"));
+
+        // A recovery copy of a project never saved: its objects name the recovery folder, which is not where the
+        // user keeps projects, so the name goes to the folder of the last export
+        if (file_type == FT_3MF && recovery_copy_open)
+        {
+            const std::string last_dir = wxGetApp().app_config->get_last_output_dir("");
+            output_file = last_dir.empty() ? output_file.filename() : fs::path(last_dir) / output_file.filename();
+        }
     }
     return output_file;
 }
@@ -2935,17 +3459,28 @@ wxString Plater::priv::get_export_file(DSKY::FileType file_type)
     std::string out_dir = (boost::filesystem::path(output_file).parent_path()).string();
     std::string temp_dir = wxStandardPaths::Get().GetTempDir().utf8_str().data();
 
-    wxFileDialog dlg(q, dlg_title,
-                     out_dir == temp_dir ? from_u8(wxGetApp().app_config->get("last_output_path"))
-                                         : (is_shapes_dir(out_dir) ? from_u8(wxGetApp().app_config->get_last_dir())
-                                                                   : from_path(output_file.parent_path())),
-                     from_path(output_file.filename()), wildcard, wxFD_SAVE | wxFD_OVERWRITE_PROMPT);
+    wxString out_path;
+#ifdef PREFLIGHT_TEST_HOOKS
+    // The test hooks' path stands in for the dialog's answer and goes on as a picked one does
+    out_path = calibration_test_export_path();
+    if (out_path.empty())
+#endif
+    {
+        wxFileDialog dlg(q, dlg_title,
+                         out_dir == temp_dir ? from_u8(wxGetApp().app_config->get("last_output_path"))
+                                             : (is_shapes_dir(out_dir) ? from_u8(wxGetApp().app_config->get_last_dir())
+                                                                       : from_path(output_file.parent_path())),
+                         from_path(output_file.filename()), wildcard, wxFD_SAVE | wxFD_OVERWRITE_PROMPT);
 
-    if (ShowFileDialogModal(dlg) != wxID_OK)
-        return wxEmptyString;
+        if (ShowFileDialogModal(dlg) != wxID_OK)
+            return wxEmptyString;
 
-    wxString out_path = dlg.GetPath();
+        out_path = dlg.GetPath();
+    }
     fs::path path(into_path(out_path));
+    // A calibration file is never overwritten: the writer behind the dialog then writes nothing
+    if (q->refuses_calibration_target(path))
+        return wxEmptyString;
     wxGetApp().app_config->update_last_output_dir(path.parent_path().string());
 
     return out_path;
@@ -3014,7 +3549,7 @@ void Plater::priv::object_list_changed()
         return;
     const bool export_in_progress = this->background_process.is_export_scheduled(); // || ! send_gcode_file.empty());
                                                                                     //
-    for (std::size_t bed_index{}; bed_index < s_multiple_beds.get_number_of_beds(); ++bed_index)
+    for (int bed_index{}; bed_index < s_multiple_beds.get_number_of_beds(); ++bed_index)
     {
         if (wxGetApp().plater()->get_fff_prints()[bed_index]->empty())
         {
@@ -3047,7 +3582,9 @@ void Plater::priv::object_list_changed()
     if (wxGetApp().mainframe && wxGetApp().mainframe->m_modern_tabbar)
     {
         bool has_objects = s_multiple_beds.is_bed_occupied(s_multiple_beds.get_active_bed());
-        wxGetApp().mainframe->m_modern_tabbar->EnableSliceButton(has_objects && !export_in_progress);
+        // The button follows the active bed's status as the sidebar's buttons do: greyed while the print cannot slice
+        const bool sliceable = is_sliceable(s_print_statuses[s_multiple_beds.get_active_bed()]);
+        wxGetApp().mainframe->m_modern_tabbar->EnableSliceButton(has_objects && !export_in_progress && sliceable);
     }
 
     // Update notes dialog when objects change
@@ -3067,6 +3604,9 @@ void Plater::priv::deselect_all()
 
 void Plater::priv::remove(size_t obj_idx)
 {
+    // A calibration's objects are its own
+    if (q->calibration_refuses("remove"))
+        return;
     if (view3D->is_layers_editing_enabled())
         view3D->enable_layers_editing(false);
 
@@ -3080,6 +3620,10 @@ void Plater::priv::remove(size_t obj_idx)
 
 bool Plater::priv::delete_object_from_model(size_t obj_idx)
 {
+    // A calibration's objects are its own
+    if (q->calibration_refuses("delete_object"))
+        return false;
+    Plater::CrashActionNote crash_note(crash::Action::Delete);
     // check if object isn't cut
     // show warning message that "cut consistancy" will not be supported any more
     ModelObject *obj = model.objects[obj_idx];
@@ -3114,6 +3658,13 @@ bool Plater::priv::delete_object_from_model(size_t obj_idx)
 
 void Plater::priv::delete_all_objects_from_model()
 {
+    // While a fault is being recovered the print's objects may still be in use: nothing is freed
+    if (crash::tainted())
+        return;
+    // A calibration's objects are its own: emptied, the plate would leave a test with nothing under it
+    if (q->calibration_refuses("delete_all"))
+        return;
+    Plater::CrashActionNote crash_note(crash::Action::Delete);
     Plater::TakeSnapshot snapshot(q, _L("Delete All Objects"));
 
     if (view3D->is_layers_editing_enabled())
@@ -3145,11 +3696,20 @@ void Plater::priv::delete_all_objects_from_model()
 
 void Plater::priv::reset()
 {
+    // While a fault is being recovered the print's objects may still be in use: nothing is freed
+    if (crash::tainted())
+        return;
+    // The project ends another way than by the open that waits, which is dropped; an open takes its own waiting open
+    // before it resets, so its reset drops nothing
+    drop_calibration_open("project_ended");
     Plater::TakeSnapshot snapshot(q, _L("Reset Project"), UndoRedo::SnapshotType::ProjectSeparator);
 
     clear_warnings();
 
     set_project_filename(wxEmptyString);
+    // The project that follows is not a recovery copy
+    recovery_copy_open = false;
+    recovery_original.clear();
 
     if (wxGetApp().mainframe && wxGetApp().mainframe->m_modern_tabbar)
     {
@@ -3162,6 +3722,9 @@ void Plater::priv::reset()
         view3D->enable_layers_editing(false);
 
     reset_gcode_toolpaths();
+    // The next project opens on the full object.
+    if (preview != nullptr)
+        preview->release_layers();
     // A running slice owns its G-code result until it ends (its Preview preparation reads the moves)
     this->background_process.stop();
     std::for_each(gcode_results.begin(), gcode_results.end(), [](auto &g) { g.reset(); });
@@ -3171,6 +3734,8 @@ void Plater::priv::reset()
     // Stop and reset the Print content.
     this->background_process.reset();
     model.clear_objects();
+    // A calibration test ends with its plate
+    const bool calibration_ended = end_calibration();
     update();
     // Delete object from Sidebar list. Do it after update, so that the GLScene selection is updated with the modified model.
     sidebar->obj_list()->delete_all_objects_from_list();
@@ -3181,15 +3746,28 @@ void Plater::priv::reset()
 
     for (CustomGCode::Info &info : model.get_custom_gcode_per_print_z_vector())
         info.gcodes.clear();
+
+    // The scene shows the presets' print again, and the fields the test took over are released
+    if (calibration_ended)
+    {
+        q->on_config_change(wxGetApp().preset_bundle->full_config());
+        refresh_calibration_fields();
+    }
 }
 
 void Plater::priv::mirror(Axis axis)
 {
+    // A calibration's objects stand as built
+    if (q->calibration_refuses("plater_mirror"))
+        return;
     view3D->mirror_selection(axis);
 }
 
 void Plater::priv::split_object()
 {
+    // A calibration's objects stand as built
+    if (q->calibration_refuses("split"))
+        return;
     int obj_idx = get_selected_object_idx();
     if (obj_idx == -1)
         return;
@@ -3238,11 +3816,17 @@ void Plater::priv::split_object()
 
 void Plater::priv::split_volume()
 {
+    // A calibration's objects stand as built
+    if (q->calibration_refuses("split_volume"))
+        return;
     wxGetApp().obj_list()->split();
 }
 
 void Plater::priv::scale_selection_to_fit_print_volume()
 {
+    // A calibration's objects stand as built
+    if (q->calibration_refuses("scale_to_fit"))
+        return;
     this->view3D->get_canvas3d()->get_selection().scale_to_fit_print_volume(this->bed.build_volume());
 }
 
@@ -3260,19 +3844,68 @@ void Plater::priv::update_print_volume_state()
     this->q->model().update_print_volume_state(this->bed.build_volume());
 }
 
-void Plater::priv::process_validation_warning(const std::vector<std::string> &warnings) const
+// The zero-based extruder indices a validation warning token carries after its colon, comma-separated; an entry that
+// is not a number is skipped
+static std::vector<size_t> warning_extruder_indices(const std::string &text)
 {
-    if (warnings.empty())
-        notification_manager->close_notification_of_type(NotificationType::ValidateWarning);
+    std::vector<size_t> out;
+    std::vector<std::string> parts;
+    const std::string index_list = text.substr(text.find(':') + 1);
+    boost::split(parts, index_list, boost::is_any_of(","));
+    for (const std::string &index_text : parts)
+    {
+        size_t i = 0;
+        const char *end = index_text.data() + index_text.size();
+        const auto parsed = std::from_chars(index_text.data(), end, i);
+        if (index_text.empty() || parsed.ec != std::errc() || parsed.ptr != end)
+            continue;
+        out.push_back(i);
+    }
+    return out;
+}
 
-    // Always close warnings BedTemperaturesDiffer, ShrinkageCompensationsDiffer, WipeTowerNozzleDiameterDiffer and SupportNozzleDiameterDiffer before next processing.
+void Plater::priv::close_typed_validation_warnings() const
+{
     notification_manager->close_notification_of_type(NotificationType::BedTemperaturesDiffer);
     notification_manager->close_notification_of_type(NotificationType::ShrinkageCompensationsDiffer);
     notification_manager->close_notification_of_type(NotificationType::WipeTowerNozzleDiameterDiffer);
     notification_manager->close_notification_of_type(NotificationType::SupportNozzleDiameterDiffer);
     notification_manager->close_notification_of_type(NotificationType::PressureAdvanceMismatch);
+    notification_manager->close_notification_of_type(NotificationType::AbrasiveFilamentPlainNozzle);
+    notification_manager->close_notification_of_type(NotificationType::NozzleTemperatureAboveMax);
+    notification_manager->close_notification_of_type(NotificationType::TunedNozzleMismatch);
+    notification_manager->close_notification_of_type(NotificationType::SeamGapWide);
+#ifdef PREFLIGHT_TEST_HOOKS
+    temperature_note_texts.clear();
+#endif
+}
 
-    for (std::string text : warnings)
+void Plater::priv::process_validation_warning(const std::vector<std::string> &warnings) const
+{
+    if (warnings.empty())
+        notification_manager->close_notification_of_type(NotificationType::ValidateWarning);
+
+    // Always close the typed validation warnings before next processing; the warnings below push them again.
+    close_typed_validation_warnings();
+
+    // The seam gap token carries one case for each gap that is too wide; each case gets a notification of its own,
+    // whose link opens that gap's field
+    std::vector<std::string> shown;
+    for (const std::string &warning : warnings)
+    {
+        if (!boost::starts_with(warning, Luminary::kSeamGapWideToken))
+        {
+            shown.push_back(warning);
+            continue;
+        }
+        std::vector<std::string> cases;
+        const std::string payload = warning.substr(Luminary::kSeamGapWideToken.size());
+        boost::split(cases, payload, boost::is_any_of(";"));
+        for (const std::string &one : cases)
+            shown.push_back(Luminary::kSeamGapWideToken + one);
+    }
+
+    for (std::string text : shown)
     {
         std::string hypertext = "";
         std::string text_after = "";
@@ -3303,13 +3936,13 @@ void Plater::priv::process_validation_warning(const std::vector<std::string> &wa
         }
         else if (text == "_BED_TEMPS_DIFFER" || text == "_BED_TEMPS_CHANGED")
         {
-            // TRN: Text of a notification, followed by (single) hyperlink to two of the config options. The sentence had to be split because of the hyperlink, sorry.
-            // The hyperlink part of the sentence reads "'Bed temperature by extruder' and 'Wipe tower extruder'", and it is also to be translated.
-            text = _u8L("Bed temperatures for the used filaments differ significantly.\n"
-                        "For multi-material prints it is recommended to set the ");
-            // TRN: The other part of the sentence starting "Bed temperatures for the used" (also in the dictionary). Sorry for splitting it, technical reasons -
-            // this part of the sentence is a hyperlink.
-            hypertext = _u8L("'Bed temperature by extruder' and 'Wipe tower extruder'");
+            // TRN: %1% is a number of degrees Celsius: the most that the build plate temperatures of the filaments may
+            // differ by before this warning is shown.
+            text = format(_u8L("Build plate temperatures of the filaments in this print differ by more than %1% °C.\n"
+                               "For multi-material prints, set Build plate temperature extruder and Wipe tower "
+                               "extruder."),
+                          Luminary::BED_TEMPERATURE_SPREAD_LIMIT_C);
+            hypertext = _u8L("Click here to set");
             multiline = true;
             notification_type = NotificationType::BedTemperaturesDiffer;
             action_fn = [](wxEvtHandler *)
@@ -3342,13 +3975,10 @@ void Plater::priv::process_validation_warning(const std::vector<std::string> &wa
         }
         else if (text == "_SUPPORT_NOZZLE_DIAMETER_DIFFER")
         {
-            // TRN: This is a first part of the notification text:
-            // "Printing supports with different nozzle diameters is experimental. For best results, switch to Organic supports and assign a specific extruder for supports."
-            text = _u8L("Printing supports with different nozzle diameters "
-                        "is experimental. For best results, switch to Organic supports and");
-            // TRN: This is a second part (hyperlink) of the notification text:
-            // "Printing supports with different nozzle diameters is experimental. For best results, switch to Organic supports and assign a specific extruder for supports."
-            hypertext = _u8L("assign a specific extruder for supports.");
+            text = _u8L(
+                "Supports will print with whichever extruder is active, but the extruders have different nozzle "
+                "sizes. Choose an extruder for supports and support interfaces.");
+            hypertext = _u8L("Click here to set");
             multiline = true;
             notification_type = NotificationType::SupportNozzleDiameterDiffer;
             action_fn = [](wxEvtHandler *)
@@ -3360,26 +3990,217 @@ void Plater::priv::process_validation_warning(const std::vector<std::string> &wa
         }
         else if (text == "_OVERLAP_OUT_OF_BOUNDS")
         {
-            text = _u8L("One or more overlap settings have absolute (mm) values that exceed "
-                        "the valid range for the current extrusion widths. This can happen when "
-                        "extrusion widths are changed after setting overlap values in mm. "
-                        "Consider reviewing the ");
-            hypertext = _u8L("overlap settings in Print Settings > Advanced.");
+            text = _u8L("One or more overlap settings in mm are outside the range the current extrusion widths allow. "
+                        "This can happen when the extrusion widths change after an overlap is set in mm.");
+            hypertext = _u8L("Click here to set");
             multiline = true;
             notification_type = NotificationType::SlicingWarning;
             action_fn = [](wxEvtHandler *)
             {
                 DSKY::wxGetApp()
                     .get_tab(Preset::Type::TYPE_PRINT)
-                    ->activate_option("infill_overlap", boost::nowide::widen("Advanced"));
+                    ->activate_option("infill_overlap", boost::nowide::widen("Nozzle"));
                 return true;
             };
         }
+        else if (boost::starts_with(text, "_ABRASIVE_FILAMENT_PLAIN_NOZZLE:"))
+        {
+            // The names come from the validated print: the bundle may already be one change ahead of it
+            const Print *print = background_process.fff_print();
+            const DynamicPrintConfig *validated = print != nullptr ? &print->full_print_config() : nullptr;
+            const auto string_at = [validated](const char *key, size_t i)
+            {
+                const auto *opt = validated != nullptr ? validated->option<ConfigOptionStrings>(key) : nullptr;
+                return opt != nullptr && !opt->values.empty() ? opt->get_at(i) : std::string();
+            };
 
+            std::string lines;
+            // The first extruder the notice names, the one its link opens the nozzle editor for
+            size_t first_extruder = 0;
+            for (const size_t i : warning_extruder_indices(text))
+            {
+                // The nozzle by its description, from the extruder's installed values in the validated config
+                const std::string nozzle = validated != nullptr
+                                               ? into_u8(nozzle_description(printer_nozzle_identity(*validated, i)))
+                                               : std::string();
+                if (lines.empty())
+                    first_extruder = i;
+                else
+                    lines += "\n";
+                lines += format(_u8L("Extruder %1%: %2% is abrasive, but its %3% nozzle isn't marked hardened."), i + 1,
+                                string_at("filament_settings_id", i), nozzle);
+            }
+            if (lines.empty())
+                continue;
+            text = lines;
+            multiline = true;
+            notification_type = NotificationType::AbrasiveFilamentPlainNozzle;
+
+            // A system or default printer cannot keep a nozzle list, so the link only says what to do
+            const Preset &printer = wxGetApp().preset_bundle->printers.get_selected_preset();
+            if (!printer.is_system && !printer.is_default)
+            {
+                hypertext = _u8L("Edit nozzles");
+                action_fn = [first_extruder](wxEvtHandler *)
+                {
+                    // The editor is modal, so it opens after the notification has finished drawing
+                    wxGetApp().CallAfter(
+                        [first_extruder]()
+                        {
+                            if (auto *printer_tab = dynamic_cast<TabPrinter *>(
+                                    wxGetApp().get_tab(Preset::TYPE_PRINTER)))
+                                printer_tab->edit_nozzles(first_extruder);
+                        });
+                    return false;
+                };
+            }
+            else
+                hypertext = _u8L("Set up a printer profile to edit its nozzles.");
+        }
+        else if (boost::starts_with(text, "_NOZZLE_TEMPERATURE_ABOVE_MAX:"))
+        {
+            // The names and temperatures come from the validated print, as the abrasive notice's names do
+            const Print *print = background_process.fff_print();
+            const DynamicPrintConfig *validated = print != nullptr ? &print->full_print_config() : nullptr;
+            if (validated == nullptr)
+                continue;
+            const auto int_at = [validated](const char *key, size_t i)
+            {
+                const auto *opt = validated->option<ConfigOptionInts>(key);
+                return opt != nullptr && !opt->values.empty() ? opt->get_at(i) : 0;
+            };
+            const auto *filament_ids = validated->option<ConfigOptionStrings>("filament_settings_id");
+
+            std::string lines;
+            // The first extruder the notice names, the one whose page its link opens
+            size_t first_extruder = 0;
+            for (const size_t i : warning_extruder_indices(text))
+            {
+                if (lines.empty())
+                    first_extruder = i;
+                else
+                    lines += "\n";
+                const std::string filament = filament_ids != nullptr && !filament_ids->values.empty()
+                                                 ? filament_ids->get_at(i)
+                                                 : std::string();
+                // The higher of the filament's two temperatures, the one above the maximum when either is
+                const int hottest = std::max(int_at("first_layer_temperature", i), int_at("temperature", i));
+                lines += format(_u8L("The nozzle temperature of %1% (%2% °C) is above the maximum of %3% °C set for "
+                                     "extruder %4%."),
+                                filament, hottest, int_at("nozzle_temperature_max", i), i + 1);
+            }
+            if (lines.empty())
+                continue;
+            text = lines;
+            multiline = true;
+            notification_type = NotificationType::NozzleTemperatureAboveMax;
+            // TRN: The link after the sentence of a notification. A click opens the setting that the sentence names.
+            hypertext = _u8L("Click here to set");
+            action_fn = [first_extruder](wxEvtHandler *)
+            {
+                // The extruder's own page of the Printer tab, at the field of that extruder
+                wxGetApp().jump_to_option("nozzle_temperature_max#" + std::to_string(first_extruder),
+                                          Preset::TYPE_PRINTER,
+                                          boost::nowide::widen("Extruder " + std::to_string(first_extruder + 1)));
+                return false;
+            };
+        }
+        else if (boost::starts_with(text, "_TUNED_NOZZLE_MISMATCH:"))
+        {
+            // The nozzles come from the validated print, as the abrasive notice's names do
+            const Print *print = background_process.fff_print();
+            const DynamicPrintConfig *validated = print != nullptr ? &print->full_print_config() : nullptr;
+            if (validated == nullptr)
+                continue;
+            const std::vector<size_t> indices = warning_extruder_indices(text);
+            std::vector<unsigned int> used;
+            used.reserve(indices.size());
+            for (const size_t i : indices)
+                used.push_back(static_cast<unsigned int>(i));
+            // The pin's records as a list, then each extruder's installed nozzle, as the Tuned for nozzle lines warn
+            const wxString lines = tuned_nozzle_warning_text(*validated, used);
+            if (lines.empty())
+                continue;
+            // The first extruder the text names, the one its link opens the nozzle editor for: the text re-checks the
+            // token's extruders on the config the token came from, so every one of them is named, in this order
+            const size_t first_extruder = indices.front();
+            text = into_u8(lines);
+            multiline = true;
+            notification_type = NotificationType::TunedNozzleMismatch;
+
+            // A system or default printer cannot keep a nozzle list, so the link only says what to do
+            const Preset &printer = wxGetApp().preset_bundle->printers.get_selected_preset();
+            if (!printer.is_system && !printer.is_default)
+            {
+                hypertext = _u8L("Edit nozzles");
+                action_fn = [first_extruder](wxEvtHandler *)
+                {
+                    // The editor is modal, so it opens after the notification has finished drawing
+                    wxGetApp().CallAfter(
+                        [first_extruder]()
+                        {
+                            if (auto *printer_tab = dynamic_cast<TabPrinter *>(
+                                    wxGetApp().get_tab(Preset::TYPE_PRINTER)))
+                                printer_tab->edit_nozzles(first_extruder);
+                        });
+                    return false;
+                };
+            }
+            else
+                hypertext = _u8L("Set up a printer profile to edit its nozzles.");
+        }
+        else if (boost::starts_with(text, Luminary::kSeamGapWideToken))
+        {
+            const std::vector<Luminary::SeamGapWide> wide = Luminary::read_seam_gap_wide(text);
+            if (wide.empty())
+                continue;
+            const Luminary::SeamGapWide first = wide.front();
+            text = Luminary::seam_gap_wide_text(first);
+            multiline = true;
+            notification_type = NotificationType::SeamGapWide;
+            hypertext = _u8L("Click here to set");
+            // The link opens the field this gap's value comes from
+            action_fn = [first](wxEvtHandler *)
+            {
+                if (first.source == Luminary::SeamGapSource::object)
+                {
+                    // An object's own value is shown in its settings, which selecting the object opens
+                    ObjectList *object_list = wxGetApp().obj_list();
+                    if (object_list != nullptr && first.object >= 0 &&
+                        size_t(first.object) < wxGetApp().model().objects.size())
+                    {
+                        object_list->UnselectAll();
+                        object_list->Select(object_list->GetModel()->GetItemById(first.object));
+                        object_list->selection_changed();
+                    }
+                    return false;
+                }
+                if (first.source == Luminary::SeamGapSource::filament)
+                {
+                    // The filament's override is on the page of the extruder that prints the perimeters
+                    auto *filaments = dynamic_cast<TabFilament *>(wxGetApp().get_tab(Preset::TYPE_FILAMENT));
+                    if (filaments == nullptr || (filaments->get_active_extruder() != int(first.extruder) &&
+                                                 !filaments->set_active_extruder(int(first.extruder))))
+                        return false;
+                    wxGetApp().jump_to_option(first.external ? "filament_external_seam_gap_distance"
+                                                             : "filament_seam_gap_distance",
+                                              Preset::TYPE_FILAMENT, boost::nowide::widen("Filament Overrides"));
+                    return false;
+                }
+                wxGetApp().jump_to_option(first.external ? "external_seam_gap_distance" : "seam_gap_distance",
+                                          Preset::TYPE_PRINT, boost::nowide::widen("Layers and perimeters"));
+                return false;
+            };
+        }
+
+        const std::string pushed = _u8L("WARNING:") + "\n" + text;
+#ifdef PREFLIGHT_TEST_HOOKS
+        if (notification_type == NotificationType::NozzleTemperatureAboveMax)
+            temperature_note_texts.push_back(pushed + "\n" + hypertext);
+#endif
         notification_manager->push_notification(notification_type,
                                                 NotificationManager::NotificationLevel::WarningNotificationLevel,
-                                                _u8L("WARNING:") + "\n" + text, hypertext, action_fn, text_after, 0,
-                                                multiline);
+                                                pushed, hypertext, action_fn, text_after, 0, multiline);
     }
 }
 
@@ -3390,7 +4211,7 @@ std::vector<Print::ApplyStatus> apply_to_inactive_beds(Model &model, std::vector
     for (std::size_t bed_index{0}; bed_index < prints.size(); ++bed_index)
     {
         const std::unique_ptr<Print> &print{prints[bed_index]};
-        if (!print || bed_index == s_multiple_beds.get_active_bed())
+        if (!print || int(bed_index) == s_multiple_beds.get_active_bed())
         {
             continue;
         }
@@ -3403,7 +4224,7 @@ std::vector<Print::ApplyStatus> apply_to_inactive_beds(Model &model, std::vector
 void Plater::priv::regenerate_thumbnails(SimpleEvent &)
 {
     const int num{s_multiple_beds.get_number_of_beds()};
-    if (num <= 1 || num > MAX_NUMBER_OF_BEDS)
+    if (num <= 1 || num > int(MAX_NUMBER_OF_BEDS))
     {
         return;
     }
@@ -3443,11 +4264,52 @@ void Plater::priv::regenerate_thumbnails(SimpleEvent &)
     glsafe(glPixelStorei(GL_UNPACK_ALIGNMENT, curr_unpack_alignment));
 }
 
+DynamicPrintConfig Plater::priv::background_full_config() const
+{
+    // Get the config ready. The binary gcode flag depends on Preferences, which the backend has no access to.
+    DynamicPrintConfig full_config = wxGetApp().preset_bundle->full_config();
+    if (full_config.has("binary_gcode"))
+        full_config.set("binary_gcode", bool(full_config.opt_bool("binary_gcode") &&
+                                             wxGetApp().app_config->get_bool("use_binary_gcode_when_supported")));
+
+    // Set printer_model in full_config a model without repo prefix (including inherited profiles)
+    const Preset &selected_printer = wxGetApp().preset_bundle->printers.get_selected_preset();
+    std::string printer_model = selected_printer.config.opt_string("printer_model");
+    const PresetWithVendorProfile &printer_with_vendor =
+        wxGetApp().preset_bundle->printers.get_preset_with_vendor_profile(selected_printer);
+    printer_model = selected_printer.trim_vendor_repo_prefix(printer_model, printer_with_vendor.vendor);
+    full_config.set("printer_model", printer_model);
+
+    if (selected_printer.vendor)
+    {
+        // Passing extra info about preset vendor and version, so these can be inserted as metadata to GCode
+        full_config.set("profile_vendor", selected_printer.vendor->name, true);
+        full_config.set("profile_version", selected_printer.vendor->config_version.to_string(), true);
+    }
+    return full_config;
+}
+
 // Update background processing thread from the current config and Model.
 // Returns a bitmask of UpdateBackgroundProcessReturnState.
 unsigned int Plater::priv::update_background_process(bool force_validation, bool postpone_error_messages)
 {
+    // While a fault is being recovered no print is applied or validated: either could wait on a parked thread
+    if (crash::tainted())
+        return 0;
     //    assert(! s_beds_just_switched || background_process.idle());
+
+    // With a calibration open nothing is applied while the plate cannot be rebuilt, so no print is validated against
+    // a test that was not resolved: the update comes again 100 ms later
+    if (model.calibration() != nullptr)
+    {
+        if (const char *clause = calibration_hold_clause())
+        {
+            note_calibration_held_update(clause);
+            background_process_timer.Start(100, wxTIMER_ONE_SHOT);
+            return UPDATE_BACKGROUND_PROCESS_HELD;
+        }
+        calibration_held_stretch = false;
+    }
 
     int active_bed = s_multiple_beds.get_active_bed();
     background_process.set_temp_output_path(active_bed);
@@ -3474,26 +4336,12 @@ unsigned int Plater::priv::update_background_process(bool force_validation, bool
         return_state = return_state | UPDATE_BACKGROUND_PROCESS_FORCE_RESTART;
     }
 
-    // Get the config ready. The binary gcode flag depends on Preferences, which the backend has no access to.
-    DynamicPrintConfig full_config = wxGetApp().preset_bundle->full_config();
-    if (full_config.has("binary_gcode"))
-        full_config.set("binary_gcode", bool(full_config.opt_bool("binary_gcode") &
-                                             wxGetApp().app_config->get_bool("use_binary_gcode_when_supported")));
+    DynamicPrintConfig full_config = background_full_config();
 
-    // Set printer_model in full_config a model without repo prefix (including inherited profiles)
-    const Preset &selected_printer = wxGetApp().preset_bundle->printers.get_selected_preset();
-    std::string printer_model = selected_printer.config.opt_string("printer_model");
-    const PresetWithVendorProfile &printer_with_vendor =
-        wxGetApp().preset_bundle->printers.get_preset_with_vendor_profile(selected_printer);
-    printer_model = selected_printer.trim_vendor_repo_prefix(printer_model, printer_with_vendor.vendor);
-    full_config.set("printer_model", printer_model);
-
-    if (selected_printer.vendor)
-    {
-        // Passing extra info about preset vendor and version, so these can be inserted as metadata to GCode
-        full_config.set("profile_vendor", selected_printer.vendor->name, true);
-        full_config.set("profile_version", selected_printer.vendor->config_version.to_string(), true);
-    }
+    // The calibration test is resolved against the presets as they are and its plate built, before the print volume
+    // state is read and the print is applied
+    if (model.calibration() != nullptr)
+        update_calibration_plate(full_config);
 
     // If the update_background_process() was not called by the timer, kill the timer,
     // so the update_restart_background_process() will not be called again in vain.
@@ -3516,8 +4364,11 @@ unsigned int Plater::priv::update_background_process(bool force_validation, bool
                                                                          !background_processing_enabled());
                                   apply_statuses[s_multiple_beds.get_active_bed()] = invalidated;
                               });
+    // The crash report notes the active bed's apply only, and only when it changed the print
+    if (invalidated != Print::APPLY_STATUS_UNCHANGED)
+        crash::note_action(crash::Action::PrintApply, active_bed);
 
-    for (std::size_t bed_index{}; bed_index < s_multiple_beds.get_number_of_beds(); ++bed_index)
+    for (int bed_index{}; bed_index < s_multiple_beds.get_number_of_beds(); ++bed_index)
     {
         if (apply_statuses[bed_index] != Print::ApplyStatus::APPLY_STATUS_UNCHANGED)
         {
@@ -3525,6 +4376,8 @@ unsigned int Plater::priv::update_background_process(bool force_validation, bool
         }
     }
 
+    // What the first bed's print refuses with: the calibration's notice gives it where the check gives no cause
+    std::string first_bed_error;
     for (std::size_t bed_index{0}; bed_index < q->p->fff_prints.size(); ++bed_index)
     {
         const std::unique_ptr<Print> &print{q->p->fff_prints[bed_index]};
@@ -3537,6 +4390,8 @@ unsigned int Plater::priv::update_background_process(bool force_validation, bool
                                       {
                                           s_print_statuses[bed_index] = PrintStatus::invalid;
                                       }
+                                      if (bed_index == 0)
+                                          first_bed_error = err;
                                   });
     }
 
@@ -3568,6 +4423,12 @@ unsigned int Plater::priv::update_background_process(bool force_validation, bool
         // Otherwise they will be just refreshed.
         if (preview != nullptr)
         {
+            // An edit made with the Preview and its sidebar up re-slices in place and keeps the layers on
+            // view; any other edit shows the full object once it is sliced.
+            if (background_processing_enabled() && !model.objects.empty())
+                preview->hold_layers();
+            else
+                preview->release_layers();
             // If the preview is not visible, the following line just invalidates the preview,
             // but the G-code paths are calculated first once the preview is made visible.
             reset_gcode_toolpaths();
@@ -3620,8 +4481,11 @@ unsigned int Plater::priv::update_background_process(bool force_validation, bool
         else
         {
             // The print is not valid.
-            // Show error as notification.
-            notification_manager->push_validate_error_notification(err);
+            // Show error as notification. With a calibration open the test's notice says why instead.
+            if (model.calibration() == nullptr)
+                notification_manager->push_validate_error_notification(err);
+            // The typed warnings are of the print as it last validated; the next valid update shows them again
+            close_typed_validation_warnings();
             return_state |= UPDATE_BACKGROUND_PROCESS_INVALID;
         }
     }
@@ -3632,7 +4496,11 @@ unsigned int Plater::priv::update_background_process(bool force_validation, bool
             std::vector<std::string> warnings;
             std::string err = background_process.validate(&warnings);
             if (!err.empty())
+            {
+                // An unchanged, invalid print ends the update here, and the notice is made at this end too
+                finish_calibration_update(first_bed_error);
                 return return_state;
+            }
         }
 
         if (!this->delayed_error_message.empty())
@@ -3650,6 +4518,12 @@ unsigned int Plater::priv::update_background_process(bool force_validation, bool
         show_warning_dialog = false;
     }
 
+    // The warnings under both Tuned for nozzle lines name the extruders the print uses, which the apply above may
+    // have changed whether the print validated or not
+    if (auto *print_tab = dynamic_cast<TabPrint *>(wxGetApp().get_tab(Preset::TYPE_PRINT)))
+        print_tab->update_tuned_nozzle_line();
+    sidebar->update_tuned_nozzle_row();
+
     if (invalidated != Print::APPLY_STATUS_UNCHANGED && was_running && !this->background_process.running() &&
         (return_state & UPDATE_BACKGROUND_PROCESS_RESTART) == 0)
     {
@@ -3662,10 +4536,14 @@ unsigned int Plater::priv::update_background_process(bool force_validation, bool
 
     if ((return_state & UPDATE_BACKGROUND_PROCESS_INVALID) != 0)
     {
-        // Validation of the background data failed.
-        const wxString invalid_str = _L("Invalid data");
-        for (auto btn : {ActionButtonType::Reslice, ActionButtonType::SendGCode, ActionButtonType::Export})
-            sidebar->set_btn_label(btn, invalid_str);
+        // Validation of the background data failed. With a calibration open the test's notice says so, and no
+        // button is relabelled.
+        if (model.calibration() == nullptr)
+        {
+            const wxString invalid_str = _L("Invalid data");
+            for (auto btn : {ActionButtonType::Reslice, ActionButtonType::SendGCode, ActionButtonType::Export})
+                set_action_label(btn, invalid_str);
+        }
         s_print_statuses[s_multiple_beds.get_active_bed()] = PrintStatus::invalid;
         if (wxGetApp().mainframe && wxGetApp().mainframe->m_modern_tabbar)
             wxGetApp().mainframe->m_modern_tabbar->UpdateSliceButtonState(false);
@@ -3677,14 +4555,14 @@ unsigned int Plater::priv::update_background_process(bool force_validation, bool
             (return_state & UPDATE_BACKGROUND_PROCESS_REFRESH_SCENE) != 0)
             notification_manager->set_slicing_progress_hidden();
 
-        sidebar->set_btn_label(ActionButtonType::Export, _(label_btn_export));
-        sidebar->set_btn_label(ActionButtonType::SendGCode, _(label_btn_send));
+        set_action_label(ActionButtonType::Export, _(label_btn_export));
+        set_action_label(ActionButtonType::SendGCode, _(label_btn_send));
         dirty_state.update_from_preview();
 
         const wxString slice_string = background_process.running() && wxGetApp().get_mode() == comSimple
                                           ? _L("Slicing") + dots
                                           : _L("Slice now");
-        sidebar->set_btn_label(ActionButtonType::Reslice, slice_string);
+        set_action_label(ActionButtonType::Reslice, slice_string);
         if (background_process.finished())
             show_action_buttons(false);
         else if (!background_process.empty() &&
@@ -3701,6 +4579,8 @@ unsigned int Plater::priv::update_background_process(bool force_validation, bool
         wxGetApp().mainframe->m_modern_tabbar->UpdateSliceButtonState(
             s_print_statuses[s_multiple_beds.get_active_bed()] == PrintStatus::finished);
 
+    // The notice is made before the Slice button is enabled, whose tooltip gives it
+    finish_calibration_update(first_bed_error);
     this->q->object_list_changed();
     return return_state;
 }
@@ -3714,7 +4594,9 @@ bool Plater::priv::restart_background_process(unsigned int state)
         return false;
     }
 
+    // An update the calibration's plate held applied nothing, so nothing starts from it
     if (!this->background_process.empty() && (state & priv::UPDATE_BACKGROUND_PROCESS_INVALID) == 0 &&
+        (state & priv::UPDATE_BACKGROUND_PROCESS_HELD) == 0 &&
         (((state & UPDATE_BACKGROUND_PROCESS_FORCE_RESTART) != 0 && !this->background_process.finished()) ||
          (state & UPDATE_BACKGROUND_PROCESS_FORCE_EXPORT) != 0 || (state & UPDATE_BACKGROUND_PROCESS_RESTART) != 0))
     {
@@ -3722,9 +4604,13 @@ bool Plater::priv::restart_background_process(unsigned int state)
 
         if (this->background_process.start())
         {
+            crash::note_action(crash::Action::SliceStart, s_multiple_beds.get_active_bed());
             // A slice started while the Preview is up was not asked for by the user, so its completion
             // must not move them; a slice started from Prepare still lands in the Preview.
             sidebar_auto_reslice = sidebar_processing_active();
+            // Only a slice started from the Preview keeps the layers on view.
+            if (!sidebar_auto_reslice && preview != nullptr)
+                preview->release_layers();
             if (!show_warning_dialog)
                 on_slicing_began();
             return true;
@@ -3737,7 +4623,8 @@ void Plater::priv::export_gcode(fs::path output_path, bool output_path_on_remova
 {
     wxCHECK_RET(!(output_path.empty() && upload_job.empty()), "export_gcode: output_path and upload_job empty");
 
-    if (model.objects.empty())
+    // After a fault no G-code is exported or uploaded
+    if (model.objects.empty() || crash::tainted())
         return;
 
     if (background_process.is_export_scheduled())
@@ -3752,6 +4639,13 @@ void Plater::priv::export_gcode(fs::path output_path, bool output_path_on_remova
         DSKY::show_error(q, _L("Slicing is in progress. Export the G-code when it finishes."));
         return;
     }
+
+    // A calibration file is never overwritten, under the name the exported print's statistics finally give the file
+    // either
+    if (const Print *print = background_process.fff_print();
+        print != nullptr && !output_path.empty() &&
+        q->refuses_calibration_target(fs::path(print->print_statistics().finalize_output_path(output_path.string()))))
+        return;
 
     show_warning_dialog = true;
     if (!output_path.empty())
@@ -3780,9 +4674,21 @@ void Plater::priv::export_gcode(fs::path output_path, bool output_path_on_remova
             DSKY::show_error(q, e.what());
             return;
         }
+        // A test's run is recorded under the name its file was written with
+        if (const GCodeObject *text = finished_gcode_text(); text != nullptr && model.calibration() != nullptr)
+        {
+            fs::path written = output_path;
+            if (const Print *print = background_process.fff_print(); print != nullptr)
+                written = print->print_statistics().finalize_output_path(output_path.string());
+            if (const std::optional<Luminary::CalibrationRun> run = make_calibration_run(text->text_buffer(),
+                                                                                         written.filename().string()))
+                append_calibration_run(*run);
+        }
     }
     else
     {
+        // The name the upload is sent under, kept before the job is handed to the queue
+        const std::string sent_name = upload_job.upload_data.upload_path.filename().string();
         // Upload directly from in-memory G-code, no re-slicing needed.
         // Same approach as direct_export_gcode() but routes through the upload queue.
         try
@@ -3796,6 +4702,11 @@ void Plater::priv::export_gcode(fs::path output_path, bool output_path_on_remova
             DSKY::show_error(q, e.what());
             return;
         }
+        // A test's run is recorded when its send has been queued
+        if (const GCodeObject *text = finished_gcode_text(); text != nullptr && model.calibration() != nullptr)
+            if (const std::optional<Luminary::CalibrationRun> run = make_calibration_run(text->text_buffer(),
+                                                                                         sent_name))
+                append_calibration_run(*run);
     }
 }
 
@@ -3866,6 +4777,9 @@ public:
 bool Plater::priv::replace_volume_with_stl(int object_idx, int volume_idx, const fs::path &new_path,
                                            const wxString &snapshot)
 {
+    // A calibration's meshes are its own
+    if (q->calibration_refuses("replace_volume"))
+        return false;
     const std::string path = new_path.string();
     Busy busy(_L("Replace from:") + " " + from_u8(path), q->get_current_canvas3D()->get_wxglcanvas());
 
@@ -3884,6 +4798,14 @@ bool Plater::priv::replace_volume_with_stl(int object_idx, int volume_idx, const
         // error while loading
         busy.reset();
         DSKY::show_error(q, e.what());
+        return false;
+    }
+
+    // A project file that holds settings and no object loads without an error
+    if (new_model.objects.empty() || new_model.objects.front()->volumes.empty())
+    {
+        busy.reset();
+        DSKY::show_error(q, _L("The supplied file couldn't be read because it's empty"));
         return false;
     }
 
@@ -3948,6 +4870,9 @@ bool Plater::priv::replace_volume_with_stl(int object_idx, int volume_idx, const
 
 void Plater::priv::replace_with_stl()
 {
+    // A calibration's meshes are its own
+    if (q->calibration_refuses("replace"))
+        return;
     if (!q->canvas3D()->get_gizmos_manager().check_gizmos_closed_except(GLGizmosManager::EType::Undefined))
         return;
 
@@ -4024,6 +4949,9 @@ static std::vector<std::pair<int, int>> reloadable_volumes(const Model &model, c
 
 void Plater::priv::reload_from_disk()
 {
+    // A calibration's meshes are its own
+    if (q->calibration_refuses("reload"))
+        return;
     // collect selected reloadable ModelVolumes
     std::vector<std::pair<int, int>> selected_volumes = reloadable_volumes(model, get_selection());
 
@@ -4184,10 +5112,12 @@ void Plater::priv::reload_from_disk()
                 int new_object_idx = -1;
                 bool match_found = false;
                 // take idxs from the matching volume
-                if (has_source && old_volume->source.object_idx < int(new_model.objects.size()))
+                // A project's source indices can be missing (-1) or written out of range
+                if (has_source && old_volume->source.object_idx >= 0 &&
+                    old_volume->source.object_idx < int(new_model.objects.size()))
                 {
                     const ModelObject *obj = new_model.objects[old_volume->source.object_idx];
-                    if (old_volume->source.volume_idx < int(obj->volumes.size()))
+                    if (old_volume->source.volume_idx >= 0 && old_volume->source.volume_idx < int(obj->volumes.size()))
                     {
                         if (obj->volumes[old_volume->source.volume_idx]->name == old_volume->name)
                         {
@@ -4297,6 +5227,9 @@ void Plater::priv::reload_from_disk()
 
 void Plater::priv::reload_all_from_disk()
 {
+    // A calibration's meshes are its own
+    if (q->calibration_refuses("reload_all"))
+        return;
     if (model.objects.empty())
         return;
 
@@ -4321,6 +5254,11 @@ void Plater::priv::set_current_panel(wxPanel *panel)
     if (std::find(panels.begin(), panels.end(), panel) == panels.end())
         return;
 
+    // The calibration window's pending edit is committed before the view changes, where the plate can be rebuilt;
+    // the panel switches either way, and an edit not committed stays pending
+    if (model.calibration() != nullptr && q->calibration_can_rebuild())
+        take_calibration_pending_edit();
+
 #ifdef __WXMAC__
     bool force_render = (current_panel != nullptr);
 #endif // __WXMAC__
@@ -4335,6 +5273,9 @@ void Plater::priv::set_current_panel(wxPanel *panel)
             return;
         else
         {
+            // Another plate holds other objects: it shows in full.
+            if (preview != nullptr)
+                preview->release_layers();
             update_background_process();
         }
     }
@@ -4348,7 +5289,7 @@ void Plater::priv::set_current_panel(wxPanel *panel)
     if (slice_on_entry)
     {
         preview->get_canvas3d()->load_gcode_shells();
-        preview->get_canvas3d()->set_shell_progress_height(0.0);
+        preview->get_canvas3d()->set_shell_progress(0.0);
     }
 
     wxPanel *old_panel = current_panel;
@@ -4386,6 +5327,16 @@ void Plater::priv::set_current_panel(wxPanel *panel)
             p->Show();
         }
     }
+#ifdef _WIN32
+    // The sidebar is a child of the panel it floats over. One that stays shown moves to the new panel before the
+    // old one hides, so it never hides with the old panel.
+    if (sidebar->IsShown() && sidebar_wanted() && sidebar->GetParent() != current_panel)
+        sidebar->Reparent(current_panel);
+    // The Preview's canvas is left holding the background alone, so the next time the Preview is shown it never
+    // shows a slice that has changed since
+    if (old_panel == preview && current_panel != preview)
+        preview->get_canvas3d()->present_background_frame();
+#endif
     // then set to invisible the other
     for (wxPanel *p : panels)
     {
@@ -4403,8 +5354,13 @@ void Plater::priv::set_current_panel(wxPanel *panel)
     // its first paint, and the work below (starting the slice) runs before the event loop would paint. Presenting
     // a frame now, with the canvas shown and laid out, puts a complete image on screen first.
     if (old_panel != current_panel)
+    {
         if (GLCanvas3D *canvas = get_current_canvas3D(); canvas != nullptr)
             canvas->render();
+        // The sidebar paints what it has pending now as well, before that work starts
+        if (sidebar->IsShown())
+            paint_pending_now(sidebar);
+    }
 #endif
 
     if (current_panel == view3D)
@@ -4446,7 +5402,11 @@ void Plater::priv::set_current_panel(wxPanel *panel)
     else if (current_panel == preview)
     {
         if (old_panel == view3D)
+        {
             view3D->get_canvas3d()->unbind_event_handlers();
+            // Coming from Prepare, the Preview opens on the full object.
+            preview->release_layers();
+        }
 
         preview->get_canvas3d()->bind_event_handlers();
 
@@ -4502,28 +5462,11 @@ void Plater::priv::on_slicing_update(SlicingStatusEvent &evt)
 
         if (preview && preview->IsShown() && evt.status.percent >= 0 && evt.status.percent <= 100)
         {
-            // Get max Z height from the print
-            double max_z = 0.0;
-            const Print *print = background_process.fff_print();
-            if (print)
-            {
-                for (const auto *obj : print->objects())
-                {
-                    if (!obj->layers().empty())
-                    {
-                        max_z = std::max(max_z, obj->layers().back()->print_z);
-                    }
-                }
-            }
-
-            // Calculate current Z height based on progress percentage
-            if (max_z > 0.0)
-            {
-                const double progress_z = (evt.status.percent / 100.0) * max_z;
-                preview->get_canvas3d()->set_shell_progress_height(progress_z);
-                preview->get_canvas3d()->set_as_dirty();
-                preview->get_canvas3d()->request_extra_frame();
-            }
+            // The shells scale the progress by their own height: the print's layers belong to the slicing thread,
+            // which deletes and rebuilds them while this event waits in the queue
+            preview->get_canvas3d()->set_shell_progress(evt.status.percent / 100.0);
+            preview->get_canvas3d()->set_as_dirty();
+            preview->get_canvas3d()->request_extra_frame();
         }
     }
 
@@ -4662,7 +5605,7 @@ void Plater::priv::on_slicing_began()
 
     if (preview && preview->IsShown())
     {
-        preview->get_canvas3d()->set_shell_progress_height(0.0);
+        preview->get_canvas3d()->set_shell_progress(0.0);
         preview->get_canvas3d()->set_as_dirty();
         preview->get_canvas3d()->request_extra_frame();
     }
@@ -4739,6 +5682,9 @@ void Plater::priv::on_process_completed(SlicingProcessCompletedEvent &evt)
     // slice; handling it would stop the running one. The newer slice reports on its own.
     if (this->background_process.in_flight())
         return;
+    // An open test's rows are built again however the process ended
+    if (model.calibration() != nullptr)
+        raise_calibration_rows();
 
     // Stop the background task, wait until the thread goes into the "Idle" state.
     // At this point of time the thread should be either finished or canceled,
@@ -4778,7 +5724,7 @@ void Plater::priv::on_process_completed(SlicingProcessCompletedEvent &evt)
         {
             const wxString invalid_str = _L("Invalid data");
             for (auto btn : {ActionButtonType::Reslice, ActionButtonType::SendGCode, ActionButtonType::Export})
-                sidebar->set_btn_label(btn, invalid_str);
+                set_action_label(btn, invalid_str);
         }
         has_error = true;
 
@@ -4801,7 +5747,16 @@ void Plater::priv::on_process_completed(SlicingProcessCompletedEvent &evt)
     if (evt.cancelled())
     {
         this->notification_manager->set_slicing_progress_canceled(_u8L("Slicing Cancelled."));
-        s_print_statuses[s_multiple_beds.get_active_bed()] = PrintStatus::idle;
+        // A slice cancelled by a change that made the print invalid leaves the print invalid, not idle
+        if (!background_process.empty() && !background_process.validate().empty())
+        {
+            s_print_statuses[s_multiple_beds.get_active_bed()] = PrintStatus::invalid;
+            DBG_COUNT_LOAD("PRINT_STATUS_KEPT_INVALID");
+            kept_invalid_reason = "cancelled";
+            dbg_log(DBG_ALL, 0., "CALLOCK", "KEPT_INVALID reason=cancelled");
+        }
+        else
+            s_print_statuses[s_multiple_beds.get_active_bed()] = PrintStatus::idle;
         if (wxGetApp().mainframe && wxGetApp().mainframe->m_modern_tabbar)
             wxGetApp().mainframe->m_modern_tabbar->UpdateSliceButtonState(false);
     }
@@ -4848,7 +5803,7 @@ void Plater::priv::on_process_completed(SlicingProcessCompletedEvent &evt)
     if (evt.cancelled())
     {
         if (wxGetApp().get_mode() == comSimple)
-            sidebar->set_btn_label(ActionButtonType::Reslice, "Slice now");
+            set_action_label(ActionButtonType::Reslice, "Slice now");
         show_action_buttons(true);
     }
     else
@@ -4902,6 +5857,9 @@ void Plater::priv::on_action_split_volumes(SimpleEvent &)
 
 void Plater::priv::on_action_layersediting(SimpleEvent &)
 {
+    // A calibration's layers are its own
+    if (q->calibration_refuses("layers_editing_toolbar"))
+        return;
     const bool enable_layersediting = !view3D->is_layers_editing_enabled();
     view3D->enable_layers_editing(enable_layersediting);
     if (enable_layersediting)
@@ -5033,7 +5991,91 @@ void Plater::priv::on_preview_left_click(RBtnEvent &evt)
             selection.add_instance(object_idx, instance_idx, !shift);
     }
 
-    canvas->update_gizmos_on_off_state();
+    preview_selection_changed();
+}
+
+void Plater::priv::on_preview_rectangle_select(const Vec2d &corner_min, const Vec2d &corner_max, bool deselect)
+{
+    GLCanvas3D *preview_canvas = preview->get_canvas3d();
+    if (preview_canvas == nullptr)
+        return;
+
+    std::set<std::pair<int, int>> hits;
+    auto add_hit = [this, &hits](const GLVolume &shell)
+    {
+        const int object_idx = shell.composite_id.object_id;
+        const int instance_idx = shell.composite_id.instance_id;
+        if (object_idx >= 0 && object_idx < int(model.objects.size()) && instance_idx >= 0 &&
+            instance_idx < int(model.objects[object_idx]->instances.size()))
+            hits.emplace(object_idx, instance_idx);
+    };
+
+    // The shells project into canvas pixels, the corners are logical ones.
+    const double scale = double(preview_canvas->get_canvas_size().get_scale_factor());
+    const Vec2d rect_min = corner_min * scale;
+    const Vec2d rect_max = corner_max * scale;
+
+    // A shell is inside when a point of its convex hull, or of its bounding box when it has no hull, projects
+    // into the rectangle.
+    for (const GLVolume *shell : preview_canvas->get_gcode_viewer().get_shells_volumes().volumes)
+    {
+        if (shell == nullptr || shell->composite_id.volume_id < 0 || shell->is_wipe_tower())
+            continue;
+        std::vector<Vec3d> points;
+        const TriangleMesh *hull = shell->convex_hull();
+        if (hull != nullptr && !hull->its.vertices.empty())
+        {
+            const Transform3d world_matrix = shell->world_matrix();
+            points.reserve(hull->its.vertices.size());
+            for (const Vec3f &v : hull->its.vertices)
+                points.emplace_back(world_matrix * v.cast<double>());
+        }
+        else
+        {
+            const BoundingBoxf3 &bb = shell->transformed_bounding_box();
+            for (int c = 0; c < 8; ++c)
+                points.emplace_back((c & 1) ? bb.max.x() : bb.min.x(), (c & 2) ? bb.max.y() : bb.min.y(),
+                                    (c & 4) ? bb.max.z() : bb.min.z());
+        }
+        for (const Point &p : CameraUtils::project(camera, points))
+        {
+            if (double(p.x()) >= rect_min.x() && double(p.x()) <= rect_max.x() && double(p.y()) >= rect_min.y() &&
+                double(p.y()) <= rect_max.y())
+            {
+                add_hit(*shell);
+                break;
+            }
+        }
+    }
+
+    // A rectangle drawn inside one object's silhouette holds none of its hull points: the shell under its center
+    // or a corner counts too.
+    const Vec2d samples[5] = {0.5 * (corner_min + corner_max), corner_min, corner_max,
+                              Vec2d(corner_min.x(), corner_max.y()), Vec2d(corner_max.x(), corner_min.y())};
+    for (const Vec2d &sample : samples)
+        if (const GLVolume *shell = preview_shell_at(sample); shell != nullptr && !shell->is_wipe_tower())
+            add_hit(*shell);
+
+    Selection &selection = view3D->get_canvas3d()->get_selection();
+    if (deselect)
+    {
+        for (const auto &[object_idx, instance_idx] : hits)
+            selection.remove_instance(object_idx, instance_idx);
+    }
+    else
+    {
+        if (!wxGetKeyState(WXK_CONTROL))
+            selection.remove_all();
+        for (const auto &[object_idx, instance_idx] : hits)
+            selection.add_instance(object_idx, instance_idx, false);
+    }
+
+    preview_selection_changed();
+}
+
+void Plater::priv::preview_selection_changed()
+{
+    view3D->get_canvas3d()->update_gizmos_on_off_state();
     if (auto obj_list = wxGetApp().obj_list())
         obj_list->update_selections();
     selection_changed();
@@ -5261,7 +6303,7 @@ wxString Plater::priv::get_project_filename(const wxString &extension) const
     return m_project_filename.empty() ? "" : m_project_filename + extension;
 }
 
-void Plater::priv::set_project_filename(const wxString &filename)
+void Plater::priv::set_project_filename(const wxString &filename, bool add_to_recent)
 {
     boost::filesystem::path full_path = into_path(filename);
     boost::filesystem::path ext = full_path.extension();
@@ -5286,7 +6328,7 @@ void Plater::priv::set_project_filename(const wxString &filename)
     const fs::path temp_path = wxStandardPaths::Get().GetTempDir().utf8_str().data();
     bool in_temp = (temp_path == full_path.parent_path().make_preferred());
 
-    if (!filename.empty() && !in_temp)
+    if (add_to_recent && !filename.empty() && !in_temp)
         wxGetApp().mainframe->add_to_recent_projects(filename);
 }
 
@@ -5300,6 +6342,7 @@ void Plater::priv::init_notification_manager()
     {
         if (this->background_process.idle())
             return false;
+        crash::note_action(crash::Action::Cancel);
         this->background_process.stop();
         return true;
     };
@@ -5663,6 +6706,10 @@ bool Plater::priv::can_arrange() const
 {
     if (model.objects.empty() || !m_worker.is_idle())
         return false;
+    // An open calibration test with no bands cannot be built, so Arrange has no places to put its objects at
+    if (const Luminary::CalibrationPtr &calibration = model.calibration();
+        calibration != nullptr && calibration->resolved().bands.empty())
+        return false;
     return q->canvas3D()->get_gizmos_manager().get_current_type() == GLGizmosManager::Undefined;
 }
 
@@ -5694,10 +6741,14 @@ void Plater::priv::show_action_buttons(const bool ready_to_slice_) const
         RemovableDriveManager::RemovableDrivesStatus removable_media_status;
         if (!ready_to_slice)
             removable_media_status = wxGetApp().removable_drive_manager()->status();
-        if (sidebar->show_reslice(ready_to_slice) | sidebar->show_export(!ready_to_slice) |
-            sidebar->show_send(send_gcode_shown && !ready_to_slice) |
-            sidebar->show_connect(connect_gcode_shown && !ready_to_slice) |
-            sidebar->show_export_removable(!ready_to_slice && removable_media_status.has_removable_drives))
+        // Every call runs, since each one shows or hides its own button
+        bool updated{sidebar->show_reslice(ready_to_slice)};
+        updated = sidebar->show_export(!ready_to_slice) || updated;
+        updated = sidebar->show_send(send_gcode_shown && !ready_to_slice) || updated;
+        updated = sidebar->show_connect(connect_gcode_shown && !ready_to_slice) || updated;
+        updated = sidebar->show_export_removable(!ready_to_slice && removable_media_status.has_removable_drives) ||
+                  updated;
+        if (updated)
             sidebar->Layout();
     }
 
@@ -5733,7 +6784,7 @@ void Plater::priv::show_autoslicing_action_buttons() const
     }
 
     bool all_finished{true};
-    for (std::size_t bed_index{}; bed_index < s_multiple_beds.get_number_of_beds(); ++bed_index)
+    for (int bed_index{}; bed_index < s_multiple_beds.get_number_of_beds(); ++bed_index)
     {
         const std::unique_ptr<Print> &print{this->fff_prints[bed_index]};
         if (!print->finished() && is_sliceable(s_print_statuses[bed_index]))
@@ -5778,11 +6829,29 @@ int Plater::priv::get_active_snapshot_index()
     return it - ss_stack.begin();
 }
 
+// Workflow actions in progress (Plater::CrashActionNote): the snapshots they take are not noted as other edits
+static int s_crash_action_depth = 0;
+
+Plater::CrashActionNote::CrashActionNote(crash::Action action, bool note)
+{
+    if (note && s_crash_action_depth == 0)
+        crash::note_action(action);
+    ++s_crash_action_depth;
+}
+
+Plater::CrashActionNote::~CrashActionNote()
+{
+    --s_crash_action_depth;
+}
+
 void Plater::priv::take_snapshot(const std::string &snapshot_name, const UndoRedo::SnapshotType snapshot_type)
 {
     if (m_prevent_snapshots > 0)
         return;
     assert(m_prevent_snapshots >= 0);
+    // A snapshot no workflow action notes is an other edit in the crash report's user actions
+    if (s_crash_action_depth == 0)
+        crash::note_action(crash::Action::EditOther);
     UndoRedo::SnapshotData snapshot_data;
     snapshot_data.snapshot_type = snapshot_type;
     if (this->view3D->is_layers_editing_enabled())
@@ -5797,8 +6866,10 @@ void Plater::priv::take_snapshot(const std::string &snapshot_name, const UndoRed
 
     const GLGizmosManager &gizmos = view3D->get_canvas3d()->get_gizmos_manager();
 
+    // With a calibration open a project separator always clears the stack, so that no snapshot of the test's objects
+    // can be reached by an undo once the test ends
     if (snapshot_type == UndoRedo::SnapshotType::ProjectSeparator &&
-        get_config_bool("clear_undo_redo_stack_on_new_project"))
+        (get_config_bool("clear_undo_redo_stack_on_new_project") || model.calibration() != nullptr))
         this->undo_redo_stack().clear();
     this->undo_redo_stack().take_snapshot(snapshot_name, model, view3D->get_canvas3d()->get_selection(), gizmos,
                                           snapshot_data);
@@ -5826,6 +6897,7 @@ void Plater::priv::take_snapshot(const std::string &snapshot_name, const UndoRed
 
 void Plater::priv::undo()
 {
+    Plater::CrashActionNote crash_note(crash::Action::Undo);
     const std::vector<UndoRedo::Snapshot> &snapshots = this->undo_redo_stack().snapshots();
     auto it_current = std::lower_bound(snapshots.begin(), snapshots.end(),
                                        UndoRedo::Snapshot(this->undo_redo_stack().active_snapshot_time()));
@@ -5842,6 +6914,7 @@ void Plater::priv::undo()
 
 void Plater::priv::redo()
 {
+    Plater::CrashActionNote crash_note(crash::Action::Redo);
     const std::vector<UndoRedo::Snapshot> &snapshots = this->undo_redo_stack().snapshots();
     auto it_current = std::lower_bound(snapshots.begin(), snapshots.end(),
                                        UndoRedo::Snapshot(this->undo_redo_stack().active_snapshot_time()));
@@ -5859,6 +6932,13 @@ void Plater::priv::undo_redo_to(size_t time_to_load)
 
 void Plater::priv::undo_redo_to(std::vector<UndoRedo::Snapshot>::const_iterator it_snapshot)
 {
+    // With a calibration open no undo or redo runs while the plate cannot be rebuilt
+    if (model.calibration() != nullptr)
+        if (const char *clause = calibration_hold_clause())
+        {
+            note_calibration_action_held("undo", clause);
+            return;
+        }
     // Make sure that no updating function calls take_snapshot until we are done.
     SuppressSnapshots snapshot_supressor(q);
 
@@ -5920,10 +7000,17 @@ void Plater::priv::update_after_undo_redo(const UndoRedo::Snapshot &snapshot, bo
     // before the scene and the object list read the model
     if (const size_t count = size_t(std::max(1, wxGetApp().extruders_edited_cnt())); model.has_extruders_above(count))
     {
+        // The reset is the application's own and no path round the calibration's lock: the seal follows it where it
+        // was whole before, and a change it did not hold stays for the next update to count
+        const bool reseal = calibration_seal_whole();
         const size_t reset = model.reset_extruders_above(count);
+        if (reseal)
+            take_calibration_seal();
         DBG_COUNT_LOAD("EXTRUDER_ASSIGNMENTS_RESET_ON_UNDO");
         GuiBudget::measure("extruders.assignments_reset_on_undo", static_cast<long long>(reset));
     }
+    // A step back or forward is made with the lock's leave: a calibration test's instances stand where it put them
+    keep_calibration_places();
     this->view3D->get_canvas3d()->get_selection().clear();
     // Update volumes from the deserializd model, always stop / update the background processing.
     this->update((unsigned int) UpdateParams::FORCE_BACKGROUND_PROCESSING_UPDATE |
@@ -6074,6 +7161,8 @@ void Plater::new_project()
             return;
     }
 
+    // A pending edit of a calibration test that ends here is dropped, not committed by the switch of view
+    clear_calibration_pending_edit();
     p->select_view_3D("3D");
     take_snapshot(_L("New Project"), UndoRedo::SnapshotType::ProjectSeparator);
     Plater::SuppressSnapshots suppress(this);
@@ -6098,11 +7187,40 @@ void Plater::load_project()
     load_project(input_file);
 }
 
+// Whether Save writes back to this file. Save writes the open project's path with its last extension replaced by
+// ".3mf": another file for a project named .zip, and for another letter case of the extension where the file system
+// tells letter cases apart. A file directly in the temporary folder is a copy that its opener removes.
+static bool save_writes_back_to(const fs::path &file)
+{
+    const fs::path temp_path = wxStandardPaths::Get().GetTempDir().utf8_str().data();
+    if (temp_path == file.parent_path().make_preferred())
+        return false;
+    fs::path saved = file;
+    saved.replace_extension(".3mf");
+    if (saved == file)
+        return true;
+    // Another spelling of the same file
+    boost::system::error_code ec;
+    return fs::equivalent(file, saved, ec) && !ec;
+}
+
 void Plater::load_project(const wxString &filename)
 {
     if (filename.empty())
         return;
 
+    // A calibration test opens only from the Calibration menu. A calibration file, known by its content whatever its
+    // ending, is refused here: after the open project's questions, which every caller has asked, and before anything
+    // of the project or the plate changes.
+    if (Luminary::is_calibration_3mf(into_path(filename).string()))
+    {
+        show_calibration_as_plain_input(this, into_path(filename), "open_project");
+        return;
+    }
+
+    // A pending edit of a calibration test that ends here is dropped, not committed
+    clear_calibration_pending_edit();
+    CrashActionNote crash_note(crash::Action::LoadProject);
     // Take the Undo / Redo snapshot.
     Plater::TakeSnapshot snapshot(this,
                                   _L("Load Project") + ": " +
@@ -6115,9 +7233,24 @@ void Plater::load_project(const wxString &filename)
     ScopeGuard guard([]() { s_multiple_beds.set_loading_project_flag(false); });
 
     const std::vector<fs::path> &input_paths = {into_path(filename)};
-    if (!load_files(input_paths).empty())
+    bool project_loaded = false;
+    const bool objects_loaded = !p->load_files(input_paths, true, true, false, &project_loaded).empty();
+    // A project that holds settings and no object is open as that project too, where Save writes back to its file
+    bool named_without_object = false;
+    if (!objects_loaded && project_loaded)
     {
-        // At least one file was loaded.
+        named_without_object = save_writes_back_to(input_paths.front());
+        if (named_without_object)
+            DBG_COUNT_LOAD("PROJECT_OPENED_WITHOUT_OBJECT");
+        else
+        {
+            DBG_COUNT_LOAD("PROJECT_NOT_NAMED_SAVE_ELSEWHERE");
+            BOOST_LOG_TRIVIAL(warning) << "Project without objects not named, Save would write another file: "
+                                       << input_paths.front().string();
+        }
+    }
+    if (objects_loaded || named_without_object)
+    {
         p->set_project_filename(filename);
         // Save the names of active presets and project specific config into ProjectDirtyStateManager.
         reset_project_dirty_initial_presets();
@@ -6130,10 +7263,15 @@ void Plater::load_project(const wxString &filename)
 
 void Plater::add_model(bool imperial_units /* = false*/)
 {
+    // Nothing is added to a calibration's plate, refused before the files are asked for
+    if (calibration_refuses("add_model"))
+        return;
     wxArrayString input_files;
     wxGetApp().import_model(this, input_files);
     if (input_files.empty())
         return;
+
+    CrashActionNote crash_note(crash::Action::AddPart);
 
     std::vector<fs::path> paths;
     for (const auto &file : input_files)
@@ -6170,6 +7308,12 @@ void Plater::import_zip_archive()
     wxGetApp().import_zip(this, input_file);
     if (input_file.empty())
         return;
+    // A calibration file given as the archive is refused here, so that it is counted as the import's
+    if (Luminary::is_calibration_3mf(into_path(input_file).string()))
+    {
+        show_calibration_as_plain_input(this, into_path(input_file), "zip_import");
+        return;
+    }
 
     wxArrayString arr;
     arr.Add(input_file);
@@ -6178,6 +7322,9 @@ void Plater::import_zip_archive()
 
 void Plater::extract_config_from_project()
 {
+    // A calibration's plate takes no project's configuration, refused before the file is asked for
+    if (calibration_refuses("import_config"))
+        return;
     wxString input_file;
     wxGetApp().load_project(this, input_file);
 
@@ -6204,6 +7351,7 @@ void Plater::load_gcode(const wxString &filename)
     // cleanup view before to start loading/processing
     std::for_each(p->gcode_results.begin(), p->gcode_results.end(), [](auto &g) { g.reset(); });
     reset_gcode_toolpaths();
+    p->preview->release_layers();
     p->preview->reload_print();
     p->get_current_canvas3D()->render();
 
@@ -6360,6 +7508,10 @@ void Plater::convert_gcode_to_ascii()
         }
     }
 
+    // The output is named from the input and asks no path: a calibration file of that name is never overwritten
+    if (refuses_calibration_target(fs::path(output_file)))
+        return;
+
     const bool exists = boost::filesystem::exists(output_file);
     if (exists)
     {
@@ -6451,6 +7603,10 @@ void Plater::convert_gcode_to_binary()
                 return;
         }
     }
+
+    // The output is named from the input and asks no path: a calibration file of that name is never overwritten
+    if (refuses_calibration_target(fs::path(output_file)))
+        return;
 
     const bool exists = boost::filesystem::exists(output_file);
     if (exists)
@@ -7067,7 +8223,8 @@ void ProjectDropDialog::on_dpi_changed(const wxRect &suggested_rect)
 bool Plater::load_files(const wxArrayString &filenames, bool delete_after_load /*=false*/)
 {
     const std::regex pattern_drop(".*[.](stl|obj|amf|3mf|step|stp|zip)", std::regex::icase);
-    const std::regex pattern_gcode_drop(".*[.](gcode|g|bgcode|bgc)", std::regex::icase);
+    // Every extension is_gcode_file accepts, so a dropped or handed-over file the viewer can open is not ignored
+    const std::regex pattern_gcode_drop(".*[.](gcode|gco|g|ngc|bgcode|bgc)", std::regex::icase);
 
     std::vector<fs::path> paths;
 
@@ -7113,6 +8270,24 @@ bool Plater::load_files(const wxArrayString &filenames, bool delete_after_load /
         // Likely all paths processed were gcodes, for which a G-code viewer instance has hopefully been started.
         return false;
 
+    // A calibration test opens only from the Calibration menu. An arrival that contains a calibration file, known by
+    // its content whatever its ending, is refused before any question and outside every snapshot: nothing of it is
+    // loaded, and the box shows the name of its first calibration file.
+    {
+        std::vector<std::string> names;
+        for (const fs::path &path : paths)
+            names.push_back(path.string());
+        const Luminary::CalibrationArrival arrival = Luminary::calibration_arrival(names);
+        if (arrival != Luminary::CalibrationArrival::NotACalibration)
+        {
+            const auto first = std::find_if(paths.begin(), paths.end(), [](const fs::path &path)
+                                            { return Luminary::is_calibration_3mf(path.string()); });
+            show_calibration_as_plain_input(this, first != paths.end() ? *first : paths.front(),
+                                            arrival == Luminary::CalibrationArrival::Open ? "alone" : "several");
+            return false;
+        }
+    }
+
     // searches for project files
 
     bool load_just_one_file = paths.size() == 1;
@@ -7136,8 +8311,12 @@ bool Plater::load_files(const wxArrayString &filenames, bool delete_after_load /
             ProjectDropDialog::LoadType load_type = ProjectDropDialog::LoadType::Unknown;
             {
                 if (boost::algorithm::iends_with(filename, ".3mf") &&
-                    (!file_info.has_config && !file_info.generator_version.has_value()))
+                    (!file_info.has_config && !file_info.saved_by_preflight))
                 {
+                    // Geometry alone only adds objects, so an open calibration test refuses it before the notice
+                    // and the undo step
+                    if (calibration_refuses("drop_model_3mf"))
+                        return false;
                     // No config and not preFlight - load geometry only.
                     // Warn if the file came from another slicer (has Application tag).
                     if (!file_info.generator_application.empty())
@@ -7185,7 +8364,14 @@ bool Plater::load_files(const wxArrayString &filenames, bool delete_after_load /
             }
             case ProjectDropDialog::LoadType::LoadGeometry:
             {
-                //                Plater::TakeSnapshot snapshot(this, _L("Import Object"));
+                // An open calibration test refuses the import before its undo step is taken
+                if (calibration_refuses("drop_project_geometry"))
+                    return false;
+                // The import is one undo step of its own, as any other loaded file is
+                wxString snapshot_label = _L("Load File");
+                snapshot_label += ": ";
+                snapshot_label += from_path(it->filename());
+                Plater::TakeSnapshot snapshot(this, snapshot_label);
                 load_files({*it}, true, false);
                 break;
             }
@@ -7229,6 +8415,11 @@ bool Plater::load_files(const wxArrayString &filenames, bool delete_after_load /
         else if (handle_as_project)
             load_config = false;
     }
+
+    // The files left only add objects, so an open calibration test refuses them before the question and the undo
+    // step. A single project and an archive are handled above, where opening a project ends the test.
+    if (calibration_refuses("drop_files"))
+        return false;
 
     if (!load_config)
     {
@@ -7325,15 +8516,6 @@ void Plater::show_view3D_labels(bool show)
     p->show_view3D_labels(show);
 }
 
-bool Plater::is_legend_shown() const
-{
-    return p->is_legend_shown();
-}
-void Plater::show_legend(bool show)
-{
-    p->show_legend(show);
-}
-
 bool Plater::is_sidebar_collapsed() const
 {
     return p->is_sidebar_collapsed();
@@ -7367,6 +8549,9 @@ void Plater::reset()
 }
 void Plater::reset_with_confirm()
 {
+    // A calibration's objects are its own, refused before the question is asked
+    if (calibration_refuses("delete_all_confirm"))
+        return;
     if (p->model.objects.empty() ||
         //wxMessageDialog(static_cast<wxWindow*>(this), _L("All objects will be removed, continue?"), wxString(PREFLIGHT_APP_NAME) + " - " + _L("Delete all"), wxYES_NO | wxCANCEL | wxYES_DEFAULT | wxCENTRE).ShowModal() == wxID_YES)
         MessageDialog(static_cast<wxWindow *>(this), _L("All objects will be removed, continue?"),
@@ -7383,6 +8568,9 @@ bool Plater::delete_object_from_model(size_t obj_idx)
 
 void Plater::remove_selected()
 {
+    // A calibration's objects are its own
+    if (calibration_refuses("remove_selected"))
+        return;
     if (p->get_selection().is_empty())
         return;
 
@@ -7393,6 +8581,7 @@ void Plater::remove_selected()
     if (canvas3D()->get_gizmos_manager().process_delete_key())
         return;
 
+    CrashActionNote crash_note(crash::Action::Delete);
     Plater::TakeSnapshot snapshot(this, _L("Delete Selected Objects"));
     get_ui_job_worker().cancel_all();
     p->view3D->delete_selected();
@@ -7400,6 +8589,9 @@ void Plater::remove_selected()
 
 void Plater::increase_instances(size_t num, int obj_idx, int inst_idx)
 {
+    // The copies a calibration makes are its own
+    if (calibration_refuses("copies_more"))
+        return;
     if (!can_increase_instances())
     {
         return;
@@ -7463,6 +8655,9 @@ void Plater::increase_instances(size_t num, int obj_idx, int inst_idx)
 
 void Plater::decrease_instances(size_t num, int obj_idx /* = -1*/)
 {
+    // The copies a calibration makes are its own
+    if (calibration_refuses("copies_fewer"))
+        return;
     if (!can_decrease_instances(obj_idx))
     {
         return;
@@ -7519,6 +8714,9 @@ static long GetNumberFromUser(const wxString &msg, const wxString &prompt, const
 
 void Plater::set_number_of_copies()
 {
+    // The copies a calibration makes are its own, refused before the number is asked for
+    if (calibration_refuses("copies_set"))
+        return;
     const auto obj_idxs = get_selection().get_object_idxs();
     if (obj_idxs.empty())
         return;
@@ -7549,13 +8747,16 @@ void Plater::set_number_of_copies()
 
 void Plater::fill_bed_with_instances()
 {
+    // The copies a calibration makes are its own
+    if (calibration_refuses("fill_bed"))
+        return;
     auto &w = get_ui_job_worker();
     if (w.is_idle())
     {
         FillBedJob2::Callbacks cbs;
         cbs.on_processed = [this](arr2::ArrangeTaskBase &t)
         {
-            p->take_snapshot(_L("Fill bed"));
+            p->take_snapshot(_L("Fill plate"));
         };
 
         auto scene = arr2::Scene{build_scene(*this, ArrangeSelectionMode::CurrentBedSelectionOnly)};
@@ -7596,6 +8797,8 @@ void Plater::fill_bed_with_instances()
         };
 
         replace_job(w, std::make_unique<FillBedJob2>(std::move(scene), cbs));
+        // Holds the open of a calibration test until the job has ended, as an arrange does
+        p->calibration_arrange_running = true;
     }
 }
 
@@ -7611,6 +8814,9 @@ void Plater::scale_selection_to_fit_print_volume()
 
 void Plater::convert_unit(ConversionType conv_type)
 {
+    // A calibration's objects stand as built
+    if (calibration_refuses("convert"))
+        return;
     std::vector<int> obj_idxs, volume_idxs;
     wxGetApp().obj_list()->get_selection_indexes(obj_idxs, volume_idxs);
     if (obj_idxs.empty() && volume_idxs.empty())
@@ -7656,12 +8862,19 @@ void Plater::convert_unit(ConversionType conv_type)
 
 void Plater::toggle_layers_editing(bool enable)
 {
+    // A calibration's layers are its own
+    if (calibration_refuses("layers_editing"))
+        return;
     if (canvas3D()->is_layers_editing_enabled() != enable)
         canvas3D()->force_main_toolbar_left_action(canvas3D()->get_main_toolbar_item_id("layersediting"));
 }
 
 void Plater::apply_cut_object_to_model(size_t obj_idx, const ModelObjectPtrs &new_objects)
 {
+    // A calibration's objects stand as built
+    if (calibration_refuses("cut"))
+        return;
+    CrashActionNote crash_note(crash::Action::Cut);
     const int active_bed{s_multiple_beds.get_active_bed()};
 
     const ModelInstancePtrs &instances{model().objects[obj_idx]->instances};
@@ -7743,7 +8956,7 @@ std::optional<fs::path> Plater::get_default_output_file()
         }
         const std::string path{
             this->p->background_process.output_filepath_for_project(into_path(get_project_filename(".3mf")))};
-        return fs::path(Luminary::fold_utf8_to_ascii(path));
+        return p->calibration_default_output(fs::path(Luminary::fold_utf8_to_ascii(path)));
     }
     catch (const Luminary::PlaceholderParserError &ex)
     {
@@ -7802,16 +9015,29 @@ std::optional<wxString> Plater::check_output_path_has_error(const boost::filesys
 
 std::optional<fs::path> Plater::get_output_path(const std::string &start_dir, const fs::path &default_output_file)
 {
-    const std::string ext = default_output_file.extension().string();
-    wxFileDialog dlg(this, _L("Save G-code file as:"), start_dir, from_path(default_output_file.filename()),
-                     DSKY::file_wildcards(FT_GCODE, ext), wxFD_SAVE | wxFD_OVERWRITE_PROMPT);
-
-    if (ShowFileDialogModal(dlg) != wxID_OK)
+    // The user is asked for a G-code path: counted whoever answers, the test hooks' stand-in too
+    DBG_COUNT_LOAD("EXPORT_PATH_ASKED");
+    fs::path output_path;
+#ifdef PREFLIGHT_TEST_HOOKS
+    // The test hooks' path stands in for the dialog's answer and goes on as a picked one does
+    output_path = into_path(calibration_test_export_path());
+    if (output_path.empty())
+#endif
     {
-        return std::nullopt;
-    }
+        const std::string ext = default_output_file.extension().string();
+        wxFileDialog dlg(this, _L("Save G-code file as:"), start_dir, from_path(default_output_file.filename()),
+                         DSKY::file_wildcards(FT_GCODE, ext), wxFD_SAVE | wxFD_OVERWRITE_PROMPT);
 
-    const fs::path output_path{into_path(dlg.GetPath())};
+        if (ShowFileDialogModal(dlg) != wxID_OK)
+        {
+            return std::nullopt;
+        }
+
+        output_path = into_path(dlg.GetPath());
+    }
+    // A calibration file is never overwritten
+    if (refuses_calibration_target(output_path))
+        return std::nullopt;
     if (auto error{check_output_path_has_error(output_path)})
     {
         const t_link_clicked on_link_clicked = [](const std::string &key) -> void
@@ -7839,6 +9065,9 @@ std::optional<fs::path> Plater::get_multiple_output_dir(const std::string &start
 
 void Plater::export_gcode(bool prefer_removable)
 {
+    // With a calibration open only a finished slice of the test as it now stands is exported
+    if (!calibration_output_gate())
+        return;
     if (p->model.objects.empty())
         return;
 
@@ -7856,7 +9085,8 @@ void Plater::export_gcode(bool prefer_removable)
         return;
     }
     const fs::path &default_output_file{*optional_default_output_file};
-    const std::string start_dir{get_output_start_dir(prefer_removable, default_output_file)};
+    const std::string start_dir{
+        p->calibration_offered_folder(get_output_start_dir(prefer_removable, default_output_file))};
 
     const auto optional_output_path{get_output_path(start_dir, default_output_file)};
     if (!optional_output_path)
@@ -7918,9 +9148,23 @@ void Plater::with_mocked_fff_background_process(Print &print, GCodeProcessorResu
 
 void Plater::export_all_gcodes(bool prefer_removable)
 {
+    // A calibration uses the first bed only
+    if (calibration_refuses("export_all"))
+        return;
     const auto optional_default_output_file{this->get_default_output_file()};
     if (!optional_default_output_file)
     {
+        return;
+    }
+
+    // The beds are tested before the folder is asked for: with no sliceable bed nothing is exported
+    bool any_sliceable = false;
+    for (int print_index{0}; print_index < s_multiple_beds.get_number_of_beds(); ++print_index)
+        any_sliceable = any_sliceable ||
+                        (this->get_fff_prints()[print_index] && is_sliceable(s_print_statuses[print_index]));
+    if (!any_sliceable)
+    {
+        DBG_COUNT_LOAD("EXPORT_ALL_NO_SLICEABLE_BED");
         return;
     }
 
@@ -7965,7 +9209,7 @@ void Plater::export_all_gcodes(bool prefer_removable)
         paths.emplace_back(print_index, output_file);
     }
 
-    BulkExportDialog dialog{paths, _L("Export beds"), "<>[]:/\\|?*\""};
+    BulkExportDialog dialog{paths, _L("Export plates"), "<>[]:/\\|?*\""};
     if (dialog.ShowModal() != wxID_OK)
     {
         return;
@@ -7982,6 +9226,9 @@ void Plater::export_all_gcodes(bool prefer_removable)
 
         const PrintToExport &print_to_export{prints_to_export.at(bed_index)};
         const fs::path &path{*optional_path};
+        // A calibration file is never overwritten: that bed is not exported
+        if (refuses_calibration_target(path))
+            continue;
         with_mocked_fff_background_process(
             print_to_export.print, print_to_export.processor_result, print_to_export.bed,
             [&]()
@@ -8237,6 +9484,13 @@ void publish(Model &model)
 
 bool Plater::export_3mf(const boost::filesystem::path &output_path)
 {
+    // A process a fault has damaged never writes the user's project; checked again after every dialog below, since
+    // the fault can come while one is open
+    if (crash::tainted())
+        return false;
+    // A calibration is never saved as a project
+    if (calibration_refuses("export_3mf"))
+        return false;
     if (p->model.objects.empty())
     {
         MessageDialog dialog(nullptr, _L("The plater is empty.\nDo you want to save the project?"), _L("Save project"),
@@ -8256,9 +9510,15 @@ bool Plater::export_3mf(const boost::filesystem::path &output_path)
         }
     }
     else
+    {
         path = from_path(output_path);
+        // Save writes the project's name with .3mf and asks nobody: a calibration file of that name is never
+        // overwritten. A path from the dialog was tested there.
+        if (refuses_calibration_target(output_path))
+            return false;
+    }
 
-    if (!path.Lower().EndsWith(".3mf"))
+    if (!path.Lower().EndsWith(".3mf") || crash::tainted())
         return false;
 
     // take care about private data stored into .3mf
@@ -8273,6 +9533,8 @@ bool Plater::export_3mf(const boost::filesystem::path &output_path)
     ThumbnailsParams thumbnail_params = {{}, false, true, true, true};
     p->generate_thumbnail(thumbnail_data, THUMBNAIL_SIZE_3MF.first, THUMBNAIL_SIZE_3MF.second, thumbnail_params,
                           Camera::EType::Ortho);
+    if (crash::tainted())
+        return false;
     bool ret = false;
     try
     {
@@ -8289,6 +9551,9 @@ bool Plater::export_3mf(const boost::filesystem::path &output_path)
     {
         // Success
         BOOST_LOG_TRIVIAL(info) << "3MF file exported to " << path;
+        // A recovery copy saved under a name the user chose is an ordinary project from here on
+        p->recovery_copy_open = false;
+        p->recovery_original.clear();
         p->set_project_filename(path);
     }
     else
@@ -8298,6 +9563,104 @@ bool Plater::export_3mf(const boost::filesystem::path &output_path)
         show_error(this, what);
     }
     return ret;
+}
+
+// The counts the crash recovery writes into its restart notice and the restarted instance compares
+static Plater::RecoveryCounts count_model(const Model &model)
+{
+    Plater::RecoveryCounts counts;
+    counts.objects = model.objects.size();
+    for (const ModelObject *object : model.objects)
+    {
+        counts.instances += object->instances.size();
+        counts.volumes += object->volumes.size();
+        for (const ModelVolume *volume : object->volumes)
+            counts.triangles += volume->mesh().its.indices.size();
+    }
+    return counts;
+}
+
+void Plater::cancel_slicing_without_waiting()
+{
+    p->background_process.cancel_without_waiting();
+}
+
+bool Plater::write_recovery_copy(const std::string &path, std::string &reason, RecoveryCounts &counts)
+{
+    // A calibration is never written to a project file, the recovery copy included
+    if (p->model.calibration() != nullptr)
+    {
+        reason = "a calibration is open";
+        return false;
+    }
+    counts = count_model(p->model);
+    if (p->model.objects.empty())
+    {
+        reason = "the project holds no object";
+        return false;
+    }
+    try
+    {
+        // The copy is the user's own file: SVG sources are stored as they are, and nothing renders a thumbnail
+        DynamicPrintConfig cfg = wxGetApp().preset_bundle->full_config_secure();
+        const bool full_pathnames = wxGetApp().app_config->get_bool("export_sources_full_pathnames");
+        if (!Luminary::store_3mf(path.c_str(), &p->model, &cfg, full_pathnames, nullptr))
+        {
+            reason = "store_3mf failed";
+            return false;
+        }
+    }
+    catch (const boost::filesystem::filesystem_error &e)
+    {
+        // The message of a file system error names the path; its code does not
+        reason = "file system error " + std::to_string(e.code().value());
+        return false;
+    }
+    catch (const std::bad_alloc &)
+    {
+        reason = "out of memory";
+        return false;
+    }
+    catch (...)
+    {
+        reason = "exception";
+        return false;
+    }
+    return true;
+}
+
+bool Plater::load_recovery_copy(const wxString &copy, const wxString &original, RecoveryCounts &counts)
+{
+    counts = RecoveryCounts();
+    CrashActionNote crash_note(crash::Action::LoadProject);
+    Plater::TakeSnapshot snapshot(this,
+                                  _L("Load Project") + ": " +
+                                      wxString::FromUTF8(into_path(copy).stem().string().c_str()),
+                                  UndoRedo::SnapshotType::ProjectSeparator);
+    p->reset();
+
+    s_multiple_beds.set_loading_project_flag(true);
+    ScopeGuard guard([]() { s_multiple_beds.set_loading_project_flag(false); });
+
+    const std::vector<fs::path> input_paths = {into_path(copy)};
+    if (load_files(input_paths).empty())
+        return false;
+    // The copy's own name, never the original's, so no plain Save replaces the user's project
+    p->set_project_filename(copy, false);
+    reset_project_dirty_initial_presets();
+    wxGetApp().update_saved_preset_from_current_preset();
+    update_project_dirty_from_presets();
+    p->recovery_copy_open = true;
+    p->recovery_original = original;
+    // Unsaved, so closing still asks
+    set_project_dirty();
+    counts = count_model(p->model);
+    return true;
+}
+
+bool Plater::is_recovery_copy_open() const
+{
+    return p->recovery_copy_open;
 }
 
 void Plater::reload_from_disk()
@@ -8362,6 +9725,18 @@ void Plater::preview_detail_changed()
 
 void Plater::reslice()
 {
+    // With a calibration open nothing is sliced while the plate cannot be rebuilt, and the window's pending edit is
+    // committed first, so the values shown are the values sliced
+    if (is_calibration_open())
+    {
+        if (const char *clause = p->calibration_hold_clause())
+        {
+            p->note_calibration_action_held("reslice", clause);
+            return;
+        }
+        p->take_calibration_pending_edit();
+    }
+
     // There is "invalid data" button instead "slice now"
     if (!is_sliceable(s_print_statuses[s_multiple_beds.get_active_bed()]))
         return;
@@ -8406,10 +9781,10 @@ void Plater::reslice()
     if (p->background_process.running())
     {
         if (wxGetApp().get_mode() == comSimple)
-            p->sidebar->set_btn_label(ActionButtonType::Reslice, _L("Slicing") + dots);
+            p->set_action_label(ActionButtonType::Reslice, _L("Slicing") + dots);
         else
         {
-            p->sidebar->set_btn_label(ActionButtonType::Reslice, _L("Slice now"));
+            p->set_action_label(ActionButtonType::Reslice, _L("Slice now"));
             p->show_action_buttons(false);
         }
     }
@@ -8426,6 +9801,13 @@ void Plater::reslice()
 
 void Plater::reslice_until_step_inner(int step, const ModelObject &object, bool postpone_error_messages)
 {
+    // With a calibration open nothing is sliced while the plate cannot be rebuilt
+    if (is_calibration_open())
+        if (const char *clause = p->calibration_hold_clause())
+        {
+            p->note_calibration_action_held("reslice_step", clause);
+            return;
+        }
     // A reslice is not held back while a G-code export or a host upload is running.
     // bitmask of UpdateBackgroundProcessReturnState
     unsigned int state = this->p->update_background_process(true, postpone_error_messages);
@@ -8473,12 +9855,14 @@ void Plater::connect_gcode_all() {}
 class ExportScriptJob : public Job
 {
 public:
+    // on_success runs on the UI thread at the job's end where the script succeeded
     ExportScriptJob(std::string script_path, std::string gcode_text, std::string output_filename,
-                    double timeout_seconds)
+                    double timeout_seconds, std::function<void()> on_success)
         : m_script_path(std::move(script_path))
         , m_gcode_text(std::move(gcode_text))
         , m_output_filename(std::move(output_filename))
         , m_timeout_s(timeout_seconds)
+        , m_on_success(std::move(on_success))
     {
     }
 
@@ -8507,9 +9891,13 @@ public:
             eptr = nullptr;
         }
         else if (!canceled)
+        {
+            if (m_on_success)
+                m_on_success();
             wxGetApp().plater()->get_notification_manager()->push_notification(
                 NotificationType::CustomNotification, NotificationManager::NotificationLevel::RegularNotificationLevel,
                 _u8L("G-code exported via script successfully"));
+        }
     }
 
 private:
@@ -8517,10 +9905,14 @@ private:
     std::string m_gcode_text;
     std::string m_output_filename;
     double m_timeout_s;
+    std::function<void()> m_on_success;
 };
 
 void Plater::export_to_script()
 {
+    // With a calibration open only a finished slice of the test as it now stands is exported
+    if (!calibration_output_gate())
+        return;
     if (p->model.objects.empty())
         return;
 
@@ -8571,30 +9963,70 @@ void Plater::export_to_script()
         show_error(this, e.what());
         return;
     }
+    // A test's run is made now from the print that made the text and added to its list where the script succeeds: a
+    // commit, a slice or a new project may come while the script runs
+    std::function<void()> on_success;
+    if (std::optional<Luminary::CalibrationRun> run = p->make_calibration_run(gcode_text, output_filename))
+        on_success = [this, run = std::move(*run)]()
+        {
+            p->append_calibration_run(run);
+        };
     replace_job(get_ui_job_worker(),
                 std::make_unique<ExportScriptJob>(script_path, std::move(gcode_text), output_filename,
-                                                  p->background_process.preprocessing_timeout_seconds()));
+                                                  p->background_process.preprocessing_timeout_seconds(),
+                                                  std::move(on_success)));
 }
 
 void Plater::send_gcode()
 {
+    // With a calibration open only a finished slice of the test as it now stands is sent, and nothing is asked of the
+    // host or of the password store before
+    if (!calibration_output_gate())
+        return;
     // if physical_printer is selected, send gcode for this printer
     DynamicPrintConfig *physical_printer_config =
         wxGetApp().preset_bundle->physical_printers.get_selected_printer_config();
     if (!physical_printer_config || p->model.objects.empty())
         return;
 
+    // An invalid print ends Send before the stored password is read or the host is asked anything. The update applies a
+    // setting changed in the last 100 ms first; an unchanged, invalid print returns from it before it says so, so the
+    // print is asked itself.
+    p->update_restart_background_process(false, false);
+    if (!p->background_process.empty())
+        if (const std::string error = p->background_process.validate(); !error.empty())
+        {
+            DBG_COUNT_LOAD("SEND_REFUSED_INVALID");
+            // With a calibration open the test's notice is the one voice
+            if (!is_calibration_open())
+                p->notification_manager->push_validate_error_notification(error);
+            return;
+        }
+
     // The upload carries the password the system store holds; the selected printer's own config keeps
     // "stored", so a later save or config bundle export never writes the password
     const std::string printer_name = wxGetApp().preset_bundle->physical_printers.get_selected_printer().name;
     DynamicPrintConfig request_config = PhysicalPrinter::with_stored_credentials(
-        *physical_printer_config, [&printer_name](std::string &user, std::string &password)
-        { return load_secret(printer_name, "printhost_password", user, password); });
+        *physical_printer_config,
+        [&printer_name](std::string &user, std::string &password)
+        {
+            // The stored password is read: counted whoever answers, the test hooks' stand-in too
+            DBG_COUNT_LOAD("PRINTHOST_PASSWORD_READ");
+#ifdef PREFLIGHT_TEST_HOOKS
+            // The stand-in asks the system's store nothing: the request goes without credentials
+            if (calibration_test_no_password_store())
+                return false;
+#endif
+            return load_secret(printer_name, "printhost_password", user, password);
+        });
     send_gcode_inner(&request_config);
 }
 
 std::string Plater::get_upload_filename()
 {
+    // With a calibration open only a finished slice of the test as it now stands is named for an upload
+    if (!calibration_output_gate())
+        return {};
     // Obtain default output path
     fs::path default_output_file;
     try
@@ -8618,10 +10050,2103 @@ std::string Plater::get_upload_filename()
         show_error(this, ex.what(), false);
         return {};
     }
-    default_output_file = fs::path(Luminary::fold_utf8_to_ascii(default_output_file.string()));
+    default_output_file = p->calibration_default_output(
+        fs::path(Luminary::fold_utf8_to_ascii(default_output_file.string())));
 
     return default_output_file.filename().string();
 }
+
+// ---- the plate of a calibration test
+
+const char *Plater::priv::calibration_hold_clause() const
+{
+    bool dragging = view3D->is_dragging();
+#ifdef PREFLIGHT_TEST_HOOKS
+    dragging = dragging || calibration_test_drag;
+#endif
+    if (dragging)
+        return "drag";
+    // A drag is reported only once the pointer has moved, so a button held on the 3D view may be the start of one
+    const wxMouseState mouse = wxGetMouseState();
+    if (mouse.LeftIsDown() || mouse.MiddleIsDown() || mouse.RightIsDown())
+    {
+        const wxWindow *canvas = view3D->get_wxglcanvas();
+        if (canvas != nullptr &&
+            (wxWindow::GetCapture() == canvas || wxFindWindowAtPoint(wxGetMousePosition()) == canvas))
+            return "button";
+    }
+    // The mark of an arrange drops when the worker is next found idle: a cancelled job may run neither of its
+    // callbacks. The worker is idle while a job's end runs, so the update of an arrange's end is not held.
+    if (calibration_arrange_running)
+    {
+        if (m_worker.is_idle())
+            calibration_arrange_running = false;
+        else
+            return "job";
+    }
+    if (m_prevent_snapshots > 0)
+        return "snapshot";
+    return nullptr;
+}
+
+void Plater::priv::note_calibration_held_update(const char *clause)
+{
+    // A stretch of held updates is counted once, not every tick of it. The one held update of every undo and redo,
+    // which the clause snapshot holds, is not counted; a stretch it began is counted where another clause holds it.
+    if (!calibration_held_stretch)
+    {
+        calibration_held_stretch = true;
+        calibration_held_stretch_counted = false;
+    }
+    if (calibration_held_stretch_counted || std::string(clause) == "snapshot")
+        return;
+    calibration_held_stretch_counted = true;
+    DBG_COUNT_LOAD("CAL_UPDATE_HELD");
+    calibration_held_reason = clause;
+    dbg_log(DBG_ALL, 0., "CALLOCK", "UPDATE_HELD clause=%s", clause);
+}
+
+void Plater::priv::update_calibration_plate(const DynamicPrintConfig &full_config)
+{
+    const Luminary::CalibrationPtr before = model.calibration();
+    const std::set<unsigned int> selected = get_selection().get_object_idxs();
+
+    // A held commit is taken
+    Luminary::CalibrationCommitted committed = before->committed();
+    bool committed_changed = false;
+    if (calibration_held_commit)
+    {
+        committed_changed = *calibration_held_commit != committed;
+        committed = std::move(*calibration_held_commit);
+        calibration_held_commit.reset();
+        // The window's rows show the member's values again, not the held ones
+        raise_calibration_rows();
+    }
+
+    // A plate that holds a test holds nothing else: an object the test does not own came round the lock and is
+    // removed, and the first of them in the model's order names the breach
+    std::string breach;
+    for (size_t idx = model.objects.size(); idx-- > 0;)
+        if (!before->owns(model.objects[idx]->id()))
+        {
+            breach = std::string(Luminary::CalibrationCode::foreign_object) + " " +
+                     Luminary::calibration_token(model.objects[idx]->name);
+            model.delete_object(idx);
+        }
+
+    // A change the lock forbids, made round it, is the first fact in which the plate differs from its seal
+    if (breach.empty())
+        breach = Luminary::calibration_seal_difference(calibration_seal,
+                                                       Luminary::calibration_plate_seal(model, *before));
+    if (!breach.empty())
+    {
+        // The plate is built again from the member, which puts every object back as built and keeps its place
+        DBG_COUNT_LOAD("CAL_LOCK_BROKEN");
+        calibration_breach_reason = breach;
+        dbg_log(DBG_ALL, 0., "CALLOCK", "LOCK_BROKEN reason=%s", breach.c_str());
+        for (CustomGCode::Info &info : model.get_custom_gcode_per_print_z_vector())
+            info.gcodes.clear();
+        model.set_calibration(Luminary::calibration_marked_for_rebuild(*before));
+    }
+
+    // The test resolved again against the presets, and built where its build part changed. Where a guard of the
+    // resolver or of the builder rose, the member stored is a guard's, and the notice gives it the guard's sentence.
+    const uint64_t resolver_guard = registered_counter("CAL_RESOLVER_GUARD");
+    const uint64_t builder_guard = registered_counter("CAL_BUILDER_GUARD");
+    // The test's file, from which the update takes the copy in force for these presets and this build
+    const bool built = Luminary::update_calibration(model, model.calibration()->file_ptr(), committed, full_config);
+    calibration_guard_rose = registered_counter("CAL_RESOLVER_GUARD") != resolver_guard ||
+                             registered_counter("CAL_BUILDER_GUARD") != builder_guard;
+
+    // A breach is shown and sealed in the update that found it, whether or not it built, so it is counted once; the
+    // member stays marked, and the first update whose causes stop no build builds
+    const bool shown = built || !breach.empty();
+    if (shown)
+        show_calibration_plate(selected);
+    // No snapshot of a plate built from other values, or of the plate before a breach, can be reached by an undo
+    if (shown || committed_changed)
+        reset_calibration_undo();
+
+    const Luminary::CalibrationPtr &after = model.calibration();
+    if (after == nullptr)
+        return;
+    // The scene's keys follow the test's print overrides; the timer this arms is stopped by the update that called it
+    if (after->resolved().print_overrides != before->resolved().print_overrides)
+        q->on_config_change(wxGetApp().preset_bundle->full_config());
+    // The six surfaces merge the new member once the update has applied it, at the update's end
+    if (after != before)
+        calibration_fields_owed = true;
+}
+
+void Plater::priv::show_calibration_plate(const std::set<unsigned int> &selected)
+{
+    // The list is filled by functions that write no model
+    ObjectList *list = sidebar->obj_list();
+    list->delete_all_objects_from_list();
+    for (size_t idx = 0; idx < model.objects.size(); ++idx)
+        list->add_object_to_list(idx, false);
+    view3D->reload_scene(false);
+    // The selection by each object's place in the list, so an open Move tool stays open
+    Selection &selection = get_selection();
+    selection.clear();
+    for (const unsigned int idx : selected)
+        if (idx < model.objects.size())
+            selection.add_object(idx, false);
+    list->update_selections();
+    take_calibration_seal();
+    keep_calibration_places();
+}
+
+void Plater::priv::take_calibration_seal()
+{
+    if (const Luminary::CalibrationPtr &calibration = model.calibration(); calibration != nullptr)
+        calibration_seal = Luminary::calibration_plate_seal(model, *calibration);
+}
+
+bool Plater::priv::calibration_seal_whole() const
+{
+    const Luminary::CalibrationPtr &calibration = model.calibration();
+    return calibration != nullptr && Luminary::calibration_plate_seal(model, *calibration) == calibration_seal;
+}
+
+void Plater::priv::reset_calibration_undo()
+{
+    // With snapshots suppressed the separator would not be taken, and a bare clear leaves the first move after it
+    // with no undo: the stack is left as it is
+    if (m_prevent_snapshots > 0)
+    {
+        DBG_COUNT_LOAD("CAL_UNDO_RESET_SUPPRESSED");
+        dbg_log(DBG_ALL, 0., "CALLOCK", "UNDO_RESET_SUPPRESSED");
+        return;
+    }
+    // The separator is no edit of the user's, and the crash report's actions do not note it
+    Plater::CrashActionNote crash_note(crash::Action::EditOther, false);
+    m_undo_redo_stack_main.clear();
+    take_snapshot(q->calibration_title(), UndoRedo::SnapshotType::ProjectSeparator);
+}
+
+void Plater::priv::make_calibration_notice(const std::string &first_bed_error)
+{
+    calibration_notice_now.clear();
+    const Luminary::CalibrationPtr &calibration = model.calibration();
+    if (calibration == nullptr)
+        return;
+    // One voice: the notice says why the test cannot slice, so a validation notification left by an earlier
+    // project is closed whatever the validation returned
+    notification_manager->close_notification_of_type(NotificationType::ValidateError);
+    std::vector<Luminary::CalibrationCause> causes = fff_prints.front()->calibration_causes();
+    // A first bed that holds none of the test's objects carries no member, so its print names no cause: the
+    // member's own causes make the notice, and the print's refusal follows as its last line
+    const bool from_member = causes.empty() && !calibration->causes().empty();
+    if (from_member)
+        causes = calibration->causes();
+    if (causes.empty())
+    {
+        // A refusal that is none of the test's causes, such as a tower wholly off every bed, is one line word for word
+        if (!first_bed_error.empty())
+            calibration_notice_now.push_back({Luminary::CalibrationCause{}, first_bed_error});
+        return;
+    }
+    // A foreign object is named by its own name, which the check's causes carry only as a token
+    std::vector<Luminary::CalibrationCheckObject> objects;
+    for (const ModelObject *object : model.objects)
+    {
+        const size_t printable = size_t(std::count_if(object->instances.begin(), object->instances.end(),
+                                                      [](const ModelInstance *instance)
+                                                      { return instance->printable; }));
+        objects.push_back({object->id(), object->name, printable, 0});
+    }
+    calibration_notice_now = Luminary::calibration_notice_lines(*calibration, causes, objects,
+                                                                q->calibration_language(), calibration_guard_rose);
+    if (from_member && !first_bed_error.empty())
+        calibration_notice_now.push_back({Luminary::CalibrationCause{}, first_bed_error});
+}
+
+void Plater::priv::finish_calibration_update(const std::string &first_bed_error)
+{
+    const bool had_notice = !calibration_notice_now.empty();
+    make_calibration_notice(first_bed_error);
+    show_calibration_errors();
+    if (calibration_fields_owed)
+    {
+        calibration_fields_owed = false;
+        refresh_calibration_fields();
+    }
+    if (model.calibration() == nullptr)
+        return;
+    // The window's rows are built again from the notice and the presets as the update left them
+    raise_calibration_rows();
+    // A test that had no notice and now has one shows its window again, unfolded; hidden again, it stays hidden
+    if (!had_notice && !calibration_notice_now.empty())
+        send_calibration_window(Luminary::CalibrationWindowEventKind::TurnedInvalid);
+}
+
+namespace
+{
+// A link with nowhere to land, counted with why. Every such link is counted here, whether the window's or an error
+// notification's
+void note_calibration_link_no_target(const std::string &key_token, const char *reason)
+{
+    DBG_COUNT_LOAD("CAL_LINK_NO_TARGET");
+    dbg_log(DBG_ALL, 0., "CALLOCK", "LINK_NO_TARGET key=%s reason=%s", key_token.c_str(), reason);
+}
+} // namespace
+
+void Plater::priv::show_calibration_errors()
+{
+    const Luminary::CalibrationPtr &calibration = model.calibration();
+    // The first bed's print is empty where none of the plate's objects stands on that bed
+    const std::vector<Luminary::CalibrationErrorLine> lines =
+        calibration != nullptr && !calibration_notice_now.empty()
+            ? Luminary::calibration_error_lines(*calibration, background_full_config(), calibration_notice_now,
+                                                fff_prints.front()->empty())
+            : std::vector<Luminary::CalibrationErrorLine>();
+    // Compared whole, the link among them: a line whose link changed is another line
+    if (lines == calibration_errors_now)
+        return;
+    const auto holds =
+        [](const std::vector<Luminary::CalibrationErrorLine> &list, const Luminary::CalibrationErrorLine &line)
+    {
+        return std::find(list.begin(), list.end(), line) != list.end();
+    };
+    for (const Luminary::CalibrationErrorLine &line : calibration_errors_now)
+        if (!holds(lines, line))
+            notification_manager->close_calibration_error_notification(line.text);
+    // The later lines are raised first, so that the notice's first line stands on top. A line that stays is not raised
+    // again, which would move it above the others.
+    for (auto line = lines.rbegin(); line != lines.rend(); ++line)
+    {
+        if (holds(calibration_errors_now, *line))
+            continue;
+        // The click comes while the notifications are drawn, where nothing may be committed, so the call is queued on
+        // the plater; a plater deleted first takes it with it
+        const auto clicked = [this, text = line->text](wxEvtHandler *)
+        {
+            q->CallAfter([this, text]() { open_calibration_error_link(text); });
+            return false;
+        };
+        notification_manager->push_calibration_error_notification(line->text, line->link_text, clicked);
+        DBG_COUNT_LOAD("CAL_ERROR_RAISED");
+        dbg_log(DBG_ALL, 0., "CALLOCK", "ERROR_RAISED link=%s",
+                line->link ? Luminary::calibration_token(line->link->key).c_str() : "none");
+    }
+    calibration_errors_now = lines;
+}
+
+void Plater::priv::open_calibration_error_link(const std::string &text)
+{
+    if (model.calibration() == nullptr)
+    {
+        note_calibration_link_no_target("none", "closed");
+        return;
+    }
+    // The link is the one the kept line of that text has now, which the click carries no copy of
+    const auto line = std::find_if(calibration_errors_now.begin(), calibration_errors_now.end(),
+                                   [&text](const Luminary::CalibrationErrorLine &kept) { return kept.text == text; });
+    if (line == calibration_errors_now.end() || !line->link)
+    {
+        note_calibration_link_no_target("none", "no_line");
+        return;
+    }
+    // Copied before the commit, whose update can change the kept lines
+    const Luminary::CalibrationRowLink link = *line->link;
+    // The pending edit is committed before the jump where the plate can be rebuilt, as a change of view commits it
+    if (q->calibration_can_rebuild())
+        take_calibration_pending_edit();
+    q->jump_to_calibration_link(link);
+}
+
+void Plater::priv::note_calibration_action_held(const char *action, const char *clause)
+{
+    DBG_COUNT_LOAD("CAL_ACTION_HELD");
+    calibration_held_reason = clause;
+    dbg_log(DBG_ALL, 0., "CALLOCK", "ACTION_HELD action=%s clause=%s", action, clause);
+}
+
+void Plater::priv::keep_calibration_places()
+{
+    calibration_kept_places.clear();
+    const Luminary::CalibrationPtr &calibration = model.calibration();
+    if (calibration == nullptr)
+        return;
+    for (const ModelObject *object : model.objects)
+        if (calibration->owns(object->id()))
+            for (const ModelInstance *instance : object->instances)
+                calibration_kept_places[instance->id()] = Vec2d(instance->get_offset().x(), instance->get_offset().y());
+}
+
+bool Plater::priv::calibration_off_first_bed()
+{
+    const Luminary::CalibrationPtr &calibration = model.calibration();
+    if (calibration == nullptr)
+        return false;
+    // Each instance's bed as the print volume state gives it; one that stands on no bed is no other bed's
+    update_print_volume_state();
+    const std::map<ObjectID, int> &beds = s_multiple_beds.get_inst_map();
+    bool off = false;
+    // Only an instance that moved is judged: one that stands where it was kept refuses nothing, whatever bed it is on
+    for (const ModelObject *object : model.objects)
+        if (calibration->owns(object->id()))
+            for (const ModelInstance *instance : object->instances)
+            {
+                const Vec3d offset = instance->get_offset();
+                const auto kept = calibration_kept_places.find(instance->id());
+                const bool moved = kept == calibration_kept_places.end() || offset.x() != kept->second.x() ||
+                                   offset.y() != kept->second.y();
+                if (const auto bed = beds.find(instance->id()); moved && bed != beds.end() && bed->second != 0)
+                    off = true;
+            }
+    if (!off)
+    {
+        keep_calibration_places();
+        // An update of the print volume state that changed the count of beds made the last bed active
+        s_multiple_beds.set_active_bed(0);
+        return false;
+    }
+    // Every instance of the test back where it last stood, its Z as it is
+    for (ModelObject *object : model.objects)
+        if (calibration->owns(object->id()))
+            for (ModelInstance *instance : object->instances)
+                if (const auto kept = calibration_kept_places.find(instance->id());
+                    kept != calibration_kept_places.end())
+                    instance->set_offset(Vec3d(kept->second.x(), kept->second.y(), instance->get_offset().z()));
+    update_print_volume_state();
+    s_multiple_beds.set_active_bed(0);
+    return true;
+}
+
+void Plater::priv::arrange_calibration()
+{
+    const Luminary::CalibrationPtr calibration = model.calibration();
+    if (calibration == nullptr)
+        return;
+    // Both ways a press can move nothing are counted at this one site
+    const auto not_laid = [](const char *reason)
+    {
+        DBG_COUNT_LOAD("CAL_ARRANGE_NOT_LAID");
+        dbg_log(DBG_ALL, 0., "CALLOCK", "ARRANGE_NOT_LAID reason=%s", reason);
+    };
+    // A test with no bands cannot be built and has no places. This is asked before can_arrange(), which greys the
+    // button for such a test, so the A key and the test hook's press are counted.
+    if (calibration->resolved().bands.empty())
+    {
+        not_laid("no_bands");
+        return;
+    }
+    // A job runs or a tool is open, the Move tool among them: nothing happens, as in any project
+    if (!can_arrange())
+        return;
+    // The places the builder gives the objects, in the order of the test's object ids. Where the plate does not hold
+    // one object with an instance for each id, nothing is written: the next update's seal check repairs the plate.
+    const std::vector<Vec2d> places = Luminary::calibration_places(calibration->resolved());
+    const std::vector<ObjectID> &ids = calibration->object_ids();
+    std::vector<ModelInstance *> instances;
+    if (places.size() == ids.size())
+        for (const ObjectID &id : ids)
+        {
+            const auto found = std::find_if(model.objects.begin(), model.objects.end(),
+                                            [&id](const ModelObject *object) { return object->id() == id; });
+            if (found == model.objects.end() || (*found)->instances.empty())
+                break;
+            instances.push_back((*found)->instances.front());
+        }
+    if (places.size() != ids.size() || instances.size() != ids.size())
+    {
+        not_laid("plate");
+        return;
+    }
+    // A press with every object at its place changes nothing and takes no step of undo
+    size_t moved = 0;
+    for (size_t k = 0; k < instances.size(); ++k)
+    {
+        const Vec3d offset = instances[k]->get_offset();
+        if (offset.x() != places[k].x() || offset.y() != places[k].y())
+            ++moved;
+    }
+    dbg_log(DBG_ALL, 0., "CALLOCK", "ARRANGE_LAID moved=%zu", moved);
+    if (moved == 0)
+        return;
+    // One step of undo under the arrange job's own name, taken before anything is written
+    take_snapshot(_L("Arrange"));
+    for (size_t k = 0; k < instances.size(); ++k)
+    {
+        instances[k]->set_offset(Vec3d(places[k].x(), places[k].y(), instances[k]->get_offset().z()));
+        instances[k]->get_object()->invalidate_bounding_box();
+    }
+    keep_calibration_places();
+    // The plate shown as at the end of an arrange job
+    s_multiple_beds.update_shown_beds(model, q->build_volume());
+    q->canvas3D()->check_volumes_outside_state();
+    update(static_cast<unsigned int>(UpdateParams::FORCE_FULL_SCREEN_REFRESH));
+    wxGetApp().obj_manipul()->set_dirty();
+}
+
+bool Plater::priv::end_calibration()
+{
+    const bool was_open = model.calibration() != nullptr;
+    model.set_calibration(nullptr);
+    calibration_held_commit.reset();
+    calibration_pending_edit.reset();
+    calibration_seal.clear();
+    calibration_notice_now.clear();
+    // The test's error notifications close with it
+    show_calibration_errors();
+    calibration_guard_rose = false;
+    calibration_arrange_running = false;
+    calibration_held_stretch = false;
+    calibration_held_stretch_counted = false;
+    calibration_fields_owed = false;
+    calibration_kept_places.clear();
+    // What the window showed of the test: another test's open is no commit, so none of it carries over
+    calibration_not_restored.clear();
+    calibration_restored_run = 0;
+    calibration_measured.clear();
+    calibration_runs_read.reset();
+    // A wait for the list's lock ends with the test, and the next test's list starts with no run shown
+    end_calibration_runs_wait();
+    calibration_runs_last.clear();
+    calibration_run_taken = 0;
+    calibration_default_name.clear();
+    if (was_open)
+    {
+        raise_calibration_rows();
+        // The pending edit ends with the test, and so does the window's field in edit
+        send_calibration_window(Luminary::CalibrationWindowEventKind::PendingTaken);
+    }
+    return was_open;
+}
+
+void Plater::priv::redraw_calibration_window()
+{
+    if (GLCanvas3D *canvas = get_current_canvas3D(); canvas != nullptr)
+    {
+        canvas->set_as_dirty();
+        canvas->request_extra_frame();
+    }
+}
+
+void Plater::priv::on_canvas_kill_focus(wxFocusEvent &evt)
+{
+    evt.Skip();
+    // Queued on the plater, never on the application: a plater deleted first takes its pending calls with it
+    const wxWindow *canvas = dynamic_cast<const wxWindow *>(evt.GetEventObject());
+    q->CallAfter([this, canvas]() { take_calibration_edit_after_focus_loss(canvas); });
+}
+
+void Plater::priv::take_calibration_edit_after_focus_loss(const wxWindow *canvas)
+{
+    const bool pending = calibration_pending_edit.has_value();
+    const auto kept = [pending](const char *reason)
+    {
+        if (!pending)
+            return;
+        DBG_COUNT_LOAD("CAL_KEYBOARD_KEPT");
+        dbg_log(DBG_ALL, 0., "CALLOCK", "KEYBOARD_KEPT reason=%s", reason);
+    };
+    // The frame's teardown has run: no update of this plater runs any more
+    if (wxGetApp().plater() != q)
+    {
+        kept("closing");
+        return;
+    }
+    if (model.calibration() == nullptr)
+        return;
+    // A modal dialog's opening commits nothing; a modal that ends away from the canvas leaves the edit pending
+    if (calibration_modal_shown(main_frame))
+    {
+        kept("modal");
+        return;
+    }
+    // Leaving for another application ends no edit: the field takes the keys again with the frame
+    if (!wxGetApp().IsActive())
+    {
+        kept("inactive");
+        return;
+    }
+    // The keyboard came back to the canvas before the call ran
+    if (wxWindow::FindFocus() == canvas)
+    {
+        kept("returned");
+        return;
+    }
+    // Committed as Slice commits it; between frames ImGui reports the field no ending, so it is ended here
+    take_calibration_pending_edit();
+    // A run's field keeps its text in the window, not as a pending edit, so the window ends it as a field left
+    if (!calibration_window_quiet)
+        calibration_window.leave_run_field(*q);
+    ImGuiPureWrap::left_inputs();
+    redraw_calibration_window();
+    // Counted by the edit that was pending, not by whether a value changed
+    if (pending)
+    {
+        DBG_COUNT_LOAD("CAL_KEYBOARD_LEFT");
+        dbg_log(DBG_ALL, 0., "CALLOCK", "KEYBOARD_LEFT");
+    }
+}
+
+void Plater::priv::show_calibration_plater_tab()
+{
+    MainFrame *frame = wxGetApp().mainframe;
+    const ModernTabBar *tab_bar = frame != nullptr ? frame->m_modern_tabbar : nullptr;
+    if (tab_bar == nullptr || tab_bar->IsSelected(ModernTabBar::TAB_PREPARE) ||
+        tab_bar->IsSelected(ModernTabBar::TAB_PREVIEW))
+        return;
+    // The 3D or Preview view is left as it is
+    frame->select_tab(size_t(0));
+}
+
+void Plater::priv::send_calibration_window(Luminary::CalibrationWindowEventKind kind)
+{
+    if (calibration_window_quiet)
+        return;
+    Luminary::CalibrationWindowEvent event;
+    event.kind = kind;
+    calibration_window.handle(*q, event);
+    redraw_calibration_window();
+}
+
+void Plater::priv::raise_calibration_rows()
+{
+    ++calibration_rows_changes;
+    if (GLCanvas3D *canvas = get_current_canvas3D(); canvas != nullptr)
+        canvas->set_as_dirty();
+}
+
+bool Plater::priv::take_calibration_pending_edit()
+{
+    const bool pending = calibration_pending_edit.has_value();
+    const bool committed = q->commit_calibration_edit();
+    // After the commit the field is no longer in edit, whoever committed
+    if (pending)
+        send_calibration_window(Luminary::CalibrationWindowEventKind::PendingTaken);
+    return committed;
+}
+
+void Plater::priv::push_calibration_note(const std::string &text)
+{
+    calibration_note_text = text;
+    notification_manager->push_notification(NotificationType::CalibrationNote,
+                                            NotificationManager::NotificationLevel::WarningNotificationLevel, text);
+}
+
+const std::vector<Luminary::CalibrationRun> &Plater::priv::calibration_test_runs()
+{
+    static const std::vector<Luminary::CalibrationRun> none;
+    const Luminary::CalibrationPtr &calibration = model.calibration();
+    if (calibration == nullptr)
+        return none;
+    if (calibration_runs_read)
+        return *calibration_runs_read;
+    // While another preFlight holds the list, the timer makes the attempts and the list keeps what it last showed
+    if (!calibration_runs_timer.IsRunning())
+        read_calibration_runs();
+    return calibration_runs_read ? *calibration_runs_read : calibration_runs_last;
+}
+
+// The note of a Runs list that could not be read, with the sentence of its word
+static std::string calibration_runs_unread_text(const std::string &why)
+{
+    // TRN: A notification of the calibration window. %1% is a sentence that gives the cause.
+    return format(_u8L("The Runs list could not be read. %1%"), Luminary::calibration_run_cause_text(why));
+}
+
+bool Plater::priv::read_calibration_runs()
+{
+    const Luminary::CalibrationPtr &calibration = model.calibration();
+    if (calibration == nullptr)
+        return false;
+    // Read once for the test, and again after each append and delete: the window takes its rows many times, and a list
+    // that cannot be read is counted where it is read. Each object of a test has its own list, under the id of the
+    // test with that object.
+    const std::string test = Luminary::calibration_offering_id(calibration->recipe());
+    std::string why;
+    std::vector<Luminary::CalibrationRun> runs = Luminary::calibration_runs_load(calibration_runs_folder().string(),
+                                                                                 test, &why, false);
+    if (why == "lock")
+    {
+        const auto now = std::chrono::steady_clock::now();
+        if (!calibration_runs_wait_began)
+        {
+            // The frame never waits for another preFlight's lock: the timer tries again at each tick
+            calibration_runs_wait_test = test;
+            calibration_runs_wait_began = now;
+            calibration_runs_wait_noted = false;
+            DBG_COUNT_LOAD("CAL_RUN_LIST_WAITED");
+            dbg_log(DBG_ALL, 0., "CALLOCK", "RUN_LIST_WAITED");
+            calibration_runs_timer.Start(100, wxTIMER_CONTINUOUS);
+        }
+        else if (!calibration_runs_wait_noted && now - *calibration_runs_wait_began >= std::chrono::seconds(2))
+        {
+            // Held as long as a read that waits would have waited: counted and said as that read's failure is, once
+            // for the wait, while the timer goes on trying
+            calibration_runs_wait_noted = true;
+            Luminary::calibration_runs_list_unread("lock");
+            note_calibration_runs_unread(test, why);
+        }
+        return false;
+    }
+    const bool lock_noted = calibration_runs_wait_noted;
+    end_calibration_runs_wait();
+    calibration_runs_read = std::move(runs);
+    calibration_runs_last = *calibration_runs_read;
+    if (why.empty())
+    {
+        if (calibration_unread_noted_test == test)
+        {
+            // The note of the lock is closed once the list is read, where it is still the one shown
+            if (lock_noted && calibration_note_text == calibration_runs_unread_text("lock") &&
+                notification_manager->is_notification_shown(NotificationType::CalibrationNote))
+                notification_manager->close_notification_of_type(NotificationType::CalibrationNote);
+            calibration_unread_noted_test.clear();
+            calibration_unread_noted_word.clear();
+        }
+    }
+    else
+    {
+        // The Runs section then reads as for a test with no run, until the next export or delete
+        note_calibration_runs_unread(test, why);
+    }
+    return true;
+}
+
+void Plater::priv::retry_calibration_runs()
+{
+    const Luminary::CalibrationPtr &calibration = model.calibration();
+    if (calibration == nullptr)
+    {
+        end_calibration_runs_wait();
+        return;
+    }
+    // Another test opened since the wait began: the runs shown were not its own, and its own list is read when the
+    // window next takes its rows
+    if (Luminary::calibration_offering_id(calibration->recipe()) != calibration_runs_wait_test)
+    {
+        end_calibration_runs_wait();
+        calibration_runs_last.clear();
+        raise_calibration_rows();
+        return;
+    }
+    if (!read_calibration_runs())
+        return;
+    raise_calibration_rows();
+    redraw_calibration_window();
+}
+
+void Plater::priv::end_calibration_runs_wait()
+{
+    calibration_runs_timer.Stop();
+    calibration_runs_wait_test.clear();
+    calibration_runs_wait_began.reset();
+    calibration_runs_wait_noted = false;
+}
+
+void Plater::priv::note_calibration_runs_unread(const std::string &test, const std::string &why)
+{
+    if (calibration_unread_noted_test == test && calibration_unread_noted_word == why)
+        return;
+    calibration_unread_noted_test = test;
+    calibration_unread_noted_word = why;
+    push_calibration_note(calibration_runs_unread_text(why));
+}
+
+GCodeObject *Plater::priv::finished_gcode_text()
+{
+    GCodeProcessorResult *result = background_process.get_gcode_result();
+    return result != nullptr ? result->gcode_object : nullptr;
+}
+
+void Plater::priv::stamp_calibration_run()
+{
+    const Luminary::CalibrationPtr &calibration = model.calibration();
+    if (calibration == nullptr)
+        return;
+    // A preprocessing script writes the finished text and may have dropped the run's line: no number is taken
+    GCodeObject *text = finished_gcode_text();
+    const std::optional<size_t> field = text != nullptr ? Luminary::calibration_run_field(text->text_buffer())
+                                                        : std::nullopt;
+    if (!field)
+    {
+        note_calibration_stamp_missed("line");
+        return;
+    }
+    // A text that holds a number keeps it: a second exit of the same slice is the same run
+    if (Luminary::calibration_run_in(text->text_buffer()) != 0)
+        return;
+    std::string why;
+    const std::string test = Luminary::calibration_offering_id(calibration->recipe());
+    const std::optional<uint64_t> number = Luminary::calibration_runs_take_number(calibration_runs_folder().string(),
+                                                                                  test, &why);
+    if (!number)
+    {
+        note_calibration_run_not_recorded(why);
+        return;
+    }
+    calibration_run_taken = *number;
+    // The ten digits in the place of the zeros, the text's size unchanged, so nothing that counts lines or bytes moves
+    const std::string digits = Luminary::calibration_run_digits(*number);
+    if (digits.empty() || !text->overwrite(*field, digits))
+        note_calibration_stamp_missed("digits");
+}
+
+// The text of the one note of a run that the list does not hold, with the sentence of its cause
+static std::string calibration_run_not_added_text(const std::string &word)
+{
+    // TRN: A notification of the calibration window. %1% is a sentence that gives the cause.
+    const std::string text = format(_u8L("This run could not be added to the Runs list. %1%"),
+                                    Luminary::calibration_run_cause_text(word));
+    return text;
+}
+
+void Plater::priv::note_calibration_stamp_missed(const char *reason)
+{
+    DBG_COUNT_LOAD("CAL_RUN_STAMP_MISSED");
+    calibration_stamp_reason = reason;
+    dbg_log(DBG_ALL, 0., "CALLOCK", "RUN_STAMP_MISSED reason=%s", calibration_stamp_reason.c_str());
+    push_calibration_note(calibration_run_not_added_text(calibration_stamp_reason));
+}
+
+void Plater::priv::note_calibration_run_not_recorded(const std::string &why)
+{
+    DBG_COUNT_LOAD("CAL_RUN_NOT_RECORDED");
+    dbg_log(DBG_ALL, 0., "CALLOCK", "RUN_NOT_RECORDED reason=%s", why.c_str());
+    push_calibration_note(calibration_run_not_added_text(why));
+}
+
+fs::path Plater::priv::calibration_default_output(const fs::path &path)
+{
+    if (model.calibration() == nullptr)
+        return path;
+    // The suffix goes on the name the format makes; a name the user types is the user's
+    fs::path named = path;
+    if (const GCodeObject *text = finished_gcode_text(); text != nullptr)
+        if (const uint64_t number = Luminary::calibration_run_in(text->text_buffer()); number != 0)
+            named = path.parent_path() / Luminary::calibration_run_file_name(path.filename().string(), number);
+    if (!named.parent_path().empty())
+        named = fs::path(calibration_offered_folder(named.parent_path().string())) / named.filename();
+    calibration_default_name = named.filename().string();
+    return named;
+}
+
+std::string Plater::priv::calibration_offered_folder(const std::string &folder) const
+{
+    // The folder the menu lists holds the release's own files
+    boost::system::error_code error;
+    if (model.calibration() == nullptr || folder.empty() ||
+        !fs::equivalent(fs::path(folder), q->calibration_menu_folder(), error))
+        return folder;
+    return into_u8(wxStandardPaths::Get().GetDocumentsDir());
+}
+
+std::optional<Luminary::CalibrationRun> Plater::priv::make_calibration_run(std::string_view text,
+                                                                           const std::string &file_name)
+{
+    // The number of a record is the one the text holds; a text of ten zeros is recorded nowhere
+    const uint64_t number = model.calibration() != nullptr ? Luminary::calibration_run_in(text) : 0;
+    if (number == 0)
+        return std::nullopt;
+    // The printer and the filament at the test's tool by the names the window's list is filtered by
+    const PresetBundle &bundle = *wxGetApp().preset_bundle;
+    // The record is made from the print whose text the exits write
+    const Print *made = background_process.fff_print();
+    if (made == nullptr)
+    {
+        note_calibration_run_not_recorded("record");
+        return std::nullopt;
+    }
+    const Print &print = *made;
+    const Luminary::CalibrationPtr &carried = print.model().calibration();
+    const int tool = carried != nullptr ? carried->resolved().extruder : 0;
+    std::string filament;
+    if (tool >= 0 && size_t(tool) < bundle.extruders_filaments.size())
+        filament = bundle.extruders_filaments[size_t(tool)].get_selected_preset_name();
+    const std::string time_utc = into_u8(wxDateTime::Now().Format("%Y-%m-%dT%H:%M:%SZ", wxDateTime::UTC));
+    std::optional<Luminary::CalibrationRun> run =
+        Luminary::calibration_run_record(print, number, time_utc, file_name, bundle.printers.get_selected_preset_name(),
+                                         filament, bundle.prints.get_selected_preset_name());
+    // A text that holds a number comes from a print of the test, which then holds its objects
+    if (!run)
+        note_calibration_run_not_recorded("record");
+    return run;
+}
+
+void Plater::priv::append_calibration_run(const Luminary::CalibrationRun &run)
+{
+    std::string why;
+    if (!Luminary::calibration_runs_append(calibration_runs_folder().string(), run, &why))
+        note_calibration_run_not_recorded(why);
+    // Done or failed, the list is read again when the rows are next taken: another process's runs show then too
+    calibration_runs_read.reset();
+    raise_calibration_rows();
+}
+
+std::vector<ObjectID> Plater::priv::calibration_plate_objects() const
+{
+    std::vector<ObjectID> ids;
+    for (const ModelObject *object : model.objects)
+        ids.push_back(object->id());
+    return ids;
+}
+
+void Plater::priv::wait_calibration_open(const std::string &id, int object, bool asked, const char *clause)
+{
+    DBG_COUNT_LOAD("CAL_OPEN_WAITED");
+    dbg_log(DBG_ALL, 0., "CALLOCK", "OPEN_WAITED clause=%s", clause);
+    calibration_waiting_id = id;
+    calibration_waiting_object = object;
+    calibration_waiting_asked = asked;
+    calibration_waiting_dirty = is_project_dirty();
+    calibration_waiting_objects = calibration_plate_objects();
+    calibration_open_timer.Start(100, wxTIMER_CONTINUOUS);
+}
+
+void Plater::priv::drop_calibration_open(const char *reason)
+{
+    if (!calibration_waiting_id)
+        return;
+    calibration_waiting_id.reset();
+    calibration_waiting_objects.clear();
+    calibration_open_timer.Stop();
+    DBG_COUNT_LOAD("CAL_OPEN_WAIT_DROPPED");
+    dbg_log(DBG_ALL, 0., "CALLOCK", "OPEN_WAIT_DROPPED reason=%s", reason);
+}
+
+void Plater::priv::run_waiting_calibration_open()
+{
+    if (!calibration_waiting_id)
+    {
+        calibration_open_timer.Stop();
+        return;
+    }
+    // Only with no modal dialog shown and no fault being recovered, once the plate can be rebuilt
+    if (crash::tainted() || calibration_modal_shown(main_frame) || calibration_hold_clause() != nullptr)
+        return;
+    calibration_open_timer.Stop();
+    const std::string id = *calibration_waiting_id;
+    const int object = calibration_waiting_object;
+    // The questions asked before the wait answer for the project as it was then, and are asked again otherwise
+    const bool asked = calibration_waiting_asked && is_project_dirty() == calibration_waiting_dirty &&
+                       calibration_plate_objects() == calibration_waiting_objects;
+    // Taken before the open runs, whose own reset then drops nothing
+    calibration_waiting_id.reset();
+    calibration_waiting_objects.clear();
+    q->open_calibration_row(id, object, asked);
+}
+
+bool Plater::is_calibration_open() const
+{
+    return p->model.calibration() != nullptr;
+}
+
+// Counts a test of the release's table whose own file is missing (refused is null) or refused by the reader, and says
+// so in one box that shows the file's name and asks for preFlight to be installed again. The box of a refused file
+// contains the reader's sentence in the interface language.
+static void show_calibration_test_failed(wxWindow *parent, const std::string &file_name,
+                                         const Luminary::CalibrationCause *refused)
+{
+    const std::string reason = refused == nullptr ? std::string("absent") : Luminary::calibration_token(refused->code);
+    DBG_COUNT_LOAD("CAL_OPEN_TEST_FAILED");
+    dbg_log(DBG_ALL, 0., "CALLOCK", "OPEN_TEST_FAILED file=%s reason=%s",
+            Luminary::calibration_token(file_name).c_str(), reason.c_str());
+    const std::string name = calibration_box_name(file_name);
+    if (refused == nullptr)
+    {
+        // TRN: %1% is the name of a file.
+        show_error(parent, format(_u8L("\"%1%\" is missing. Please reinstall preFlight."), name));
+        return;
+    }
+    // TRN: %1% is the name of a file. %2% is a sentence that says what is wrong with the file.
+    show_error(parent, format(_u8L("\"%1%\" cannot be opened because the file has a problem:\n\n"
+                                   "%2%\n\n"
+                                   "Please reinstall preFlight."),
+                              name, Luminary::calibration_reason_text(*refused)));
+}
+
+#ifdef PREFLIGHT_TEST_HOOKS
+// A reading of a calibration file by its path against the release's table, for the test hook's open. The result is
+// never absent: when there is no file at the path, the reader refuses it.
+static std::function<Luminary::CalibrationTestRead()> calibration_path_reading(const fs::path &path)
+{
+    return [path]()
+    {
+        Luminary::CalibrationTestRead taken;
+        taken.read = Luminary::load_calibration_file(path.string(), Luminary::calibration_supported_tests());
+        return taken;
+    };
+}
+
+Plater::CalibrationOpen Plater::open_calibration(const boost::filesystem::path &path,
+                                                 Luminary::CalibrationCause *refused)
+{
+    Luminary::CalibrationTestRead failed;
+    const CalibrationOpen opened = run_calibration_open(calibration_path_reading(path), &failed, false, nullptr);
+    if (refused != nullptr)
+        *refused = failed.read.refused ? *failed.read.refused : Luminary::CalibrationCause{};
+    return opened;
+}
+#endif
+
+Plater::CalibrationOpen Plater::run_calibration_open(const CalibrationReading &reading,
+                                                     Luminary::CalibrationTestRead *failed, bool project_end_asked,
+                                                     CalibrationOpenHold *hold)
+{
+    if (failed != nullptr)
+        *failed = Luminary::CalibrationTestRead{};
+    // Not now: while the plate cannot be rebuilt or a fault is being recovered, nothing is read, asked or changed. A
+    // caller that waits is told where it was held and counts its own wait.
+    bool questions_asked = false;
+    const auto held = [this, hold, &questions_asked]() -> bool
+    {
+        const bool fault = crash::tainted();
+        const char *reason = fault ? "fault" : p->calibration_hold_clause();
+        if (reason == nullptr)
+            return false;
+        if (hold != nullptr && !fault)
+        {
+            hold->clause = reason;
+            hold->after_questions = questions_asked;
+            return true;
+        }
+        DBG_COUNT_LOAD("CAL_OPEN_HELD");
+        p->calibration_held_reason = reason;
+        dbg_log(DBG_ALL, 0., "CALLOCK", "OPEN_HELD reason=%s", reason);
+        return true;
+    };
+    if (held())
+        return CalibrationOpen::Refused;
+
+    // The file is read first: a file that is absent or that the reader refuses changes nothing
+    Luminary::CalibrationTestRead taken = reading();
+    if (taken.absent || taken.read.refused || !taken.read.file || taken.read.file->recipe == nullptr)
+    {
+        if (failed != nullptr)
+            *failed = std::move(taken);
+        return CalibrationOpen::Refused;
+    }
+
+    // The open project ends as File > Open ends it, through its own prompts, unless the caller asked them: asked twice,
+    // a project discarded at the first is still modified at the second. Their answers dispatch events, so the plate is
+    // tested again when they have returned.
+    if (!project_end_asked)
+    {
+        if (!wxGetApp().can_load_project())
+            return CalibrationOpen::Cancelled;
+        questions_asked = true;
+    }
+    if (held())
+        return CalibrationOpen::Refused;
+    clear_calibration_pending_edit();
+    p->reset();
+    p->notification_manager->close_notification_of_type(NotificationType::ValidateError);
+
+    // The test built from the file's recipe with nothing committed, against the configuration an update applies
+    const uint64_t resolver_guard = registered_counter("CAL_RESOLVER_GUARD");
+    const uint64_t builder_guard = registered_counter("CAL_BUILDER_GUARD");
+    Luminary::update_calibration(p->model, taken.read.file->recipe, Luminary::CalibrationCommitted{},
+                                 p->background_full_config());
+    p->calibration_guard_rose = registered_counter("CAL_RESOLVER_GUARD") != resolver_guard ||
+                                registered_counter("CAL_BUILDER_GUARD") != builder_guard;
+
+    // The plate shown, sealed and made the one base of undo; a test that built nothing shows an empty plate
+    p->show_calibration_plate({});
+    p->reset_calibration_undo();
+    on_config_change(wxGetApp().preset_bundle->full_config());
+    refresh_calibration_fields();
+
+    // The print applied and validated before the call returns; the plate is in Prepare after the reset, so no slice
+    // starts
+    p->update_restart_background_process(false, false);
+    return CalibrationOpen::Opened;
+}
+
+bool Plater::commit_calibration(const Luminary::CalibrationCommitted &committed)
+{
+    const Luminary::CalibrationPtr &calibration = p->model.calibration();
+    if (calibration == nullptr)
+        return false;
+    // Compared with the latest commit: one that is held, else the member's
+    if (committed == (p->calibration_held_commit ? *p->calibration_held_commit : calibration->committed()))
+        return false;
+    // What the last Restore left out stands until a commit that is no Restore
+    if (!p->calibration_restoring && (!p->calibration_not_restored.empty() || p->calibration_restored_run != 0))
+    {
+        p->calibration_not_restored.clear();
+        p->calibration_restored_run = 0;
+        p->raise_calibration_rows();
+    }
+    // The values have one home, the member: the plater keeps them only until the update's head takes them
+    p->calibration_held_commit = committed;
+#ifdef PREFLIGHT_TEST_HOOKS
+    ++p->calibration_test_commits;
+#endif
+    if (const char *clause = p->calibration_hold_clause())
+    {
+        DBG_COUNT_LOAD("CAL_COMMIT_HELD");
+        p->calibration_held_reason = clause;
+        dbg_log(DBG_ALL, 0., "CALLOCK", "COMMIT_HELD clause=%s", clause);
+        // The window's rows show the held values until the plate takes them
+        p->raise_calibration_rows();
+    }
+    // The commit is that update, run at once with the restart a re-slice in the Preview needs; while the plate cannot
+    // be rebuilt the update is held and comes again until it can
+    p->update_restart_background_process(false, false);
+    return true;
+}
+
+void Plater::set_calibration_pending_edit(const std::string &id, const std::string &text)
+{
+    p->calibration_pending_edit = std::make_pair(id, text);
+}
+
+void Plater::clear_calibration_pending_edit()
+{
+    p->calibration_pending_edit.reset();
+}
+
+bool Plater::commit_calibration_edit()
+{
+    if (!p->calibration_pending_edit)
+        return false;
+    const std::pair<std::string, std::string> edit = std::move(*p->calibration_pending_edit);
+    p->calibration_pending_edit.reset();
+    const Luminary::CalibrationPtr &calibration = p->model.calibration();
+    if (calibration == nullptr)
+        return false;
+    const Luminary::CalibrationCommitted &latest = p->calibration_held_commit ? *p->calibration_held_commit
+                                                                              : calibration->committed();
+    // A field emptied of all but blanks goes back to its default, whoever commits it: the window, Slice, a change of
+    // view or the gate of the exits
+    if (edit.second.find_first_not_of(" \t") == std::string::npos)
+        return commit_calibration(Luminary::calibration_without(latest, edit.first));
+    return commit_calibration(Luminary::calibration_with_typed(latest, edit.first, edit.second));
+}
+
+bool Plater::calibration_can_rebuild() const
+{
+    return p->calibration_hold_clause() == nullptr;
+}
+
+bool Plater::calibration_output_gate()
+{
+    // Every exit goes on while no test is open
+    if (!is_calibration_open())
+        return true;
+    const char *reason = nullptr;
+    if (!calibration_can_rebuild())
+        reason = "held";
+    else
+    {
+        p->take_calibration_pending_edit();
+        if (p->calibration_held_commit)
+            reason = "held";
+        else
+        {
+            // A preset changed in the last 100 ms is applied, and a re-slice it needs is started
+            const unsigned int state = p->update_restart_background_process(false, false);
+            if ((state & priv::UPDATE_BACKGROUND_PROCESS_HELD) != 0)
+                reason = "held";
+            else if ((state & priv::UPDATE_BACKGROUND_PROCESS_INVALID) != 0)
+                reason = "invalid";
+            else if (p->background_process.in_flight())
+                reason = "in_flight";
+            else if (!p->background_process.finished())
+                reason = "not_sliced";
+        }
+    }
+    if (reason == nullptr)
+    {
+        // The run's number is written into the finished text the exits write: kept with the slice's result, a second
+        // exit of it finds the number, and a new slice holds ten zeros again
+        p->stamp_calibration_run();
+        return true;
+    }
+    DBG_COUNT_LOAD("CAL_OUTPUT_GATE_REFUSED");
+    p->calibration_gate_reason = reason;
+    dbg_log(DBG_ALL, 0., "CALLOCK", "GATE_REFUSED reason=%s", reason);
+    return false;
+}
+
+bool Plater::calibration_refuses(const char *site)
+{
+    if (!is_calibration_open())
+        return false;
+    DBG_COUNT_LOAD("CAL_LOCK_REFUSED");
+    p->calibration_lock_site = site;
+    dbg_log(DBG_ALL, 0., "CALLOCK", "LOCK_REFUSED site=%s", site);
+    // One line that names the way out; a refusal while it shows brings the same notification forward
+    p->notification_manager->push_notification(
+        NotificationType::CalibrationLock, NotificationManager::NotificationLevel::RegularNotificationLevel,
+        _u8L("A calibration test is open. Start a new project to change the plate."));
+    return true;
+}
+
+bool Plater::refuses_calibration_target(const boost::filesystem::path &target)
+{
+    // A calibration file is never overwritten, from any plate: the test is of the file's content, not of its name
+    const std::string path = target.string();
+    if (path.empty() || !Luminary::is_calibration_3mf(path))
+        return false;
+    DBG_COUNT_LOAD("CAL_TARGET_REFUSED");
+    p->calibration_target_path = path;
+    dbg_log(DBG_ALL, 0., "CALLOCK", "TARGET_REFUSED path=%s", path.c_str());
+    show_error(this, Luminary::calibration_reason_text(
+                         Luminary::CalibrationCause{Luminary::CalibrationCode::target_is_calibration_file, {path}}));
+    return true;
+}
+
+std::vector<Luminary::CalibrationFieldState> Plater::calibration_field_states() const
+{
+    const Luminary::CalibrationPtr &calibration = p->model.calibration();
+    return calibration != nullptr ? Luminary::calibration_field_states(*calibration)
+                                  : std::vector<Luminary::CalibrationFieldState>();
+}
+
+std::vector<Luminary::CalibrationNoticeLine> Plater::calibration_notice() const
+{
+    return p->calibration_notice_now;
+}
+
+std::string Plater::calibration_title() const
+{
+    const Luminary::CalibrationPtr &calibration = p->model.calibration();
+    if (calibration == nullptr)
+        return {};
+    // The display title: a title empty once cleaned gives the test's id
+    return Luminary::calibration_display_title(calibration->recipe(), calibration_language());
+}
+
+bool Plater::scene_complete_objects() const
+{
+    // With a test open the scene shows the test's print, which the plater's copy holds; otherwise the print preset's
+    if (is_calibration_open())
+        return p->config->opt_bool("complete_objects");
+    return wxGetApp().preset_bundle->prints.get_edited_preset().config.opt_bool("complete_objects");
+}
+
+#ifdef PREFLIGHT_TEST_HOOKS
+namespace
+{
+// One field of the probe, written as the hook writes its own: a comma, the name in quotes, a colon and the value
+std::string probe_field(const char *name, const std::string &value)
+{
+    return std::string(", \"") + name + "\": " + value;
+}
+
+std::string probe_text(const std::string &text)
+{
+    return "\"" + Luminary::escape_json_string(text) + "\"";
+}
+
+std::string probe_yes_no(bool value)
+{
+    return value ? "\"yes\"" : "\"no\"";
+}
+
+// A number bare, in the C locale whatever the process's; null for one that is not finite, which JSON cannot hold
+std::string probe_number(double value)
+{
+    if (!std::isfinite(value))
+        return "null";
+    std::ostringstream out;
+    out.imbue(std::locale::classic());
+    out << std::setprecision(10) << value;
+    return out.str();
+}
+
+// A list of texts as a JSON list
+std::string probe_texts(const std::vector<std::string> &texts)
+{
+    std::string list = "[";
+    for (const std::string &text : texts)
+        list += (list.size() > 1 ? ", " : "") + probe_text(text);
+    return list + "]";
+}
+
+// A bed's print status by the name of its enumerator
+const char *probe_status_name(PrintStatus status)
+{
+    switch (status)
+    {
+    case PrintStatus::idle:
+        return "idle";
+    case PrintStatus::running:
+        return "running";
+    case PrintStatus::finished:
+        return "finished";
+    case PrintStatus::outside:
+        return "outside";
+    case PrintStatus::invalid:
+        return "invalid";
+    case PrintStatus::empty:
+        return "empty";
+    case PrintStatus::toolpath_outside:
+        return "toolpath_outside";
+    }
+    return "unknown";
+}
+
+// An instance's print volume state by a word of its own
+const char *probe_volume_state_name(ModelInstanceEPrintVolumeState state)
+{
+    switch (state)
+    {
+    case ModelInstancePVS_Inside:
+        return "inside";
+    case ModelInstancePVS_Partly_Outside:
+        return "partly_outside";
+    case ModelInstancePVS_Fully_Outside:
+        return "fully_outside";
+    case ModelInstanceNum_BedStates:
+        break;
+    }
+    return "unknown";
+}
+
+// A tab of the tab bar by a word of its own; null for the count, which is no tab
+const char *probe_tab_name(ModernTabBar::TabType type)
+{
+    switch (type)
+    {
+    case ModernTabBar::TAB_PREPARE:
+        return "prepare";
+    case ModernTabBar::TAB_PREVIEW:
+        return "preview";
+    case ModernTabBar::TAB_PRINT_SETTINGS:
+        return "print";
+    case ModernTabBar::TAB_FILAMENTS:
+        return "filament";
+    case ModernTabBar::TAB_PRINTERS:
+        return "printer";
+    case ModernTabBar::TAB_PRINTER_WEBVIEW:
+        return "webview";
+    case ModernTabBar::TAB_COUNT:
+        break;
+    }
+    return nullptr;
+}
+
+// The plate's index of the open test's first object, or of the plate's first object when no test is open; -1 when
+// the plate holds no such object
+int probe_body_index(const Model &plate)
+{
+    const Luminary::CalibrationPtr &calibration = plate.calibration();
+    for (size_t i = 0; i < plate.objects.size(); ++i)
+        if (calibration == nullptr || calibration->owns(plate.objects[i]->id()))
+            return int(i);
+    return -1;
+}
+
+// The volume a collection draws for an object's first volume in its first instance; none where it holds no such volume
+const GLVolume *probe_volume(const GLVolumeCollection &volumes, int object_idx)
+{
+    if (object_idx < 0)
+        return nullptr;
+    for (const GLVolume *volume : volumes.volumes)
+        if (volume != nullptr && !volume->is_wipe_tower() && volume->object_idx() == object_idx &&
+            volume->volume_idx() == 0 && volume->instance_idx() == 0)
+            return volume;
+    return nullptr;
+}
+
+// The Preview's shell of an object's first volume in its first instance, while the Preview is the panel shown; none
+// otherwise, so that the shells of an earlier visit are never read
+const GLVolume *probe_shell(Preview *preview, bool preview_shown, int object_idx)
+{
+    if (!preview_shown || preview == nullptr || preview->get_canvas3d() == nullptr)
+        return nullptr;
+    return probe_volume(preview->get_canvas3d()->get_gcode_viewer().get_shells_volumes(), object_idx);
+}
+
+// The number of triangles in a volume's model, read from the model as it is drawn
+std::string probe_triangles(const GLVolume *volume)
+{
+    return volume != nullptr ? std::to_string(volume->model.indices_count() / 3) : std::string("null");
+}
+
+// The box of a volume's model through the volume's world matrix, as [[min x, min y, min z], [max x, max y, max z]]
+std::string probe_box(const GLVolume *volume)
+{
+    if (volume == nullptr || !volume->transformed_bounding_box().defined)
+        return "null";
+    const BoundingBoxf3 &box = volume->transformed_bounding_box();
+    return "[[" + probe_number(box.min.x()) + ", " + probe_number(box.min.y()) + ", " + probe_number(box.min.z()) +
+           "], [" + probe_number(box.max.x()) + ", " + probe_number(box.max.y()) + ", " + probe_number(box.max.z()) +
+           "]]";
+}
+
+// The box of a volume's convex hull through the volume's world matrix, written as probe_box writes a box. Unlike
+// probe_box it stays the object's own box when the volume is turned about Z. Null where the volume has no hull
+std::string probe_hull_box(const GLVolume *volume)
+{
+    if (volume == nullptr || volume->convex_hull() == nullptr || volume->convex_hull()->empty())
+        return "null";
+    const BoundingBoxf3 &box = volume->transformed_convex_hull_bounding_box();
+    if (!box.defined)
+        return "null";
+    return "[[" + probe_number(box.min.x()) + ", " + probe_number(box.min.y()) + ", " + probe_number(box.min.z()) +
+           "], [" + probe_number(box.max.x()) + ", " + probe_number(box.max.y()) + ", " + probe_number(box.max.z()) +
+           "]]";
+}
+
+// The centre lines a volume's drawn model was loaded with, through the volume's world matrix: [x0, y0, x1, y1, z] per
+// box, z the height of the box's top. Null where there is no volume or none were kept, and where the model no longer
+// has the number of triangles they were kept with, because another mesh has been put in its place since
+std::string probe_lines(const GLVolume *volume)
+{
+    if (volume == nullptr || volume->shown_lines_triangles == 0 ||
+        volume->model.indices_count() / 3 != volume->shown_lines_triangles)
+        return "null";
+    const Transform3d world = volume->world_matrix();
+    std::string list = "[";
+    for (const GLVolume::ShownLine &line : volume->shown_lines)
+    {
+        const Vec3d start = world * line.start.cast<double>();
+        const Vec3d end = world * line.end.cast<double>();
+        list += (list.size() > 1 ? ", [" : "[") + probe_number(start.x()) + ", " + probe_number(start.y()) + ", " +
+                probe_number(end.x()) + ", " + probe_number(end.y()) + ", " +
+                probe_number(0.5 * (start.z() + end.z())) + "]";
+    }
+    return list + "]";
+}
+} // namespace
+
+// The fields in a fixed order; null where there is nothing to read, such as a window not built yet.
+std::string Plater::calibration_probe() const
+{
+    const Model &plate = p->model;
+    const ModelObject *first_object = plate.objects.empty() ? nullptr : plate.objects.front();
+    const ModelInstance *first_instance = first_object != nullptr && !first_object->instances.empty()
+                                              ? first_object->instances.front()
+                                              : nullptr;
+    const MainFrame *frame = wxGetApp().mainframe;
+    const ModernTabBar *tab_bar = frame != nullptr ? frame->m_modern_tabbar : nullptr;
+
+    std::string selected = "[";
+    for (const unsigned int object_idx : get_selection().get_object_idxs())
+        selected += (selected.size() > 1 ? ", " : "") + std::to_string(object_idx);
+    selected += "]";
+
+    // The three action buttons by the label the plater last gave each
+    const std::string labels = "{\"reslice\": " + probe_text(p->action_labels[size_t(ActionButtonType::Reslice)]) +
+                               ", \"export\": " + probe_text(p->action_labels[size_t(ActionButtonType::Export)]) +
+                               ", \"send\": " + probe_text(p->action_labels[size_t(ActionButtonType::SendGCode)]) + "}";
+
+    bool wipe_tower_block = false;
+    for (const GLVolume *volume : p->view3D->get_canvas3d()->get_volumes().volumes)
+        wipe_tower_block = wipe_tower_block || volume->is_wipe_tower();
+
+    const std::string panel = p->current_panel == p->view3D    ? "prepare"
+                              : p->current_panel == p->preview ? "preview"
+                                                               : "none";
+
+    // The open test: its recipe's id, each committed value with its id, each band's value
+    const Luminary::CalibrationPtr &calibration = plate.calibration();
+    std::string committed = "[";
+    std::string bands = "[";
+    if (calibration != nullptr)
+    {
+        for (const Luminary::CalibrationParamValue &value : calibration->committed().params)
+            committed += (committed.size() > 1 ? ", " : "") + std::string("{\"id\": ") + probe_text(value.id) +
+                         ", \"value\": " + (value.text.empty() ? probe_number(value.value) : probe_text(value.text)) +
+                         "}";
+        for (const Luminary::CalibrationBand &band : calibration->resolved().bands)
+            bands += (bands.size() > 1 ? ", " : "") + probe_number(band.value);
+    }
+    committed += "]";
+    bands += "]";
+
+    // The causes and the lines of the notice as the last update made it; a line of other text carries no code
+    std::string causes = "[";
+    std::vector<std::string> notice;
+    for (const Luminary::CalibrationNoticeLine &line : p->calibration_notice_now)
+    {
+        notice.push_back(line.text);
+        if (line.cause.code.empty())
+            continue;
+        causes += (causes.size() > 1 ? ", " : "") + std::string("{\"code\": ") + probe_text(line.cause.code) +
+                  ", \"args\": " + probe_texts(line.cause.args) + "}";
+    }
+    causes += "]";
+
+    std::string probe;
+    probe += probe_field("open", probe_yes_no(is_calibration_open()));
+    // The test with its object, by the id its runs carry
+    probe += probe_field("test",
+                         probe_text(calibration != nullptr ? Luminary::calibration_offering_id(calibration->recipe())
+                                                           : std::string()));
+    probe += probe_field("committed", committed);
+    probe += probe_field("bands", bands);
+    probe += probe_field("objects", std::to_string(plate.objects.size()));
+    probe += probe_field("position", first_instance != nullptr ? Luminary::to_string(first_instance->get_offset())
+                                                               : std::string("null"));
+    probe += probe_field("causes", causes);
+    probe += probe_field("notice", probe_texts(notice));
+    probe += probe_field("guard", probe_yes_no(p->calibration_guard_rose));
+    probe += probe_field("status", probe_text(probe_status_name(s_print_statuses[0])));
+    probe += probe_field("finished", probe_yes_no(p->background_process.finished()));
+    probe += probe_field("in_flight", probe_yes_no(p->background_process.in_flight()));
+    probe += probe_field("slice_enabled", tab_bar != nullptr ? probe_yes_no(tab_bar->IsSliceButtonEnabled()) : "null");
+    probe += probe_field("slice_tooltip",
+                         tab_bar != nullptr ? probe_text(into_u8(tab_bar->SliceButtonToolTip())) : "null");
+    probe += probe_field("labels", labels);
+    probe += probe_field("validate_notice",
+                         probe_yes_no(p->notification_manager->is_notification_shown(NotificationType::ValidateError)));
+    probe += probe_field("can_undo", probe_yes_no(can_undo()));
+    probe += probe_field("can_redo", probe_yes_no(can_redo()));
+    probe += probe_field("can_save", frame != nullptr ? probe_yes_no(frame->can_save()) : "null");
+    probe += probe_field("can_save_as", frame != nullptr ? probe_yes_no(frame->can_save_as()) : "null");
+    probe += probe_field("can_new_project", frame != nullptr ? probe_yes_no(frame->can_start_new_project()) : "null");
+    probe += probe_field("project_file", probe_text(into_u8(p->get_project_filename(".3mf"))));
+    probe += probe_field("panel", probe_text(panel));
+    probe += probe_field("wipe_tower_block", probe_yes_no(wipe_tower_block));
+    probe += probe_field("held", probe_yes_no(p->calibration_held_commit.has_value()));
+    probe += probe_field("lock_refusals", std::to_string(registered_counter("CAL_LOCK_REFUSED")));
+    probe += probe_field("lock_site", probe_text(p->calibration_lock_site));
+    probe += probe_field("target_refusals", std::to_string(registered_counter("CAL_TARGET_REFUSED")));
+    probe += probe_field("gate_reason", probe_text(p->calibration_gate_reason));
+    probe += probe_field("seal_difference", probe_text(p->calibration_breach_reason));
+    probe += probe_field("held_reason", probe_text(p->calibration_held_reason));
+    probe += probe_field("selected", selected);
+    probe += probe_field("slicing_error",
+                         probe_yes_no(p->notification_manager->is_notification_shown(NotificationType::SlicingError)));
+    probe += probe_field("target_path", probe_text(p->calibration_target_path));
+    probe += probe_field("object_extruder", first_object != nullptr ? std::to_string(first_object->config.extruder())
+                                                                    : std::string("null"));
+    probe += probe_field("kept_invalid_reason", probe_text(p->kept_invalid_reason));
+
+    // The calibration window and the way in: the tab the bar has selected, the Filament tab's extruder counted from 1
+    std::string shown_tab = "null";
+    if (tab_bar != nullptr)
+        for (int type = 0; type < int(ModernTabBar::TAB_COUNT); ++type)
+            if (const char *name = probe_tab_name(ModernTabBar::TabType(type));
+                name != nullptr && tab_bar->IsSelected(ModernTabBar::TabType(type)))
+                shown_tab = probe_text(name);
+    const auto *filaments = dynamic_cast<const TabFilament *>(wxGetApp().get_tab(Preset::TYPE_FILAMENT));
+    // The window is drawn whenever a test is open
+    probe += probe_field("window_shown", probe_yes_no(is_calibration_open()));
+    // The runs: the number the finished text holds, read while no slice writes it; the test's whole list; the number
+    // the plater last took for the test
+    const GCodeObject *finished = p->background_process.in_flight() ? nullptr : p->finished_gcode_text();
+    const uint64_t run_in_text = is_calibration_open() && finished != nullptr
+                                     ? Luminary::calibration_run_in(finished->text_buffer())
+                                     : 0;
+    probe += probe_field("run_in_text", std::to_string(run_in_text));
+    probe += probe_field("default_name", probe_text(p->calibration_default_name));
+    probe += probe_field("runs", std::to_string(is_calibration_open() ? p->calibration_test_runs().size() : 0));
+    probe += probe_field("run_mark", std::to_string(p->calibration_run_taken));
+    probe += probe_field("commits", std::to_string(p->calibration_test_commits));
+    probe += probe_field("jump_key", probe_text(p->calibration_jump_key));
+    probe += probe_field("jump_tab", probe_text(p->calibration_jump_tab));
+    probe += probe_field("jump_page", probe_text(p->calibration_jump_page));
+    probe += probe_field("jump_field", probe_text(p->calibration_jump_field));
+    probe += probe_field("filament_extruder", filaments != nullptr && filaments->get_active_extruder() >= 0
+                                                  ? std::to_string(filaments->get_active_extruder() + 1)
+                                                  : std::string("null"));
+    const bool note_shown = p->notification_manager->is_notification_shown(NotificationType::CalibrationNote);
+    probe += probe_field("waiting_open", probe_yes_no(p->calibration_waiting_id.has_value()));
+    probe += probe_field("slice_tooltip_held",
+                         tab_bar != nullptr ? probe_text(into_u8(tab_bar->SliceButtonHeldToolTip())) : "null");
+    probe += probe_field("calibration_note", probe_yes_no(note_shown));
+    probe += probe_field("calibration_note_text", probe_text(p->calibration_note_text));
+    // The notices of a filament above its extruder's maximum, while one is shown
+    const bool temperature_shown = p->notification_manager->is_notification_shown(
+        NotificationType::NozzleTemperatureAboveMax);
+    probe += probe_field("temperature_note",
+                         probe_texts(temperature_shown ? p->temperature_note_texts : std::vector<std::string>()));
+    probe += probe_field("run_stamp_reason", probe_text(p->calibration_stamp_reason));
+    probe += probe_field("shown_tab", shown_tab);
+    // What the 3D view draws for the test's first object, and the Preview's shell of it while the Preview is shown
+    const int body = probe_body_index(plate);
+    const GLVolume *shown = probe_volume(p->view3D->get_canvas3d()->get_volumes(), body);
+    const GLVolume *shell = probe_shell(p->preview, p->current_panel == p->preview, body);
+    probe += probe_field("shown_triangles", probe_triangles(shown));
+    probe += probe_field("shown_box", probe_box(shown));
+    probe += probe_field("shown_hull_box", probe_hull_box(shown));
+    probe += probe_field("shells_triangles", probe_triangles(shell));
+    probe += probe_field("shells_box", probe_box(shell));
+    // The same object over every volume the 3D view draws of its first instance, as probe_box writes a box, and the
+    // number of its parts in the model
+    BoundingBoxf3 object_box;
+    for (const GLVolume *volume : p->view3D->get_canvas3d()->get_volumes().volumes)
+        if (body >= 0 && volume != nullptr && !volume->is_wipe_tower() && volume->object_idx() == body &&
+            volume->instance_idx() == 0 && volume->volume_idx() >= 0 && volume->transformed_bounding_box().defined)
+            object_box.merge(volume->transformed_bounding_box());
+    std::string object_box_text = "null";
+    if (object_box.defined)
+        object_box_text = "[[" + probe_number(object_box.min.x()) + ", " + probe_number(object_box.min.y()) + ", " +
+                          probe_number(object_box.min.z()) + "], [" + probe_number(object_box.max.x()) + ", " +
+                          probe_number(object_box.max.y()) + ", " + probe_number(object_box.max.z()) + "]]";
+    probe += probe_field("object_box", object_box_text);
+    size_t parts = 0;
+    if (body >= 0)
+        for (const ModelVolume *volume : plate.objects[size_t(body)]->volumes)
+            parts += volume->is_model_part() ? 1 : 0;
+    probe += probe_field("parts", body >= 0 ? std::to_string(parts) : std::string("null"));
+    // The object list as it shows the model: each object, then each of its parts, by the name the list shows, with its
+    // depth, 0 for an object and 1 for a part
+    std::string listed = "[";
+    // The info lines the list shows under the test's first object, such as Paint-on seam, by name in the list's order;
+    // null where no test is open or the list holds no row for that object. The list's rows follow the plate's objects.
+    std::string info_lines = "null";
+    if (const ObjectList *object_list = wxGetApp().obj_list(); object_list != nullptr && object_list->GetModel())
+    {
+        const ObjectDataViewModel &list_model = *object_list->GetModel();
+        wxDataViewItemArray objects;
+        list_model.GetChildren(wxDataViewItem(nullptr), objects);
+        for (const wxDataViewItem &object : objects)
+        {
+            if (list_model.GetItemType(object) != itObject)
+                continue;
+            listed += (listed.size() > 1 ? ", " : "") + std::string("{\"depth\": 0, \"name\": ") +
+                      probe_text(into_u8(list_model.GetName(object))) + "}";
+            wxDataViewItemArray children;
+            list_model.GetChildren(object, children);
+            for (const wxDataViewItem &child : children)
+                if (list_model.GetItemType(child) == itVolume)
+                    listed += ", {\"depth\": 1, \"name\": " + probe_text(into_u8(list_model.GetName(child))) + "}";
+        }
+        if (calibration != nullptr && body >= 0 && size_t(body) < objects.size() &&
+            list_model.GetItemType(objects[size_t(body)]) == itObject)
+        {
+            std::vector<std::string> names;
+            wxDataViewItemArray children;
+            list_model.GetChildren(objects[size_t(body)], children);
+            for (const wxDataViewItem &child : children)
+                if (list_model.GetItemType(child) == itInfo)
+                    names.push_back(into_u8(list_model.GetName(child)));
+            info_lines = probe_texts(names);
+        }
+    }
+    probe += probe_field("object_list", listed + "]");
+    probe += probe_field("info_lines", info_lines);
+    // Each of the test's objects in the order of its ids: its first instance's offset, bed and print volume state, and
+    // the object's index in the model. The beds are read as they stand; nothing here updates them.
+    const std::map<ObjectID, int> &beds = s_multiple_beds.get_inst_map();
+    std::string places = "[";
+    if (calibration != nullptr)
+        for (const ObjectID &id : calibration->object_ids())
+        {
+            int index = -1;
+            for (size_t i = 0; i < plate.objects.size() && index < 0; ++i)
+                if (plate.objects[i]->id() == id)
+                    index = int(i);
+            const ModelInstance *instance = index >= 0 && !plate.objects[size_t(index)]->instances.empty()
+                                                ? plate.objects[size_t(index)]->instances.front()
+                                                : nullptr;
+            const auto bed = instance != nullptr ? beds.find(instance->id()) : beds.end();
+            places += (places.size() > 1 ? ", " : "") + std::string("{\"at\": ") +
+                      (instance != nullptr ? Luminary::to_string(instance->get_offset()) : std::string("null")) +
+                      ", \"bed\": " + std::to_string(bed != beds.end() ? bed->second : -1) + ", \"state\": " +
+                      (instance != nullptr ? probe_text(probe_volume_state_name(instance->print_volume_state))
+                                           : std::string("null")) +
+                      ", \"index\": " + std::to_string(index) + "}";
+        }
+    places += "]";
+    probe += probe_field("places", places);
+    probe += probe_field("beds_shown", std::to_string(s_multiple_beds.get_number_of_beds()));
+    probe += probe_field("active_bed", std::to_string(s_multiple_beds.get_active_bed()));
+    // The test's error notifications as the manager holds them, each with the link of the kept line of its text, or
+    // unknown where no kept line has that text; then whether preFlight's own notification of an object outside the print
+    // area is shown, as an error and as a warning
+    const auto drawn = [](const std::optional<bool> &value)
+    {
+        return value.has_value() ? probe_yes_no(*value) : std::string("null");
+    };
+    std::string errors = "[";
+    for (const NotificationManager::CalibrationErrorShown &shown : p->notification_manager->calibration_errors_shown())
+    {
+        const auto kept = std::find_if(p->calibration_errors_now.begin(), p->calibration_errors_now.end(),
+                                       [&shown](const Luminary::CalibrationErrorLine &line)
+                                       { return line.text == shown.text; });
+        const bool known = kept != p->calibration_errors_now.end();
+        const std::string link = !known ? std::string("unknown") : kept->link ? kept->link->key : std::string();
+        const int extruder = known && kept->link ? kept->link->extruder : -1;
+        errors += (errors.size() > 1 ? ", " : "") + std::string("{\"text\": ") + probe_text(shown.text) +
+                  ", \"name\": " + probe_text(shown.link_text) + ", \"link\": " + probe_text(link) +
+                  ", \"extruder\": " + std::to_string(extruder) + ", \"state\": " + probe_text(shown.state) +
+                  ", \"close_drawn\": " + drawn(shown.close_drawn) +
+                  ", \"minimise_drawn\": " + drawn(shown.minimise_drawn) + "}";
+    }
+    errors += "]";
+    probe += probe_field("calibration_errors", errors);
+    probe += probe_field("plater_error",
+                         probe_yes_no(p->notification_manager->is_notification_shown(NotificationType::PlaterError)));
+    probe += probe_field("plater_warning",
+                         probe_yes_no(p->notification_manager->is_notification_shown(NotificationType::PlaterWarning)));
+    return probe;
+}
+
+// Two fields: the centre lines the 3D view draws for the test's first object, and those of the Preview's shell of it
+// while the Preview is shown
+std::string Plater::calibration_shown_lines() const
+{
+    const int body = probe_body_index(p->model);
+    const GLVolume *shown = probe_volume(p->view3D->get_canvas3d()->get_volumes(), body);
+    const GLVolume *shell = probe_shell(p->preview, p->current_panel == p->preview, body);
+    return probe_field("shown_lines", probe_lines(shown)) + probe_field("shells_lines", probe_lines(shell));
+}
+
+void Plater::set_calibration_test_drag(bool dragging)
+{
+    p->calibration_test_drag = dragging;
+}
+
+bool Plater::calibration_test_breach(const std::string &what)
+{
+    const Luminary::CalibrationPtr calibration = p->model.calibration();
+    if (calibration == nullptr)
+        return false;
+    // The test's first object, as the builder made it
+    ModelObject *object = nullptr;
+    for (ModelObject *candidate : p->model.objects)
+        if (calibration->owns(candidate->id()))
+        {
+            object = candidate;
+            break;
+        }
+
+    if (what == "rotate")
+    {
+        if (object == nullptr || object->instances.empty())
+            return false;
+        ModelInstance *instance = object->instances.front();
+        instance->set_rotation(Z, instance->get_rotation().z() + 10. * PI / 180.);
+        return true;
+    }
+    if (what == "config" || what == "range")
+    {
+        // One key of the object's own configuration or of its first height range, set to a value it does not hold
+        if (object == nullptr || (what == "range" && object->layer_config_ranges.empty()))
+            return false;
+        ModelConfig &config = what == "config" ? object->config : object->layer_config_ranges.begin()->second;
+        config.set("perimeters", config.get().has("perimeters") ? config.get().opt_int("perimeters") + 1 : 7);
+        return true;
+    }
+    if (what == "gcode_item")
+    {
+        std::vector<CustomGCode::Info> &beds = p->model.get_custom_gcode_per_print_z_vector();
+        if (beds.empty())
+            return false;
+        beds.front().gcodes.push_back(CustomGCode::Item{1., CustomGCode::Custom, 0, "", "M117"});
+        return true;
+    }
+    if (what == "foreign")
+    {
+        ModelObject *foreign = p->model.add_object("Foreign cube", "", Luminary::make_cube(10., 10., 10.));
+        foreign->add_instance();
+        return true;
+    }
+    if (what == "recipe")
+    {
+        // The member's recipe a copy with no display of its sweep, which the resolver's guard refuses; every other part
+        // of the member is kept, its object ids among them
+        auto recipe = std::make_shared<Luminary::CalibrationRecipe>(calibration->recipe());
+        recipe->sweep.display.reset();
+        // Stored with no file, the copy stands as the test's file, which the next update resolves
+        recipe->in_force_copy = false;
+        p->model.set_calibration(
+            std::make_shared<const Luminary::Calibration>(recipe, calibration->committed(), calibration->resolved(),
+                                                          calibration->causes(), calibration->object_ids()));
+        return true;
+    }
+    return false;
+}
+#endif
+
+Plater::CalibrationOpen Plater::open_calibration_test(const std::string &id, int object)
+{
+    return open_calibration_row(id, object, false);
+}
+
+Plater::CalibrationOpen Plater::open_calibration_row(const std::string &id, int object, bool project_end_asked)
+{
+    // Finds the row of the id and the number in the release's table, which has one row for each file of a test. The
+    // menu passes only the ids and the numbers of its entries, so an id no row has, a number no row of that id has and
+    // a row with no file name are guard cases: each is counted with its reason, and nothing changes.
+    const Luminary::CalibrationSupported &supported = Luminary::calibration_supported_tests();
+    const auto row = std::find_if(supported.begin(), supported.end(),
+                                  [&id, object](const Luminary::CalibrationSupportedTest &test)
+                                  { return test.id == id && test.object == object; });
+    const char *not_listed = nullptr;
+    if (std::none_of(supported.begin(), supported.end(),
+                     [&id](const Luminary::CalibrationSupportedTest &test) { return test.id == id; }))
+        not_listed = "id";
+    else if (row == supported.end())
+        not_listed = "object";
+    else if (row->file.empty())
+        not_listed = "file";
+    if (not_listed != nullptr)
+    {
+        DBG_COUNT_LOAD("CAL_OPEN_NOT_LISTED");
+        dbg_log(DBG_ALL, 0., "CALLOCK", "OPEN_NOT_LISTED id=%s object=%d reason=%s",
+                Luminary::calibration_token(id).c_str(), object, not_listed);
+        return CalibrationOpen::Refused;
+    }
+
+    // The latest test replaces an open that waits
+    p->drop_calibration_open("replaced");
+
+    // The reading opens the row's own file in the folder the menu reads and checks it against the row alone, so that a
+    // file of another test, of another number or of a version the row does not list is refused
+    const CalibrationReading reading = [this, test = *row]()
+    {
+        return Luminary::read_calibration_test(calibration_menu_folder().string(), test);
+    };
+
+    // While a fault is being recovered the open is refused and counted, and the recovery owns the screen
+    if (crash::tainted())
+        return run_calibration_open(reading, nullptr, false, nullptr);
+    // While the plate cannot be rebuilt the open waits, with nothing read or asked
+    if (const char *clause = p->calibration_hold_clause(); clause != nullptr)
+    {
+        p->wait_calibration_open(id, object, project_end_asked, clause);
+        return CalibrationOpen::Refused;
+    }
+
+    Luminary::CalibrationTestRead failed;
+    CalibrationOpenHold hold;
+    CalibrationOpen opened = CalibrationOpen::Refused;
+    {
+        // The open's own update sends the window nothing: TestOpened follows once the rows are whole
+        p->calibration_window_quiet = true;
+        ScopeGuard quiet([this]() { p->calibration_window_quiet = false; });
+        opened = run_calibration_open(reading, &failed, project_end_asked, &hold);
+    }
+    // An open held after the project's questions waits like one held at its start, with the questions already asked
+    if (hold.clause != nullptr)
+    {
+        p->wait_calibration_open(id, object, project_end_asked || hold.after_questions, hold.clause);
+        return CalibrationOpen::Refused;
+    }
+    if (opened != CalibrationOpen::Opened)
+    {
+        // One box says that the row's file is missing or that the reader refused it, before any question was asked. A
+        // fault's refusal and a cancelled question show nothing.
+        if (opened == CalibrationOpen::Refused && (failed.absent || failed.read.refused))
+            show_calibration_test_failed(this, row->file, failed.absent ? nullptr : &*failed.read.refused);
+        return opened;
+    }
+
+    p->raise_calibration_rows();
+    p->send_calibration_window(Luminary::CalibrationWindowEventKind::TestOpened);
+    p->show_calibration_plater_tab();
+    if (wxGetApp().mainframe != nullptr)
+        wxGetApp().mainframe->update_title();
+    return opened;
+}
+
+std::string Plater::calibration_language() const
+{
+    // As the catalog folders spell it (de, pt_BR, zh_CN); empty for English and for a language with no catalog, whose
+    // texts show in English. Slovak takes the Czech catalog, as the application's loader gives it.
+    const std::string canonical = into_u8(wxGetApp().current_language_code());
+    const std::string base = canonical.substr(0, canonical.find('_'));
+    if (base == "sk")
+        return "cs";
+    boost::system::error_code ec;
+    for (const std::string &code : {canonical, base})
+        if (!code.empty() && code != "en" && fs::is_directory(fs::path(localization_dir()) / code, ec))
+            return code;
+    return {};
+}
+
+boost::filesystem::path Plater::calibration_menu_folder() const
+{
+#ifdef PREFLIGHT_TEST_HOOKS
+    // PREFLIGHT_CAL_MENU_FOLDER=<folder> names the folder the menu lists, so that a gate's files stand in a scratch
+    // folder and not in the build's resources, which are the repository's
+    if (const char *folder = boost::nowide::getenv("PREFLIGHT_CAL_MENU_FOLDER"); folder != nullptr && *folder != '\0')
+        return into_path(from_u8(folder));
+#endif
+    return fs::path(resources_dir()) / "calibration";
+}
+
+void Plater::render_calibration_window()
+{
+    if (GLCanvas3D *canvas = p->get_current_canvas3D(); canvas != nullptr)
+        p->calibration_window.render(*this, *canvas);
+}
+
+uint64_t Plater::calibration_rows_count() const
+{
+    return p->calibration_rows_changes;
+}
+
+std::vector<Luminary::CalibrationRow> Plater::calibration_rows() const
+{
+    const Luminary::CalibrationPtr &calibration = p->model.calibration();
+    if (calibration == nullptr)
+        return {};
+    // The presets as an update applies them, and the names of the printer and of the filament at the test's tool, by
+    // which the runs shown are those made with them
+    const PresetBundle &bundle = *wxGetApp().preset_bundle;
+    const int tool = calibration->resolved().extruder;
+    Luminary::CalibrationRowsContext context;
+    context.notice = p->calibration_notice_now;
+    context.runs = p->calibration_test_runs();
+    context.printer = bundle.printers.get_selected_preset_name();
+    if (tool >= 0 && size_t(tool) < bundle.extruders_filaments.size())
+    {
+        const ExtruderFilaments &filaments = bundle.extruders_filaments[size_t(tool)];
+        context.filament = filaments.get_selected_preset_name();
+        // The name the sidebar's filament box shows: the alias where the preset has one, and no mark of a changed
+        // preset
+        if (const Preset *preset = filaments.get_selected_preset(); preset != nullptr)
+            context.filament_shown = preset->alias.empty() ? preset->name : preset->alias;
+    }
+    context.language = calibration_language();
+    context.not_restored = p->calibration_not_restored;
+    context.restored_run = p->calibration_restored_run;
+    context.measured = p->calibration_measured;
+    context.held = p->calibration_held_commit;
+    // The first bed's print is empty where none of the plate's objects stands on that bed, as the error notifications
+    // read it
+    context.first_bed_empty = p->fff_prints.front()->empty();
+    // The realised check's warning of the test's print, read only while its export is done: the export's thread writes
+    // it while the step is started, and an invalidated export has nothing to say
+    if (p->fff_prints.front()->is_step_done(psGCodeExport))
+        context.realised = p->fff_prints.front()->calibration_realised_warning();
+    return Luminary::calibration_rows(*calibration, p->background_full_config(), context);
+}
+
+bool Plater::commit_calibration_default(const std::string &id)
+{
+    const Luminary::CalibrationPtr &calibration = p->model.calibration();
+    if (calibration == nullptr)
+        return false;
+    const Luminary::CalibrationCommitted &latest = p->calibration_held_commit ? *p->calibration_held_commit
+                                                                              : calibration->committed();
+    return commit_calibration(Luminary::calibration_without(latest, id));
+}
+
+bool Plater::commit_calibration_choice(const std::string &id, const std::string &option)
+{
+    const Luminary::CalibrationPtr &calibration = p->model.calibration();
+    if (calibration == nullptr)
+        return false;
+    // A refusal with a test open is a guard: the window sends neither, the test hook can
+    const auto refused = [&id](const char *reason)
+    {
+        DBG_COUNT_LOAD("CAL_CHOICE_REFUSED");
+        dbg_log(DBG_ALL, 0., "CALLOCK", "CHOICE_REFUSED id=%s reason=%s", Luminary::calibration_token(id).c_str(),
+                reason);
+        return false;
+    };
+    // The extruder's choice and the firmware build's; the choices of a variant and a parameter come later
+    if (id != "extruder" && id != "build")
+        return refused("id");
+    // An option the row does not list, or one that names no tool
+    const std::vector<Luminary::CalibrationRow> rows = calibration_rows();
+    const auto is_choice = [&id](const Luminary::CalibrationRow &row)
+    {
+        return row.kind == Luminary::CalibrationRowKind::Choice && row.id == id;
+    };
+    const auto is_option = [&option](const Luminary::CalibrationRowOption &row_option)
+    {
+        return row_option.id == option;
+    };
+    const auto row = std::find_if(rows.begin(), rows.end(), is_choice);
+    if (row == rows.end() || std::none_of(row->options.begin(), row->options.end(), is_option))
+        return refused("option");
+    Luminary::CalibrationCommitted committed = p->calibration_held_commit ? *p->calibration_held_commit
+                                                                          : calibration->committed();
+    // The option is the build's id, which picks the file's copy in force
+    if (id == "build")
+    {
+        committed.build = option;
+        return commit_calibration(committed);
+    }
+    int tool = 0;
+    const auto [end, error] = std::from_chars(option.data(), option.data() + option.size(), tool);
+    if (error != std::errc() || end != option.data() + option.size() || tool < 1)
+        return refused("option");
+    // The option is the tool counted from 1
+    committed.extruder = tool - 1;
+    return commit_calibration(committed);
+}
+
+bool Plater::restore_calibration_run(uint64_t number)
+{
+    const Luminary::CalibrationPtr calibration = p->model.calibration();
+    if (calibration == nullptr)
+        return false;
+    const std::vector<Luminary::CalibrationRun> &runs = p->calibration_test_runs();
+    const auto found = std::find_if(runs.begin(), runs.end(),
+                                    [number](const Luminary::CalibrationRun &run) { return run.number == number; });
+    if (found == runs.end())
+        return false;
+    const Luminary::CalibrationRun run = *found;
+
+    // The run's values held to the open test's file, against the latest commit and the printer an update applies
+    const Luminary::CalibrationCommitted &latest = p->calibration_held_commit ? *p->calibration_held_commit
+                                                                              : calibration->committed();
+    const DynamicPrintConfig presets = p->background_full_config();
+    const auto *nozzles = dynamic_cast<const ConfigOptionVectorBase *>(presets.option("nozzle_diameter"));
+    const size_t extruders = nozzles != nullptr ? nozzles->size() : 1;
+    const Luminary::CalibrationRestored restored = Luminary::calibration_restore(calibration->file_ptr(), presets,
+                                                                                 latest, run, extruders);
+    for (const Luminary::CalibrationLeftOut &entry : restored.left_out)
+    {
+        DBG_COUNT_LOAD("CAL_RESTORE_LEFT_OUT");
+        dbg_log(DBG_ALL, 0., "CALLOCK", "RESTORE_LEFT_OUT id=%s", Luminary::calibration_left_out_token(entry).c_str());
+    }
+
+    // What was left out is kept for the rows before the commit, whose update builds them again
+    p->calibration_not_restored = restored.left_out;
+    p->calibration_restored_run = number;
+    p->calibration_restoring = true;
+    ScopeGuard restoring([this]() { p->calibration_restoring = false; });
+    // A Restore that changes no value commits nothing, as any commit that changes none
+    commit_calibration(restored.committed);
+    p->raise_calibration_rows();
+    return true;
+}
+
+bool Plater::delete_calibration_run(uint64_t number)
+{
+    const Luminary::CalibrationPtr &calibration = p->model.calibration();
+    if (calibration == nullptr)
+        return false;
+    std::string why;
+    const std::string folder = calibration_runs_folder().string();
+    const bool deleted = Luminary::calibration_runs_delete(folder,
+                                                           Luminary::calibration_offering_id(calibration->recipe()),
+                                                           number, &why);
+    if (!deleted)
+    {
+        DBG_COUNT_LOAD("CAL_RUN_DELETE_FAILED");
+        dbg_log(DBG_ALL, 0., "CALLOCK", "RUN_DELETE_FAILED reason=%s", why.c_str());
+        // TRN: A notification of the calibration window. %1% is a sentence that gives the cause.
+        const std::string text = format(_u8L("This run could not be deleted. %1%"),
+                                        Luminary::calibration_run_cause_text(why));
+        p->push_calibration_note(text);
+    }
+    // Done or failed, the list is read again when the rows are next taken: another process's runs show then too
+    p->calibration_runs_read.reset();
+    p->raise_calibration_rows();
+    return deleted;
+}
+
+void Plater::set_calibration_measured(uint64_t run, const std::string &text)
+{
+    if (p->model.calibration() == nullptr)
+        return;
+    std::vector<std::pair<uint64_t, std::string>> &measured = p->calibration_measured;
+    const auto entry = std::find_if(measured.begin(), measured.end(),
+                                    [run](const std::pair<uint64_t, std::string> &item) { return item.first == run; });
+    // An emptied field has no entry, as a field nothing was entered into
+    if (text.empty())
+    {
+        if (entry == measured.end())
+            return;
+        measured.erase(entry);
+    }
+    else if (entry == measured.end())
+        measured.emplace_back(run, text);
+    else if (entry->second == text)
+        return;
+    else
+        entry->second = text;
+    p->raise_calibration_rows();
+}
+
+void Plater::jump_to_calibration_link(const Luminary::CalibrationRowLink &link)
+{
+    const Preset::Type type = link.preset == Luminary::CalibrationPreset::Filament  ? Preset::TYPE_FILAMENT
+                              : link.preset == Luminary::CalibrationPreset::Printer ? Preset::TYPE_PRINTER
+                                                                                    : Preset::TYPE_PRINT;
+    p->calibration_jump_key = link.key;
+    p->calibration_jump_tab = type == Preset::TYPE_FILAMENT  ? "filament"
+                              : type == Preset::TYPE_PRINTER ? "printer"
+                                                             : "print";
+    p->calibration_jump_page.clear();
+    p->calibration_jump_field.clear();
+    // A link with nowhere to land is counted with why
+    const auto no_target = [&link](const char *reason)
+    {
+        note_calibration_link_no_target(Luminary::calibration_token(link.key), reason);
+    };
+
+    // The page is the row specification's; a key with no row, or a row the sidebar alone shows, has none
+    const Luminary::SettingRow *row = Luminary::find_setting_row(link.key);
+    Tab *tab = wxGetApp().get_tab(type);
+    if (row == nullptr || row->page == nullptr || tab == nullptr)
+    {
+        p->calibration_jump_field = row == nullptr ? "no_row" : "no_page";
+        no_target(p->calibration_jump_field.c_str());
+        return;
+    }
+    // A printer key of one extruder stands on that extruder's page, as the field key#index
+    std::string page = row->page;
+    std::string field = link.key;
+    if (type == Preset::TYPE_PRINTER && row->extruder_indexed)
+    {
+        const int index = std::max(0, link.extruder);
+        if (page == "Extruder")
+            page += " " + std::to_string(index + 1);
+        field += "#" + std::to_string(index);
+    }
+    p->calibration_jump_page = page;
+
+    // A filament link of an extruder the printer lacks has no filament to land on, and no tab is asked
+    if (type == Preset::TYPE_FILAMENT && link.extruder >= 0 &&
+        size_t(link.extruder) >= wxGetApp().preset_bundle->extruders_filaments.size())
+    {
+        p->calibration_jump_field = "no_extruder";
+        no_target("no_extruder");
+        return;
+    }
+    // A filament key is the link's extruder's: the Filament tab moves there first, and where its question about
+    // unsaved changes is declined nothing else happens
+    auto *filaments = type == Preset::TYPE_FILAMENT ? dynamic_cast<TabFilament *>(tab) : nullptr;
+    if (filaments != nullptr && link.extruder >= 0 && filaments->get_active_extruder() != link.extruder &&
+        !filaments->set_active_extruder(link.extruder))
+    {
+        p->calibration_jump_field = "cancelled";
+        return;
+    }
+
+    // The jump selects the tab, then the page, then looks for the field: a tab holds the fields of its shown page
+    // alone, so a page that holds none of the key is known only behind it, and the tab and the page stay as it left
+    // them
+    wxGetApp().jump_to_option(field, type, boost::nowide::widen(page));
+    if (tab->get_field(field) != nullptr)
+        p->calibration_jump_field = "shown";
+    else
+    {
+        p->calibration_jump_field = "none";
+        no_target("no_field");
+    }
+}
+
+#ifdef PREFLIGHT_TEST_HOOKS
+std::string Plater::calibration_window_probe() const
+{
+    return p->calibration_window.probe(*this);
+}
+
+void Plater::calibration_window_test_event(const Luminary::CalibrationWindowEvent &event)
+{
+    p->calibration_window.handle(*this, event);
+    p->redraw_calibration_window();
+}
+
+void Plater::calibration_window_test_move(float left, float top)
+{
+    p->calibration_window.test_move_to(left, top);
+    p->redraw_calibration_window();
+}
+
+void Plater::calibration_window_test_focus(const std::string &row_id)
+{
+    p->calibration_window.test_focus(row_id);
+    p->redraw_calibration_window();
+}
+
+bool Plater::calibration_window_field_rect(const std::string &row_id, Luminary::CalibrationRect &rect) const
+{
+    return p->calibration_window.test_field_rect(row_id, rect);
+}
+#endif
 
 void Plater::send_gcode_inner(DynamicPrintConfig *physical_printer_config)
 {
@@ -8652,7 +12177,8 @@ void Plater::send_gcode_inner(DynamicPrintConfig *physical_printer_config)
         show_error(this, ex.what(), false);
         return;
     }
-    default_output_file = fs::path(Luminary::fold_utf8_to_ascii(default_output_file.string()));
+    default_output_file = p->calibration_default_output(
+        fs::path(Luminary::fold_utf8_to_ascii(default_output_file.string())));
 
     // Repetier specific: Query the server for the list of file groups.
     wxArrayString groups;
@@ -8681,8 +12207,16 @@ void Plater::send_gcode_inner(DynamicPrintConfig *physical_printer_config)
     for (;;)
     {
         PrintHostSendDialog dlg(dialog_path, upload_job.printhost->get_post_upload_actions(), groups, storage_paths,
-                                storage_names);
-        if (dlg.ShowModal() != wxID_OK)
+                                storage_names, upload_job.printhost.get());
+        const int answer = dlg.ShowModal();
+        if (answer == PrintHostSendDialog::ID_SAVE_LOCALLY)
+        {
+            // The dialog's Save locally...: the local export the Export button's Save locally runs, started from
+            // the event loop once this send has returned and the dialog is destroyed
+            CallAfter([this]() { export_gcode(false); });
+            return;
+        }
+        if (answer != wxID_OK)
             return;
 
         const std::string ext = boost::algorithm::to_lower_copy(dlg.filename().extension().string());
@@ -8708,7 +12242,24 @@ void Plater::send_gcode_inner(DynamicPrintConfig *physical_printer_config)
         {
             wxBusyCursor wait;
             wxString check_error;
-            file_already_exists = upload_job.printhost->file_exists(upload_job.upload_data.upload_path, check_error);
+            try
+            {
+                file_already_exists = upload_job.printhost->file_exists(upload_job.upload_data.upload_path,
+                                                                        check_error);
+            }
+            catch (const std::exception &ex)
+            {
+                // A check that threw could not prove absence, so the overwrite question is asked
+                file_already_exists = true;
+                DBG_COUNT_LOAD("PRINTHOST_HOOK_EXCEPTION");
+                BOOST_LOG_TRIVIAL(error) << "Print host file check threw, treated as may exist: " << ex.what();
+            }
+            catch (...)
+            {
+                file_already_exists = true;
+                DBG_COUNT_LOAD("PRINTHOST_HOOK_EXCEPTION");
+                BOOST_LOG_TRIVIAL(error) << "Print host file check threw an unknown exception, treated as may exist";
+            }
         }
         if (file_already_exists)
         {
@@ -8792,6 +12343,7 @@ void Plater::redo()
 }
 void Plater::undo_to(int selection)
 {
+    CrashActionNote crash_note(crash::Action::Undo);
     if (selection == 0)
     {
         p->undo();
@@ -8803,6 +12355,7 @@ void Plater::undo_to(int selection)
 }
 void Plater::redo_to(int selection)
 {
+    CrashActionNote crash_note(crash::Action::Redo);
     if (selection == 0)
     {
         p->redo();
@@ -8861,8 +12414,21 @@ bool Plater::update_filament_colors_in_full_config()
     return true;
 }
 
-void Plater::on_config_change(const DynamicPrintConfig &config)
+void Plater::on_config_change(const DynamicPrintConfig &incoming)
 {
+    // With a calibration open the scene shows the test's print: its print overrides are laid over what comes in before
+    // the plater's copy is compared with it. One preset's own configuration holds no nozzle_diameter, and the overlay
+    // writes nothing where it cannot count the extruders, so the copy's own is added first.
+    std::optional<DynamicPrintConfig> overlaid;
+    if (const Luminary::CalibrationPtr &calibration = p->model.calibration(); calibration != nullptr)
+    {
+        overlaid.emplace(incoming);
+        if (!overlaid->has("nozzle_diameter") && p->config->has("nozzle_diameter"))
+            overlaid->set_key_value("nozzle_diameter", p->config->option("nozzle_diameter")->clone());
+        Luminary::apply_calibration_print_overrides(*overlaid, *calibration);
+    }
+    const DynamicPrintConfig &config = overlaid ? *overlaid : incoming;
+
     bool update_scheduled = false;
     bool bed_shape_changed = false;
     for (auto opt_key : p->config->diff(config))
@@ -9247,6 +12813,14 @@ static std::string concat_strings(const std::set<std::string> &strings, const st
 
 void Plater::arrange(bool current_bed_only)
 {
+    CrashActionNote crash_note(crash::Action::Arrange);
+    // With a calibration test open, every form of the press puts the test's objects back at their places, and no
+    // arranger runs
+    if (is_calibration_open())
+    {
+        p->arrange_calibration();
+        return;
+    }
     ArrangeSelectionMode mode;
     if (current_bed_only)
         mode = wxGetKeyState(WXK_SHIFT) ? ArrangeSelectionMode::CurrentBedSelectionOnly
@@ -9264,12 +12838,14 @@ void Plater::arrange(bool current_bed_only)
             {
                 replace_job(this->get_ui_job_worker(),
                             std::make_unique<SeqArrangeJob>(this->model(), *p->config, current_bed_only));
+                // Holds the open of a calibration test until the job has ended
+                p->calibration_arrange_running = true;
             }
             catch (const ExceptionCannotAttemptSeqArrange &)
             {
                 ErrorDialog dlg(
                     this,
-                    _L("Sequential arrange for a single bed is only allowed when all instances of the affected objects are on the same bed."),
+                    _L("Sequential arrange for a single plate is only allowed when all instances of the affected objects are on the same plate."),
                     false);
                 dlg.ShowModal();
             }
@@ -9278,18 +12854,25 @@ void Plater::arrange(bool current_bed_only)
         {
             auto &w = get_ui_job_worker();
             arrange(w, mode);
+            // Holds the open of a calibration test until the job has ended
+            p->calibration_arrange_running = true;
         }
     }
 }
 
 void Plater::arrange(Worker &w, const ArrangeSelectionMode &mode)
 {
+    // The arranger never moves a calibration test's objects: Arrange puts them back at their places itself
+    if (calibration_refuses("arrange"))
+        return;
     arr2::Scene arrscene{build_scene(*this, mode)};
 
     ArrangeJob2::Callbacks cbs;
 
     cbs.on_processed = [this](arr2::ArrangeTaskBase &t)
     {
+        // The arrange was noted when it was asked for
+        CrashActionNote crash_note(crash::Action::Arrange, false);
         p->take_snapshot(_L("Arrange"));
     };
 
@@ -9320,7 +12903,7 @@ void Plater::arrange(Worker &w, const ArrangeSelectionMode &mode)
         {
             get_notification_manager()->push_notification(
                 DSKY::format(_L("Arrangement ignored the following objects which "
-                                "can't fit into a single bed:\n%s"),
+                                "can't fit into a single plate:\n%s"),
                              concat_strings(names, "\n")));
         }
 
@@ -9341,6 +12924,16 @@ void Plater::set_current_canvas_as_dirty()
 
 void Plater::unbind_canvas_event_handlers()
 {
+    // The frame closes, beside the plater's jobs: an open of a calibration file that waits is dropped, and neither its
+    // timer nor the Runs list's asks any more
+    p->drop_calibration_open("closed");
+    p->calibration_open_timer.Stop();
+    p->calibration_runs_timer.Stop();
+    // The frame's own hide that follows is a focus loss: no edit is taken from a plater whose teardown has begun
+    if (p->view3D != nullptr && p->view3D->get_wxglcanvas() != nullptr)
+        p->view3D->get_wxglcanvas()->Unbind(wxEVT_KILL_FOCUS, &priv::on_canvas_kill_focus, p.get());
+    if (p->preview != nullptr && p->preview->get_wxglcanvas() != nullptr)
+        p->preview->get_wxglcanvas()->Unbind(wxEVT_KILL_FOCUS, &priv::on_canvas_kill_focus, p.get());
     p->unbind_canvas_event_handlers();
 }
 
@@ -9520,6 +13113,9 @@ void Plater::suppress_background_process(const bool stop_background_process)
 
 void Plater::force_invalidate_slice()
 {
+    // While a fault is being recovered the print's objects may still be in use: nothing is freed
+    if (crash::tainted())
+        return;
     // Invalidates slicing when a setting changes
 
     // Step 1: Stop any running background process
@@ -9563,8 +13159,16 @@ void Plater::force_invalidate_slice()
     // This is necessary after reset() to make slicing work again
     p->update_background_process(false);
 
-    // Step 10: Reset print status to idle so slice button works
-    s_print_statuses[s_multiple_beds.get_active_bed()] = PrintStatus::idle;
+    // Step 10: Reset print status to idle so slice button works; an invalid print stays invalid
+    if (!p->background_process.empty() && !p->background_process.validate().empty())
+    {
+        s_print_statuses[s_multiple_beds.get_active_bed()] = PrintStatus::invalid;
+        DBG_COUNT_LOAD("PRINT_STATUS_KEPT_INVALID");
+        p->kept_invalid_reason = "invalidated";
+        dbg_log(DBG_ALL, 0., "CALLOCK", "KEPT_INVALID reason=invalidated");
+    }
+    else
+        s_print_statuses[s_multiple_beds.get_active_bed()] = PrintStatus::idle;
 
     // Step 11: Schedule background process
     p->schedule_background_process();
@@ -9572,14 +13176,17 @@ void Plater::force_invalidate_slice()
 
 void Plater::mirror(Axis axis)
 {
+    CrashActionNote crash_note(crash::Action::Mirror);
     p->mirror(axis);
 }
 void Plater::split_object()
 {
+    CrashActionNote crash_note(crash::Action::Split);
     p->split_object();
 }
 void Plater::split_volume()
 {
+    CrashActionNote crash_note(crash::Action::Split);
     p->split_volume();
 }
 void Plater::update_menus()
@@ -9602,6 +13209,7 @@ void Plater::show_autoslicing_action_buttons() const
 
 void Plater::copy_selection_to_clipboard()
 {
+    CrashActionNote crash_note(crash::Action::Copy);
     // At first try to copy selected values to the ObjectList's clipboard
     // to check if Settings or Layers are selected in the list
     // and then copy to 3DCanvas's clipboard if not
@@ -9611,9 +13219,13 @@ void Plater::copy_selection_to_clipboard()
 
 void Plater::paste_from_clipboard()
 {
+    // Nothing is added to a calibration's plate
+    if (calibration_refuses("paste"))
+        return;
     if (!can_paste_from_clipboard())
         return;
 
+    CrashActionNote crash_note(crash::Action::Paste);
     Plater::TakeSnapshot snapshot(this, _L("Paste From Clipboard"));
 
     // At first try to paste values from the ObjectList's clipboard

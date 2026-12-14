@@ -48,13 +48,6 @@ std::shared_ptr<ArchiveViewNode> ArchiveViewModel::AddFile(std::shared_ptr<Archi
     return node;
 }
 
-wxString ArchiveViewModel::GetColumnType(unsigned int col) const
-{
-    if (col == 0)
-        return "bool";
-    return "string"; //"DataViewBitmapText";
-}
-
 void ArchiveViewModel::Rescale()
 {
     // There should be no pictures rendered

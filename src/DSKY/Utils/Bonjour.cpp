@@ -18,6 +18,8 @@
 #include <boost/log/trivial.hpp>
 #include <boost/bind/bind.hpp>
 
+#include "luminary/platform/concurrency/Thread.hpp"
+
 using boost::optional;
 using boost::system::error_code;
 namespace endian = boost::endian;
@@ -449,7 +451,7 @@ struct DnsMessage
     static optional<DnsMessage> decode(const std::vector<char> &buffer, const Bonjour::TxtKeys &txt_keys)
     {
         const auto size = buffer.size();
-        if (size < DnsHeader::SIZE + DnsQuestion::MIN_SIZE || size > MAX_SIZE)
+        if (size < (int) DnsHeader::SIZE + (int) DnsQuestion::MIN_SIZE || size > MAX_SIZE)
         {
             return boost::none;
         }
@@ -1331,7 +1333,7 @@ Bonjour::Ptr Bonjour::lookup()
 
     if (self->p)
     {
-        auto io_thread = std::thread([self]() { self->p->lookup_perform(); });
+        auto io_thread = start_thread("pf_bonjour", [self]() { self->p->lookup_perform(); });
         self->p->io_thread = std::move(io_thread);
     }
 
@@ -1344,7 +1346,7 @@ Bonjour::Ptr Bonjour::resolve()
 
     if (self->p)
     {
-        auto io_thread = std::thread([self]() { self->p->resolve_perform(); });
+        auto io_thread = start_thread("pf_bonjour", [self]() { self->p->resolve_perform(); });
         self->p->io_thread = std::move(io_thread);
     }
 

@@ -35,7 +35,9 @@ struct HtmlContent
 
 #ifdef PREFLIGHT_TEST_HOOKS
 // The test hooks' switch PREFLIGHT_AUTO_DISMISS_DIALOGS (set and not "0", read once per process): a
-// dialog that honours it is answered without being shown, and a question is declined
+// dialog that honours it is answered without being shown, and a question is declined. With it on, a
+// question with a Yes button whose title holds the PREFLIGHT_AUTO_DISMISS_YES text and whose message text
+// holds the PREFLIGHT_AUTO_DISMISS_YES_TEXT text is answered Yes; a title given without a text agrees to nothing.
 bool auto_dismiss_dialogs();
 #endif
 
@@ -310,6 +312,11 @@ class InfoDialog : public MsgDialog
 public:
     InfoDialog(wxWindow *parent, const wxString &title, const wxString &msg, bool is_marked = false,
                long style = wxOK | wxICON_INFORMATION);
+    // A notice that also offers an action: a note under the list that does not scroll with it, a button that acts
+    // (wxID_APPLY) and one that closes (wxID_OK: the default, with the focus and first in the tab order). The dialog
+    // is kept inside the client area of the display it is on, or the primary display when it is on none.
+    InfoDialog(wxWindow *parent, const wxString &title, const wxString &msg, bool is_marked, const wxString &note,
+               const wxString &action_label, const wxString &close_label);
     InfoDialog(InfoDialog &&) = delete;
     InfoDialog(const InfoDialog &) = delete;
     InfoDialog &operator=(InfoDialog &&) = delete;

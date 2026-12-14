@@ -43,7 +43,7 @@ std::vector<float> DistributedBeadingStrategy::calc_normalized_weights(const coo
     };
 
     std::vector<float> weights(bead_count);
-    for (size_t bead_idx = 0; bead_idx < bead_count; ++bead_idx)
+    for (size_t bead_idx = 0; bead_idx < size_t(bead_count); ++bead_idx)
     {
         weights[bead_idx] = calc_weight(bead_idx);
     }
@@ -105,11 +105,11 @@ DistributedBeadingStrategy::Beading DistributedBeadingStrategy::compute(const co
     {
         coord_t accumulated_spacing = 0;
         coord_t prev_spacing = 0;
-        for (size_t bead_idx = 0; bead_idx < bead_count; ++bead_idx)
+        for (size_t bead_idx = 0; bead_idx < size_t(bead_count); ++bead_idx)
         {
             const coord_t splitup_left_over_spacing = static_cast<coord_t>(static_cast<float>(to_be_divided) *
                                                                            normalized_weights[bead_idx]);
-            const coord_t spacing = (bead_idx == bead_count - 1)
+            const coord_t spacing = (bead_idx == size_t(bead_count - 1))
                                         ? thickness - accumulated_spacing
                                         : std::max(coord_t(0), bead_spacing + splitup_left_over_spacing);
 

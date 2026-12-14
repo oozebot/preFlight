@@ -39,6 +39,7 @@
 #include "luminary/presets/bundle/PresetBundle.hpp"
 #include "luminary/format/threemf/3mf.hpp"
 #include "luminary/core/Semver.hpp"
+#include "luminary/platform/concurrency/Thread.hpp"
 #include "../GUI/GUI.hpp"
 #include "../GUI/I18N.hpp"
 #include "../GUI/MsgDialog.hpp"
@@ -404,7 +405,8 @@ bool fix_model_by_win10_sdk_gui(ModelObject &model_object, int volume_idx, wxPro
         progress.updated = true;
         condition.notify_all();
     };
-    auto worker_thread = boost::thread(
+    auto worker_thread = start_thread(
+        "pf_fix_win10",
         [&model_object, &volumes, &ivolume, on_progress, &success, &canceled, &finished]()
         {
             try

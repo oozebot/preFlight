@@ -336,6 +336,13 @@ struct ConfigSubstitutionContext
 
     ForwardCompatibilitySubstitutionRule rule;
     ConfigSubstitutions substitutions;
+    // Whether a number stored beyond its option's declared limits takes the limit as it is stored. On for
+    // a file that is loaded; off for text a user typed and for a command line, which their own surfaces
+    // hold or refuse.
+    bool hold_to_range{true};
+    // What a load changed and lists under no rule: one record for each value, in the form of a substitution.
+    // No notice shows them. A caller that saves the file again reads them.
+    ConfigSubstitutions quiet;
 };
 
 // A generic value of a configuration option.
@@ -2207,7 +2214,8 @@ public:
         {
             assert(static_cast<int>(v) < int(names.size()));
             if (&v != &this->values.front())
-                ss << "," << names[static_cast<int>(v)];
+                ss << ",";
+            ss << names[static_cast<int>(v)];
         }
         return ss.str();
     }
@@ -2235,16 +2243,12 @@ public:
         {
             boost::trim(item_str);
             if (item_str == "nil")
-            {
                 throw ConfigurationError("Deserializing nil into a non-nullable object");
-            }
-            else
-            {
-                std::istringstream iss(item_str);
-                int value;
-                iss >> value;
-                this->values.push_back(static_cast<T>(value));
-            }
+            // Values are read by name, the form serialize() writes
+            T value;
+            if (!from_string(item_str, value))
+                return false;
+            this->values.push_back(value);
         }
         return true;
     }
@@ -3185,6 +3189,68 @@ private:
     }
 };
 
+// The limit of an option as the decimal number its definition wrote. A limit is held as a float, and a
+// float holds a decimal such as 0.1 to seven digits only: read as a double it is 0.100000001490116, above a
+// value of exactly 0.1. Returns the number of at most six significant digits that converts to the same
+// float; the float's own value when there is none, when it is a whole number or when it is not finite.
+double decimal_limit(float limit);
+
+// Where a value lies against an option's limits, each limit read both as its float and as its decimal
+enum class LimitVerdict
+{
+    InsideFloat,       // within the limits as their floats hold them
+    InsideDecimalOnly, // outside the floats' reading, within the decimals the definitions wrote
+    Outside,           // outside both readings
+};
+
+// Where value lies against [min, max]. A value the floats accept is InsideFloat, a NaN among them, so no value
+// accepted by the float reading is ever Outside.
+LimitVerdict limit_verdict(double value, float min, float max);
+
+// Where a number lies against an option's declared <min, max>
+enum class NumberRange
+{
+    Inside,  // within the declared limits, a limit itself included
+    AtLimit, // beyond a limit by no more than EPSILON: it takes the limit and nothing is reported
+    Outside, // further out: it takes the limit and that is reported
+};
+
+struct RangedNumber
+{
+    double value; // the number itself when Inside, else the limit it lies beyond
+    NumberRange range;
+};
+
+// Whether the definition declares a minimum, a maximum. A definition that sets none keeps -FLT_MAX, FLT_MAX.
+inline bool declares_min(const ConfigOptionDef &def)
+{
+    return def.min > -FLT_MAX;
+}
+inline bool declares_max(const ConfigOptionDef &def)
+{
+    return def.max < FLT_MAX;
+}
+
+// A number held to the option's declared limits, each read as the decimal its definition wrote
+// (decimal_limit). A side the definition does not declare is no limit. A number that is not finite is
+// Inside and returned as it is.
+RangedNumber hold_to_range(const ConfigOptionDef &def, double number);
+
+// What hold_option_to_range changed
+struct HeldNumbers
+{
+    size_t below_min = 0; // numbers that took the minimum
+    size_t above_max = 0; // numbers that took the maximum
+    size_t outside = 0;   // of those, the numbers further out than the tolerance
+    bool any() const { return below_min + above_max > 0; }
+};
+
+// Holds every number of a numeric option to the definition's declared limits (hold_to_range): a float, a
+// percent, an integer, a float-or-percent, and every element of their lists. A nil element, a nil scalar
+// and a percent sign are kept. An option of another type and a definition that declares no limit are left
+// as they are.
+HeldNumbers hold_option_to_range(const ConfigOptionDef &def, ConfigOption &option);
+
 inline bool operator<(const ConfigSubstitution &lhs, const ConfigSubstitution &rhs) throw()
 {
     return lhs.opt_def->opt_key < rhs.opt_def->opt_key ||
@@ -3304,6 +3370,18 @@ protected:
     // Perform composite conversions, for example merging multiple keys into one key.
     // For conversion of single options, the handle_legacy() method above is called.
     virtual void handle_legacy_composite() {}
+    // Called by set_deserialize_raw() for an option it has just stored from loaded text, when the context
+    // holds values to their range. A config whose options declare limits overrides it.
+    virtual void hold_loaded_option(const t_config_option_key & /*opt_key*/, const ConfigOptionDef & /*def*/,
+                                    const std::string & /*loaded*/, ConfigOption & /*option*/,
+                                    ConfigSubstitutionContext & /*substitutions*/)
+    {
+    }
+    // Called by a load once the config is read as a whole, straight after the load's call of
+    // handle_legacy_composite(), when the context holds values to their range. A config whose settings depend on
+    // one another overrides it. A config that puts its composite upgrades off is judged before them, so a composite
+    // upgrade must not write a setting that this reads.
+    virtual void hold_loaded_config(ConfigSubstitutionContext & /*substitutions*/) {}
 
 public:
     using ConfigOptionResolver::option;
@@ -3372,6 +3450,9 @@ public:
     // Returns options being equal in the two configs, ignoring options not present in both configs.
     t_config_option_keys equal(const ConfigBase &other) const;
     std::string opt_serialize(const t_config_option_key &opt_key) const;
+    // The text a settings file holds for the key. It is the value's own text, unless a config writes the key for a
+    // version that reads it differently.
+    virtual std::string opt_saved_text(const t_config_option_key &opt_key) const;
 
     // Set a value. Convert numeric types using a C style implicit conversion / promotion model.
     // Throw if option is not avaiable and create is not enabled,
@@ -3402,6 +3483,8 @@ public:
     void set_deserialize_strict(const t_config_option_key &opt_key, const std::string &str, bool append = false)
     {
         ConfigSubstitutionContext ctxt{ForwardCompatibilitySubstitutionRule::Disable};
+        // A strict store is typed or written by code; the surface that stores it holds the value itself
+        ctxt.hold_to_range = false;
         this->set_deserialize(opt_key, str, ctxt, append);
     }
     struct SetDeserializeItem
@@ -3489,6 +3572,8 @@ public:
     void set_deserialize_strict(std::initializer_list<SetDeserializeItem> items)
     {
         ConfigSubstitutionContext ctxt{ForwardCompatibilitySubstitutionRule::Disable};
+        // A strict store is typed or written by code; the surface that stores it holds the value itself
+        ctxt.hold_to_range = false;
         this->set_deserialize(items, ctxt);
     }
 
@@ -3577,7 +3662,12 @@ public:
                                                     ForwardCompatibilitySubstitutionRule compatibility_rule);
     ConfigSubstitutions load(const boost::property_tree::ptree &tree,
                              ForwardCompatibilitySubstitutionRule compatibility_rule);
+    // The same two loads with the caller's context, so that the caller can read it afterwards
+    void load(const boost::property_tree::ptree &tree, ConfigSubstitutionContext &context);
+    void load_from_ini(const std::string &file, ConfigSubstitutionContext &context);
     void save(const std::string &file) const;
+    // Writes what save writes to a file: the header line and one "key = value" line for each key
+    void write_ini(std::ostream &out) const;
 
     // Set all the nullable values to nils.
     void null_nullables();
@@ -3590,6 +3680,16 @@ private:
     bool set_deserialize_raw(const t_config_option_key &opt_key_src, const std::string &value,
                              ConfigSubstitutionContext &substitutions, bool append);
 };
+
+// The text a one-line field edits: a string option's value, the first entry of a list of strings. Empty
+// for an empty list, for an option the config does not hold and for an option of another type.
+std::string config_text_value(const ConfigBase &config, const t_config_option_key &opt_key);
+
+// Stores a field's text as it was typed. A string option takes it whole. A list of strings takes it as
+// its first entry and keeps the others; an empty list gets that one entry. The option is created from its
+// definition when the config does not hold it. Returns false, storing nothing, for an option of another
+// type and for a key the definition does not know.
+bool set_config_text_value(ConfigBase &config, const t_config_option_key &opt_key, const std::string &text);
 
 // Configuration store with dynamic number of configuration values.
 // The dynamic config is mostly used at the user interface layer.

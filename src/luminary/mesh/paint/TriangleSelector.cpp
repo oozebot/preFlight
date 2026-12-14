@@ -2083,8 +2083,8 @@ TriangleSelector::TriangleSplittingData TriangleSelector::serialize() const
             if (split_sides)
             {
                 // If this triangle is split, save which side is split (in case
-                // of one split) or kept (in case of two splits). The value will
-                // be ignored for 3-side split.
+                // of one split) or kept (in case of two splits). A 3-side split
+                // saves side 0, the only side loading accepts for it.
                 assert(tr.is_split() && split_sides > 0);
                 assert(tr.special_side() >= 0 && tr.special_side() <= 3);
                 data.bitstream.push_back(tr.special_side() & 0b01);
@@ -2159,9 +2159,10 @@ void TriangleSelector::deserialize(const TriangleSplittingData &data, bool needs
     if (needs_reset)
         reset(); // dump any current state
 
-    // Reserve number of triangles as if each triangle was saved with 4 bits.
-    // With MMU painting this estimate may be somehow low, but better than nothing.
-    m_triangles.reserve(std::max(m_mesh.its.indices.size(), data.bitstream.size() / 4));
+    // Every node of a triangle's tree but its root adds one entry to m_triangles, and every node takes at least one
+    // digit, so the mesh's triangles and the digits together are room for the whole read and the array is not moved
+    // while it is read.
+    m_triangles.reserve(m_mesh.its.indices.size() + data.bitstream.size() / 4);
     // Number of triangles is twice the number of vertices on a large manifold mesh of genus zero.
     // Here the triangles count account for both the nodes and leaves, thus the following line may overestimate.
     m_vertices.reserve(std::max(m_mesh.its.vertices.size(), m_triangles.size() / 2));
@@ -2181,9 +2182,11 @@ void TriangleSelector::deserialize(const TriangleSplittingData &data, bool needs
     for (auto [triangle_id, ibit] : data.triangles_to_split)
     {
         const int bitstream_size = int(data.bitstream.size());
-        // Painting saved against another mesh (a split or replaced volume) indexes past this
-        // one; the entry is dropped instead of written past m_triangles.
-        if (triangle_id < 0 || triangle_id >= int(m_triangles.size()) || ibit < 0 || ibit >= bitstream_size)
+        // A number at or past the mesh's own triangles names a triangle this mesh does not have, as painting saved
+        // against another mesh (a split or replaced volume) does, and the entry is dropped. The number is tested
+        // against the mesh's own triangles, not against m_triangles, which has grown by then with the pieces of every
+        // triangle decoded before it.
+        if (triangle_id < 0 || triangle_id >= m_orig_size_indices || ibit < 0 || ibit >= bitstream_size)
         {
             DBG_COUNT("PAINT_DESERIALIZE_OUT_OF_RANGE");
             continue;
@@ -2259,6 +2262,13 @@ void TriangleSelector::deserialize(const TriangleSplittingData &data, bool needs
             }
             // Only valid if is_split.
             int special_side = code >> 2;
+            // A split names side 0 to 2, and side 0 when all three sides are split. Any other side would index past
+            // the facet's three vertices, so the rest of the entry is dropped as corrupt and the facet stays unsplit.
+            if (is_split && (special_side > 2 || (num_of_split_sides == 3 && special_side != 0)))
+            {
+                DBG_COUNT("PAINT_DESERIALIZE_BAD_SIDE");
+                break; // Corrupt split side
+            }
 
             // Take care of the first iteration separately, so handling of the others is simpler.
             if (parents.empty())
@@ -2322,6 +2332,88 @@ void TriangleSelector::deserialize(const TriangleSplittingData &data, bool needs
                 break;
         }
     }
+}
+
+bool TriangleSelector::paint_text_valid(std::string_view text, int depth_most, TriangleStateType state_most)
+{
+    if (text.empty())
+        return false;
+    for (const char digit : text)
+        if (!((digit >= '0' && digit <= '9') || (digit >= 'A' && digit <= 'F')))
+            return false;
+
+    // The digits are read from the last to the first, the order in which deserialize reads their nibbles
+    size_t left = text.size();
+    auto next_digit = [text, &left]() -> int
+    {
+        if (left == 0)
+            return -1;
+        const char digit = text[--left];
+        return digit <= '9' ? digit - '0' : 10 + (digit - 'A');
+    };
+
+    // The pieces still to be read under each open split, the deepest split last
+    std::vector<int> unread;
+    bool painted = false;
+    while (true)
+    {
+        const int depth = int(unread.size());
+        const int code = next_digit();
+        // The text ends inside its tree
+        if (code < 0)
+            return false;
+        if (!unread.empty())
+            --unread.back();
+        if (const int sides = code & 0b11; sides != 0)
+        {
+            const int side = code >> 2;
+            if (side > 2 || (sides == 3 && side != 0))
+                return false;
+            // The split's pieces lie one split deeper than the split itself
+            if (depth + 1 > depth_most)
+                return false;
+            unread.push_back(sides + 1);
+            continue;
+        }
+        int state = code >> 2;
+        if ((code & 0b1100) == 0b1100)
+        {
+            // C: the next digit holds the state less 3, or is F and starts the long form's sixteen bits
+            const int second = next_digit();
+            if (second < 0)
+                return false;
+            if (second == 15)
+            {
+                state = 0;
+                for (int i = 0; i < 4; ++i)
+                {
+                    const int digit = next_digit();
+                    if (digit < 0)
+                        return false;
+                    state |= digit << (4 * i);
+                }
+                // serialize writes the long form only for a state above 16
+                if (state <= 16)
+                    return false;
+            }
+            else
+            {
+                // serialize writes a state from 3 to 16 as C and a second digit, and 17 in the long form
+                if (second > 13)
+                    return false;
+                state = second + 3;
+            }
+        }
+        if (depth > depth_most || state > int(state_most))
+            return false;
+        painted = painted || state != 0;
+        while (!unread.empty() && unread.back() == 0)
+            unread.pop_back();
+        if (unread.empty())
+            break;
+    }
+    // Nothing may follow the tree, and the tree must paint at least one piece
+    return left == 0 && painted;
 }
 
 void TriangleSelector::TriangleSplittingData::update_used_states(const size_t bitstream_start_idx)

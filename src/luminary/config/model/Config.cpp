@@ -47,6 +47,7 @@
 #include "luminary/platform/process/Process.hpp"
 #include "LocalesUtils.hpp"
 #include "luminary/core/Exception.hpp"
+#include "luminary/core/diagnostics/DebugCounters.hpp"
 #include "luminary/geometry/primitives/Point.hpp"
 #include "luminary/core/Semver.hpp"
 
@@ -256,6 +257,162 @@ bool unescape_strings_cstyle(const std::string &str, std::vector<std::string> &o
     }
 }
 
+RangedNumber hold_to_range(const ConfigOptionDef &def, double number)
+{
+    if (!std::isfinite(number))
+        return {number, NumberRange::Inside};
+    // Each declared limit as the decimal its definition wrote; an undeclared side is no limit
+    if (declares_min(def))
+    {
+        const double lo = decimal_limit(def.min);
+        if (number < lo)
+            return {lo, number < lo - EPSILON ? NumberRange::Outside : NumberRange::AtLimit};
+    }
+    if (declares_max(def))
+    {
+        const double hi = decimal_limit(def.max);
+        if (number > hi)
+            return {hi, number > hi + EPSILON ? NumberRange::Outside : NumberRange::AtLimit};
+    }
+    return {number, NumberRange::Inside};
+}
+
+namespace
+{
+
+// Counts a number hold_to_range moved to a limit
+void count_held(const double number, const RangedNumber &held, HeldNumbers &out)
+{
+    if (number < held.value)
+        ++out.below_min;
+    else
+        ++out.above_max;
+    if (held.range == NumberRange::Outside)
+        ++out.outside;
+}
+
+// Holds one floating point number in place
+void hold_double(const ConfigOptionDef &def, double &number, HeldNumbers &out)
+{
+    const RangedNumber held = hold_to_range(def, number);
+    if (held.range == NumberRange::Inside)
+        return;
+    count_held(number, held, out);
+    number = held.value;
+}
+
+// Holds one integer in place. A limit with a fraction is taken to the nearest integer inside the range.
+void hold_int(const ConfigOptionDef &def, int &number, HeldNumbers &out)
+{
+    const RangedNumber held = hold_to_range(def, double(number));
+    if (held.range == NumberRange::Inside)
+        return;
+    const bool below = double(number) < held.value;
+    const double limit = below ? std::ceil(held.value) : std::floor(held.value);
+    count_held(double(number), held, out);
+    number = int(std::clamp(limit, double(std::numeric_limits<int>::min()), double(std::numeric_limits<int>::max())));
+}
+
+} // namespace
+
+HeldNumbers hold_option_to_range(const ConfigOptionDef &def, ConfigOption &option)
+{
+    HeldNumbers out;
+    if (!declares_min(def) && !declares_max(def))
+        return out;
+    // A nil scalar is left before any cast: a nullable scalar is not of its non-nullable class
+    if (option.nullable() && option.is_nil())
+        return out;
+    switch (option.type())
+    {
+    case coFloat:
+        if (option.nullable())
+            hold_double(def, static_cast<ConfigOptionFloatNullable &>(option).value, out);
+        else
+            hold_double(def, static_cast<ConfigOptionFloat &>(option).value, out);
+        break;
+    case coPercent:
+    case coFloatOrPercent:
+        // Both derive from the float option; a float-or-percent keeps its percent flag
+        hold_double(def, static_cast<ConfigOptionFloat &>(option).value, out);
+        break;
+    case coFloats:
+    case coPercents:
+    {
+        auto &vec = static_cast<ConfigOptionVector<double> &>(option);
+        for (size_t i = 0; i < vec.values.size(); ++i)
+            if (!vec.is_nil(i))
+                hold_double(def, vec.values[i], out);
+        break;
+    }
+    case coFloatsOrPercents:
+    {
+        auto &vec = static_cast<ConfigOptionVector<FloatOrPercent> &>(option);
+        for (size_t i = 0; i < vec.values.size(); ++i)
+            if (!vec.is_nil(i))
+                hold_double(def, vec.values[i].value, out);
+        break;
+    }
+    case coInt:
+        if (option.nullable())
+            hold_int(def, static_cast<ConfigOptionIntNullable &>(option).value, out);
+        else
+            hold_int(def, static_cast<ConfigOptionInt &>(option).value, out);
+        break;
+    case coInts:
+    {
+        auto &vec = static_cast<ConfigOptionVector<int> &>(option);
+        for (size_t i = 0; i < vec.values.size(); ++i)
+            if (!vec.is_nil(i))
+                hold_int(def, vec.values[i], out);
+        break;
+    }
+    default:
+        break;
+    }
+    return out;
+}
+
+std::string config_text_value(const ConfigBase &config, const t_config_option_key &opt_key)
+{
+    const ConfigOption *opt = config.option(opt_key);
+    if (opt == nullptr)
+        return {};
+    if (opt->type() == coString)
+        return static_cast<const ConfigOptionString *>(opt)->value;
+    if (opt->type() == coStrings)
+    {
+        const std::vector<std::string> &values = static_cast<const ConfigOptionStrings *>(opt)->values;
+        return values.empty() ? std::string() : values.front();
+    }
+    return {};
+}
+
+bool set_config_text_value(ConfigBase &config, const t_config_option_key &opt_key, const std::string &text)
+{
+    // The definition decides before anything is created, so a refused key leaves the config as it is
+    const ConfigDef *defs = config.def();
+    const ConfigOptionDef *def = defs != nullptr ? defs->get(opt_key) : nullptr;
+    if (def == nullptr || (def->type != coString && def->type != coStrings))
+        return false;
+    ConfigOption *opt = config.option(opt_key, true);
+    if (opt == nullptr)
+        return false;
+    if (opt->type() == coString)
+        static_cast<ConfigOptionString *>(opt)->value = text;
+    else if (opt->type() == coStrings)
+    {
+        std::vector<std::string> &values = static_cast<ConfigOptionStrings *>(opt)->values;
+        if (values.empty())
+            values.push_back(text);
+        else
+            values.front() = text;
+    }
+    else
+        return false;
+    return true;
+}
+
 std::string escape_ampersand(const std::string &str)
 {
     // Allocate a buffer 2 times the input string length,
@@ -383,6 +540,38 @@ ConfigOption *ConfigOptionDef::create_default_option() const
                          new ConfigOptionEnumsGeneric(this->enum_def->m_enum_keys_map, this->default_value->getInts())
                          : this->default_value->clone();
     return this->create_empty_option();
+}
+
+double decimal_limit(float limit)
+{
+    const double exact = double(limit);
+    // Not finite, or a whole number: the float holds it exactly
+    if (!std::isfinite(exact) || exact == std::trunc(exact))
+        return exact;
+    // 10^0 to 10^22, each exact as a double
+    static constexpr double tens[] = {1e0,  1e1,  1e2,  1e3,  1e4,  1e5,  1e6,  1e7,  1e8,  1e9,  1e10, 1e11,
+                                      1e12, 1e13, 1e14, 1e15, 1e16, 1e17, 1e18, 1e19, 1e20, 1e21, 1e22};
+    // Six significant digits are the most a float is sure to hold
+    const int digits_after_point = 5 - int(std::floor(std::log10(std::abs(exact))));
+    if (digits_after_point < 0 || digits_after_point > 22)
+        return exact;
+    const double decimal = std::round(exact * tens[digits_after_point]) / tens[digits_after_point];
+    return float(decimal) == limit ? decimal : exact;
+}
+
+LimitVerdict limit_verdict(double value, float min, float max)
+{
+    const double float_min = double(min);
+    const double float_max = double(max);
+    // The float reading first: a NaN fails both comparisons and is accepted here, as by the float comparison alone
+    if (!(value < float_min || value > float_max))
+        return LimitVerdict::InsideFloat;
+    // Each bound only widens, to whichever reading of the limit lies further out
+    const double lower = std::min(float_min, decimal_limit(min));
+    const double upper = std::max(float_max, decimal_limit(max));
+    if (value < lower || value > upper)
+        return LimitVerdict::Outside;
+    return LimitVerdict::InsideDecimalOnly;
 }
 
 // Assignment of the serialization IDs is not thread safe. The Defs shall be initialized from the main thread!
@@ -549,6 +738,11 @@ std::string ConfigBase::opt_serialize(const t_config_option_key &opt_key) const
     return opt->serialize();
 }
 
+std::string ConfigBase::opt_saved_text(const t_config_option_key &opt_key) const
+{
+    return this->opt_serialize(opt_key);
+}
+
 void ConfigBase::set(const std::string &opt_key, int value, bool create)
 {
     ConfigOption *opt = this->option_throw(opt_key, create);
@@ -708,6 +902,10 @@ bool ConfigBase::set_deserialize_raw(const t_config_option_key &opt_key_src, con
         }
     }
 
+    // A number of loaded text is held to its option's range by the config that knows the limits
+    if (success && !substituted && substitutions_ctxt.hold_to_range)
+        this->hold_loaded_option(opt_key, *optdef, value, *opt, substitutions_ctxt);
+
     if (substituted && (substitutions_ctxt.rule == ForwardCompatibilitySubstitutionRule::Enable ||
                         substitutions_ctxt.rule == ForwardCompatibilitySubstitutionRule::EnableSystemSilent))
     {
@@ -767,7 +965,9 @@ void ConfigBase::setenv_() const
     t_config_option_keys opt_keys = this->keys();
     for (t_config_option_keys::const_iterator it = opt_keys.begin(); it != opt_keys.end(); ++it)
     {
-        const std::string value = this->opt_serialize(*it);
+        // The text a settings file holds, so a script written for a version without build plate lists reads the
+        // installed plate's Z offset in z_offset
+        const std::string value = this->opt_saved_text(*it);
         for (const char *prefix : prefixes)
         {
             std::string envname = prefix + *it;
@@ -833,12 +1033,25 @@ ConfigSubstitutions ConfigBase::load(const std::string &filename,
 ConfigSubstitutions ConfigBase::load_from_ini(const std::string &file,
                                               ForwardCompatibilitySubstitutionRule compatibility_rule)
 {
+    ConfigSubstitutionContext context(compatibility_rule);
+    this->load_from_ini(file, context);
+    return std::move(context.substitutions);
+}
+
+void ConfigBase::load_from_ini(const std::string &file, ConfigSubstitutionContext &context)
+{
+    // A file that cannot be opened is refused, never read as an empty file that loads as default values
+    boost::nowide::ifstream ifs(file);
+    if (!ifs.is_open())
+    {
+        DBG_COUNT_LOAD("LOADED_INI_FILE_NOT_OPENED");
+        throw Luminary::RuntimeError(format("Error opening file %1%", file));
+    }
     try
     {
         boost::property_tree::ptree tree;
-        boost::nowide::ifstream ifs(file);
         boost::property_tree::read_ini(ifs, tree);
-        return this->load(tree, compatibility_rule);
+        this->load(tree, context);
     }
     catch (const ConfigurationError &e)
     {
@@ -908,13 +1121,19 @@ ConfigSubstitutions ConfigBase::load_from_ini_string_commented(std::string &&dat
 ConfigSubstitutions ConfigBase::load(const boost::property_tree::ptree &tree,
                                      ForwardCompatibilitySubstitutionRule compatibility_rule)
 {
-    ConfigSubstitutionContext substitutions_ctxt(compatibility_rule);
+    ConfigSubstitutionContext context(compatibility_rule);
+    this->load(tree, context);
+    return std::move(context.substitutions);
+}
+
+void ConfigBase::load(const boost::property_tree::ptree &tree, ConfigSubstitutionContext &context)
+{
     for (const boost::property_tree::ptree::value_type &v : tree)
     {
         try
         {
             t_config_option_key opt_key = v.first;
-            this->set_deserialize(opt_key, v.second.get_value<std::string>(), substitutions_ctxt);
+            this->set_deserialize(opt_key, v.second.get_value<std::string>(), context);
         }
         catch (UnknownOptionException & /* e */)
         {
@@ -924,7 +1143,8 @@ ConfigSubstitutions ConfigBase::load(const boost::property_tree::ptree &tree,
     // Do legacy conversion on a completely loaded dictionary.
     // Perform composite conversions, for example merging multiple keys into one key.
     this->handle_legacy_composite();
-    return std::move(substitutions_ctxt.substitutions);
+    if (context.hold_to_range)
+        this->hold_loaded_config(context);
 }
 
 // Load the config keys from the given string.
@@ -993,6 +1213,8 @@ size_t ConfigBase::load_from_gcode_string_legacy(ConfigBase &config, const char 
     // Do legacy conversion on a completely loaded dictionary.
     // Perform composite conversions, for example merging multiple keys into one key.
     config.handle_legacy_composite();
+    if (substitutions.hold_to_range)
+        config.hold_loaded_config(substitutions);
 
     return num_key_value_pairs;
 }
@@ -1203,6 +1425,8 @@ ConfigSubstitutions ConfigBase::load_from_gcode_file(const std::string &filename
     // Do legacy conversion on a completely loaded dictionary.
     // Perform composite conversions, for example merging multiple keys into one key.
     this->handle_legacy_composite();
+    if (substitutions_ctxt.hold_to_range)
+        this->hold_loaded_config(substitutions_ctxt);
     return std::move(substitutions_ctxt.substitutions);
 }
 
@@ -1253,6 +1477,8 @@ ConfigSubstitutions ConfigBase::load_from_binary_gcode_file(const std::string &f
     // Do legacy conversion on a completely loaded dictionary.
     // Perform composite conversions, for example merging multiple keys into one key.
     this->handle_legacy_composite();
+    if (substitutions_ctxt.hold_to_range)
+        this->hold_loaded_config(substitutions_ctxt);
     return std::move(substitutions_ctxt.substitutions);
 }
 
@@ -1260,10 +1486,15 @@ void ConfigBase::save(const std::string &file) const
 {
     boost::nowide::ofstream c;
     c.open(file, std::ios::out | std::ios::trunc);
-    c << "# " << Luminary::header_generated() << std::endl;
-    for (const std::string &opt_key : this->keys())
-        c << opt_key << " = " << this->opt_serialize(opt_key) << std::endl;
+    this->write_ini(c);
     c.close();
+}
+
+void ConfigBase::write_ini(std::ostream &out) const
+{
+    out << "# " << Luminary::header_generated() << std::endl;
+    for (const std::string &opt_key : this->keys())
+        out << opt_key << " = " << this->opt_saved_text(opt_key) << std::endl;
 }
 
 // Set all the nullable values to nils.

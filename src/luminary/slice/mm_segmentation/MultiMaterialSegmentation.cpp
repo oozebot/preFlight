@@ -1029,6 +1029,33 @@ static bool is_volume_sinking(const indexed_triangle_set &its, const Transform3d
     return false;
 }
 
+void slice_sinking_mesh_slabs(const indexed_triangle_set &mesh, const std::vector<float> &zs, const Transform3d &trafo,
+                              std::vector<Polygons> *top, std::vector<Polygons> *bottom,
+                              const std::function<void()> &throw_on_cancel)
+{
+    std::vector<float> zs_sinking = {0.f};
+    Luminary::append(zs_sinking, zs);
+    slice_mesh_slabs(mesh, zs_sinking, trafo, top, bottom, throw_on_cancel);
+
+    // The cut at the first layer is only needed by the bottom side.
+    Polygons bottom_slice;
+    if (bottom != nullptr)
+    {
+        MeshSlicingParams slicing_params;
+        slicing_params.trafo = trafo;
+        bottom_slice = slice_mesh(mesh, zs[0], slicing_params);
+    }
+
+    // Drop the slab below the first layer on each side that was computed.
+    if (top != nullptr)
+        top->erase(top->begin());
+    if (bottom != nullptr)
+    {
+        bottom->erase(bottom->begin());
+        (*bottom)[0] = union_((*bottom)[0], bottom_slice);
+    }
+}
+
 static inline ExPolygons trim_by_top_or_bottom_layer(
     ExPolygons expolygons_to_trim, const size_t top_or_bottom_layer_idx,
     const std::vector<std::vector<Polygons>> &top_or_bottom_raw_by_extruder)
@@ -1131,19 +1158,12 @@ static inline std::vector<std::vector<ExPolygons>> segmentation_top_and_bottom_l
                         std::vector<Polygons> top, bottom;
                         if (!zs.empty() && is_volume_sinking(painted, volume_trafo))
                         {
-                            std::vector<float> zs_sinking = {0.f};
-                            Luminary::append(zs_sinking, zs);
-                            slice_mesh_slabs(painted, zs_sinking, volume_trafo, max_top_layers > 0 ? &top : nullptr,
-                                             max_bottom_layers > 0 ? &bottom : nullptr, throw_on_cancel_callback);
-
-                            MeshSlicingParams slicing_params;
-                            slicing_params.trafo = volume_trafo;
-                            Polygons bottom_slice = slice_mesh(painted, zs[0], slicing_params);
-
-                            top.erase(top.begin());
-                            bottom.erase(bottom.begin());
-
-                            bottom[0] = union_(bottom[0], bottom_slice);
+                            // One solid layer count is 0, so one side of the sinking mesh is left uncomputed.
+                            if (max_top_layers == 0 || max_bottom_layers == 0)
+                                DBG_COUNT("MM_SINKING_SLAB_SIDE_NOT_REQUESTED");
+                            slice_sinking_mesh_slabs(painted, zs, volume_trafo, max_top_layers > 0 ? &top : nullptr,
+                                                     max_bottom_layers > 0 ? &bottom : nullptr,
+                                                     throw_on_cancel_callback);
                         }
                         else
                             slice_mesh_slabs(painted, zs, volume_trafo, max_top_layers > 0 ? &top : nullptr,

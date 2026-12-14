@@ -159,8 +159,9 @@ DynamicConfig parse_custom_parameters_to_dynamic_config(const std::string &cp_pr
     }
 
     DynamicConfig config;
-    for (const auto &[map, prefix] : {std::make_pair(parsed_print, std::string("custom_parameter_print")),
-                                      std::make_pair(parsed_printer, std::string("custom_parameter_printer"))})
+    for (const auto &[map, prefix] :
+         {std::make_pair(parsed_print, custom_parameter_prefix("custom_parameters_print")),
+          std::make_pair(parsed_printer, custom_parameter_prefix("custom_parameters_printer"))})
     {
         for (const auto &[key, v] : map)
         {
@@ -185,17 +186,17 @@ DynamicConfig parse_custom_parameters_to_dynamic_config(const std::string &cp_pr
     {
         for (const auto &[key, v] : map)
         {
-            std::string full_key = std::string("custom_parameter_filament_") + key;
+            std::string full_key = custom_parameter_prefix("custom_parameters_filament") + "_" + key;
             if (!config.has(full_key))
             {
-                if (const int *val = std::get_if<int>(&v))
+                if (std::get_if<int>(&v))
                     config.set_key_value(full_key, new ConfigOptionIntsNullable(parsed_filaments.size(),
                                                                                 ConfigOptionIntsNullable::nil_value()));
-                else if (const double *val = std::get_if<double>(&v))
+                else if (std::get_if<double>(&v))
                     config.set_key_value(full_key,
                                          new ConfigOptionFloatsNullable(parsed_filaments.size(),
                                                                         ConfigOptionFloatsNullable::nil_value()));
-                else if (const bool *val = std::get_if<bool>(&v))
+                else if (std::get_if<bool>(&v))
                 {
                     config.set_key_value(full_key, new ConfigOptionBoolsNullable(parsed_filaments.size(), false));
                     // The existing constructor casts the argument to bool, do not touch it and instead set it element-wise:
@@ -203,7 +204,7 @@ DynamicConfig parse_custom_parameters_to_dynamic_config(const std::string &cp_pr
                     for (auto &val : o->values)
                         val = ConfigOptionBoolsNullable::nil_value();
                 }
-                else if (const std::string *val = std::get_if<std::string>(&v))
+                else if (std::get_if<std::string>(&v))
                 {
                     // Strings default to empty string instead of being rejected as nil. Slicer 2.9.2 cannot reasonably
                     // serialize nil strings, which is why they are not supported at all.
@@ -250,6 +251,17 @@ std::string merge_json(const std::string &bottom_json, const std::string &top_js
     {
         return top_json;
     }
+}
+
+std::string custom_parameter_prefix(const std::string &opt_key)
+{
+    if (opt_key == "custom_parameters_print")
+        return "custom_parameter_print";
+    if (opt_key == "custom_parameters_printer")
+        return "custom_parameter_printer";
+    if (opt_key == "custom_parameters_filament")
+        return "custom_parameter_filament";
+    return {};
 }
 
 } // namespace Luminary

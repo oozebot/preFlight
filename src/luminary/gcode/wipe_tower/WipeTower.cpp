@@ -18,6 +18,7 @@
 #include <cstdio>
 #include <cstdlib>
 
+#include "luminary/core/diagnostics/DebugCounters.hpp"
 #include "luminary/geometry/clipper/ClipperUtils.hpp"
 #include "luminary/gcode/interpret/GCodeProcessor.hpp"
 #include "luminary/geometry/primitives/BoundingBox.hpp"
@@ -832,7 +833,8 @@ std::vector<WipeTower::ToolChangeResult> WipeTower::prime(
         if (idx_tool + 1 == tools.size())
         {
             // Last tool should not be unloaded, but it should be wiped enough to become of a pure color.
-            toolchange_Wipe(writer, cleaning_box, wipe_volumes[tools[idx_tool - 1]][tool]);
+            // A single primed tool has no previous tool to wipe from, so its wipe volume is zero.
+            toolchange_Wipe(writer, cleaning_box, idx_tool > 0 ? wipe_volumes[tools[idx_tool - 1]][tool] : 0.f);
         }
         else
         {
@@ -1668,16 +1670,29 @@ std::vector<std::vector<float>> WipeTower::extract_wipe_volumes(const PrintConfi
     if (!config.single_extruder_multi_material.value)
         std::fill(wiping_matrix.begin(), wiping_matrix.end(), 0.f);
 
-    // Extract purging volumes for each extruder pair:
+    // Extract purging volumes for each extruder pair. The matrix is square over the extruders it was
+    // saved for; a project whose matrix covers fewer extruders than the printer has (one value on a
+    // two-extruder printer) would be indexed past its end, so it is replaced by the configuration's
+    // defaults below.
     std::vector<std::vector<float>> wipe_volumes;
-    const unsigned int number_of_extruders = (unsigned int) (sqrt(wiping_matrix.size()) + EPSILON);
-    for (size_t i = 0; i < number_of_extruders; ++i)
-        wipe_volumes.push_back(std::vector<float>(wiping_matrix.begin() + i * number_of_extruders,
-                                                  wiping_matrix.begin() + (i + 1) * number_of_extruders));
+    const unsigned int number_of_extruders = (unsigned int) config.nozzle_diameter.size();
+    const unsigned int matrix_extruders = (unsigned int) (sqrt(wiping_matrix.size()) + EPSILON);
+    const bool matrix_fits = matrix_extruders >= number_of_extruders &&
+                             wiping_matrix.size() == size_t(matrix_extruders) * matrix_extruders;
+    if (matrix_fits)
+        for (size_t i = 0; i < number_of_extruders; ++i)
+            wipe_volumes.push_back(
+                std::vector<float>(wiping_matrix.begin() + i * matrix_extruders,
+                                   wiping_matrix.begin() + i * matrix_extruders + number_of_extruders));
+    else
+    {
+        DBG_COUNT("WIPE_VOLUMES_MATRIX_RESIZED");
+        wipe_volumes.assign(number_of_extruders, std::vector<float>(number_of_extruders, 0.f));
+    }
 
     // For SEMM printers, the project can be configured to use defaults from configuration,
     // in which case the custom matrix shall be ignored. We will overwrite the values.
-    if (config.single_extruder_multi_material && !config.wiping_volumes_use_custom_matrix)
+    if (config.single_extruder_multi_material && (!config.wiping_volumes_use_custom_matrix || !matrix_fits))
     {
         for (size_t i = 0; i < number_of_extruders; ++i)
         {

@@ -70,7 +70,7 @@ Info DSForLayers::GetTicksValues() const
     if (!m_values.empty())
         for (const TickCode &tick : m_ticks.ticks)
         {
-            if (tick.tick > val_size)
+            if (tick.tick >= val_size)
                 break;
             values.emplace_back(
                 CustomGCode::Item{m_values[tick.tick], tick.type, tick.extruder, tick.color, tick.extra});
@@ -822,6 +822,8 @@ bool DSForLayers::render_multi_extruders_menu(bool switch_current_code /* = fals
     if (extruders_cnt > 1)
     {
         const int tick = m_ctrl.GetActivePos();
+        if (!can_hold_tick(tick))
+            return false;
 
         if (m_mode == MultiAsSingle)
         {
@@ -928,7 +930,8 @@ void DSForLayers::render_cog_menu()
         if (m_mode == MultiAsSingle && m_draw_mode == dmRegular &&
             ImGuiPureWrap::menu_item_with_icon(_u8L("Set extruder sequence for the entire print").c_str(), ""))
         {
-            if (m_ticks.edit_extruder_sequence(m_ctrl.GetMaxPos(), m_mode))
+            // The last position that can hold a tick; the top position has no value.
+            if (m_ticks.edit_extruder_sequence(int(m_values.size()) - 1, m_mode))
                 process_ticks_changed();
         }
         if (ImGuiPureWrap::begin_menu(_u8L("Ruler").c_str()))
@@ -1210,8 +1213,10 @@ void DSForLayers::Render(const int canvas_width, const int canvas_height, float 
     else
         render_menu();
 
-    if (render_jump_to_window(ImVec2(0.5f * canvas_width, 0.5f * canvas_height), &m_jump_to_value,
-                              m_values[m_ctrl.GetMinPos()], m_values[m_ctrl.GetMaxPos()]))
+    // Positions run to m_values.size() (position 0 is the empty bed), so the height range is the
+    // first and last values, not the values at the end positions.
+    if (!m_values.empty() && render_jump_to_window(ImVec2(0.5f * canvas_width, 0.5f * canvas_height), &m_jump_to_value,
+                                                   m_values.front(), m_values.back()))
         process_jump_to_value();
 
     if (can_edit())
@@ -1229,7 +1234,9 @@ bool DSForLayers::is_wipe_tower_layer(int tick) const
         return false;
     if (tick == 0 || (tick == (int) m_values.size() - 1 && m_values[tick] > m_values[tick - 1]))
         return false;
-    if ((m_values[tick - 1] == m_values[tick + 1] && m_values[tick] < m_values[tick + 1]) ||
+    // The last value has no successor to compare with.
+    if ((tick + 1 < (int) m_values.size() && m_values[tick - 1] == m_values[tick + 1] &&
+         m_values[tick] < m_values[tick + 1]) ||
         (tick > 0 && m_values[tick] < m_values[tick - 1])) // if there is just one wiping on the layer
         return true;
 
@@ -1513,6 +1520,8 @@ void DSForLayers::auto_color_change()
 void DSForLayers::add_code_as_tick(Type type, int selected_extruder /* = -1*/)
 {
     const int tick = m_ctrl.GetActivePos();
+    if (!can_hold_tick(tick))
+        return;
 
     if (!m_ticks.check_ticks_changed_event(type, m_mode))
     {
@@ -1553,6 +1562,8 @@ void DSForLayers::add_current_tick()
         return;
 
     const int tick = m_ctrl.GetActivePos();
+    if (!can_hold_tick(tick))
+        return;
     auto it = m_ticks.ticks.find(TickCode{tick});
 
     if (it != m_ticks.ticks.end()) // this tick is already exist
@@ -1606,23 +1617,29 @@ void DSForLayers::discard_all_thicks()
 
 void DSForLayers::jump_to_value()
 {
+    if (m_values.empty())
+        return;
+
     //Init "jump to value";
     m_show_get_jump_value = true;
-    m_jump_to_value = m_values[m_ctrl.GetActivePos()];
+    // Start from the height the active thumb shows: position N shows m_values[N-1], position 0 the
+    // first height. No active thumb (-1) also starts from the first height.
+    m_jump_to_value = m_values[std::clamp(m_ctrl.GetActivePos() - 1, 0, int(m_values.size()) - 1)];
 
     m_imgui->set_requires_extra_frame();
 }
 
 void DSForLayers::process_jump_to_value()
 {
-    if (int tick_value = m_ticks.get_tick_from_value(m_jump_to_value, true); tick_value > 0.0)
+    if (int value_idx = m_ticks.get_tick_from_value(m_jump_to_value, true); value_idx >= 0)
     {
         m_show_get_jump_value = false;
 
+        // m_values[i] is shown at position i + 1.
         if (m_ctrl.IsActiveHigherThumb())
-            SetHigherPos(tick_value);
+            SetHigherPos(value_idx + 1);
         else
-            SetLowerPos(tick_value);
+            SetLowerPos(value_idx + 1);
     }
 }
 

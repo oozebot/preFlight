@@ -18,7 +18,9 @@
 #include <cassert>
 #include <cinttypes>
 #include <cstddef>
+#include <cstdint>
 
+#include "luminary/pipeline/brim/Brim.hpp"
 #include "luminary/geometry/clipper/ClipperUtils.hpp"
 #include "luminary/geometry/clipper/ClipperZUtils.hpp"
 #include "luminary/geometry/index/EdgeGrid.hpp"
@@ -28,6 +30,7 @@
 #include "luminary/core/Prelude.hpp"
 #include "luminary/geometry/primitives/BoundingBox.hpp"
 #include "luminary/core/diagnostics/DebugOutput.hpp"
+#include "luminary/core/diagnostics/DebugCounters.hpp"
 #include "luminary/geometry/contours/ExPolygon.hpp"
 #include "luminary/toolpath/extrusion/ExtrusionEntity.hpp"
 #include "luminary/toolpath/extrusion/ExtrusionEntityCollection.hpp"
@@ -130,6 +133,7 @@ static ExPolygons make_brim_ears(ExPolygons &obj_expoly, coord_t size_ear, coord
         append(pt_ears, is_outer_brim ? decimated_polygon.convex_points(angle_threshold)
                                       : decimated_polygon.concave_points(angle_threshold));
     }
+    DBG_COUNT_ADD("BRIM_EARS_AUTO", pt_ears.size());
 
     // Then add ears
     // create ear pattern
@@ -412,7 +416,6 @@ static BrimAreas top_level_outer_brim_area(const Print &print, const ConstPrintO
         const bool has_outer_brim = brim_type == btOuterOnly || brim_type == btOuterAndInner || use_brim_ears;
         const coord_t ear_detection_length = scale_(object->config().brim_ears_detection_length.value);
         const coordf_t brim_ears_max_angle = object->config().brim_ears_max_angle.value;
-        const double flow_width = print.brim_flow().spacing();
 
         ExPolygons brim_area_object;
         ExPolygons auto_ears_area_object;
@@ -547,6 +550,345 @@ static BrimAreas top_level_outer_brim_area(const Print &print, const ConstPrintO
     return result;
 }
 
+// The hole less the separation, less the hole shrunk by the separation and the whole lines.
+ExPolygons innermost_hole_brim_band(const Polygon &hole, float brim_separation, size_t loops, float spacing)
+{
+    const ExPolygons whole = shrink_ex({hole}, brim_separation, JoinType::Square);
+    if (loops == 0)
+        return {};
+    return diff_ex(whole, shrink_ex({hole}, brim_separation + float(loops) * spacing, JoinType::Square));
+}
+
+// Below this area, in scaled units, a region holds no brim line: two regions that differ by less are one region.
+static double inner_brim_area_floor()
+{
+    return 0.001 / (SCALING_FACTOR * SCALING_FACTOR);
+}
+
+namespace
+{
+
+// A hole of the union of the solids, less the outlines standing directly in it.
+struct InnerBrimPocket
+{
+    ExPolygon region;           // the hole as the contour, the outlines standing in it as holes
+    BoundingBox box;            // of the hole
+    double hole_area = 0.;      // of the hole polygon
+    std::vector<size_t> border; // islands whose solid supplies a point of the region's outline, sorted
+    bool received = false;      // the growth of an island that does not border it reaches into it
+};
+
+bool pocket_borders(const InnerBrimPocket &pocket, size_t island)
+{
+    return std::binary_search(pocket.border.begin(), pocket.border.end(), island);
+}
+
+void pocket_add_border(InnerBrimPocket &pocket, size_t island)
+{
+    const auto it = std::lower_bound(pocket.border.begin(), pocket.border.end(), island);
+    if (it == pocket.border.end() || *it != island)
+        pocket.border.insert(it, island);
+}
+
+// A Z value carries up to two island tags (index + 1): one in the low 32 bits, one in the high 32 bits.
+void read_island_tags(int64_t z, size_t island_count, std::vector<size_t> &out)
+{
+    const uint64_t u = uint64_t(z);
+    const uint64_t tags[2] = {u & 0xffffffffull, u >> 32};
+    for (const uint64_t tag : tags)
+        if (tag != 0 && tag - 1 < island_count)
+            out.push_back(size_t(tag - 1));
+}
+
+// A new vertex keeps the two smallest distinct island tags of the four points it is made from. Clipper also calls
+// this on the split of a self-touching output ring, whose points may already carry two tags.
+void tag_inner_brim_vertex(const Clipper2Lib::Point64 &e1bot, const Clipper2Lib::Point64 &e1top,
+                           const Clipper2Lib::Point64 &e2bot, const Clipper2Lib::Point64 &e2top,
+                           Clipper2Lib::Point64 &pt)
+{
+    uint64_t first = 0;
+    uint64_t second = 0;
+    const Clipper2Lib::Point64 *points[4] = {&e1bot, &e1top, &e2bot, &e2top};
+    for (const Clipper2Lib::Point64 *p : points)
+    {
+        const uint64_t z = uint64_t(p->z);
+        const uint64_t tags[2] = {z & 0xffffffffull, z >> 32};
+        for (const uint64_t tag : tags)
+        {
+            if (tag == 0 || tag == first || tag == second)
+                continue;
+            if (first == 0 || tag < first)
+            {
+                second = first;
+                first = tag;
+            }
+            else if (second == 0 || tag < second)
+                second = tag;
+        }
+    }
+    pt.z = int64_t(first | (second << 32));
+}
+
+Polygon polygon_from_path(const Clipper2Lib::Path64 &path)
+{
+    Polygon poly;
+    poly.points.reserve(path.size());
+    for (const Clipper2Lib::Point64 &pt : path)
+        poly.points.emplace_back(coord_t(pt.x), coord_t(pt.y));
+    return poly;
+}
+
+ExPolygons pocket_regions(const std::vector<InnerBrimPocket> &pockets, const std::vector<size_t> &which)
+{
+    ExPolygons out;
+    out.reserve(which.size());
+    for (const size_t p : which)
+        out.push_back(pockets[p].region);
+    return out;
+}
+
+// The pockets among `targets` that the solid touches: the solid grown by 0.001 mm, clipped to the pockets, and every
+// piece assigned to the innermost pocket hole that holds most of its vertices. Returns whether any pocket was marked.
+bool mark_touched_pockets(const ExPolygons &solid, size_t island, const std::vector<size_t> &targets,
+                          std::vector<InnerBrimPocket> &pockets)
+{
+    const ExPolygons touch = intersection_ex(offset_ex(solid, scaled<float>(0.001), JoinType::Square),
+                                             pocket_regions(pockets, targets));
+    bool marked = false;
+    std::vector<size_t> votes(targets.size());
+    for (const ExPolygon &piece : touch)
+    {
+        std::fill(votes.begin(), votes.end(), size_t(0));
+        for (const Point &pt : piece.contour.points)
+        {
+            // A point on a hole ring counts inside it, so the innermost hole holding the point is its pocket.
+            size_t best = targets.size();
+            for (size_t k = 0; k < targets.size(); ++k)
+            {
+                const InnerBrimPocket &pocket = pockets[targets[k]];
+                if (!pocket.box.contains(pt) || !contains(pocket.region.contour, pt, true))
+                    continue;
+                if (best == targets.size() || pocket.hole_area < pockets[targets[best]].hole_area)
+                    best = k;
+            }
+            if (best < targets.size())
+                ++votes[best];
+        }
+        const size_t winner = size_t(std::max_element(votes.begin(), votes.end()) - votes.begin());
+        if (votes.empty() || votes[winner] == 0)
+        {
+            DBG_COUNT("BRIM_INNER_PIECE_UNPLACED");
+            continue;
+        }
+        pocket_add_border(pockets[targets[winner]], island);
+        marked = true;
+    }
+    return marked;
+}
+
+} // namespace
+
+ExPolygons regular_inner_brim_regions(const std::vector<InnerBrimIsland> &islands, InnerBrimCounts *counts_out)
+{
+    InnerBrimCounts discarded;
+    InnerBrimCounts &counts = counts_out != nullptr ? *counts_out : discarded;
+    counts = InnerBrimCounts();
+    const double floor_area = inner_brim_area_floor();
+    const size_t n = islands.size();
+
+    std::vector<size_t> pooled;
+    std::vector<BoundingBox> solid_box(n);
+    std::vector<BoundingBox> grown_box(n);
+    for (size_t i = 0; i < n; ++i)
+    {
+        if (!islands[i].solid.empty())
+            solid_box[i] = get_extents(islands[i].solid);
+        if (!islands[i].grown.empty())
+        {
+            grown_box[i] = get_extents(islands[i].grown);
+            pooled.push_back(i);
+        }
+    }
+    if (pooled.empty())
+        return {};
+
+    // The pooled region: every pooled growth less every pooled solid, inside the pooled holes, in island order.
+    ExPolygons all_grown;
+    ExPolygons pooled_solids;
+    ExPolygons holes_as_ex;
+    for (const size_t i : pooled)
+    {
+        append(all_grown, islands[i].grown);
+        append(pooled_solids, islands[i].solid);
+        for (const Polygon &h : islands[i].holes)
+            holes_as_ex.emplace_back(ExPolygon(h));
+    }
+    ExPolygons region = union_ex(intersection_ex(diff_ex(all_grown, pooled_solids), holes_as_ex));
+    if (region.empty())
+        return {};
+
+    // Islands not pooled within reach of a pooled growth are listed; a solid that meets the pooled region is cut out.
+    auto meets_pooled_growth = [&pooled, &grown_box](const BoundingBox &box)
+    {
+        for (const size_t p : pooled)
+            if (grown_box[p].overlap(box))
+                return true;
+        return false;
+    };
+    std::vector<char> listed(n, 0);
+    for (const size_t i : pooled)
+        listed[i] = 1;
+    ExPolygons cut;
+    for (size_t i = 0; i < n; ++i)
+    {
+        if (listed[i] || islands[i].solid.empty() || !meets_pooled_growth(solid_box[i]))
+            continue;
+        listed[i] = 1;
+        if (area(intersection_ex(islands[i].solid, region)) > floor_area)
+        {
+            append(cut, islands[i].solid);
+            ++counts.cut_objects;
+        }
+    }
+    // With nothing cut the pooled region stays as made.
+    if (!cut.empty())
+        region = diff_ex(region, cut);
+
+    // A growth can reach a pocket it does not border only through the solid of another listed island.
+    bool within_reach = false;
+    for (size_t pi = 0; pi < pooled.size() && !within_reach; ++pi)
+        for (size_t j = 0; j < n; ++j)
+            if (j != pooled[pi] && listed[j] && !islands[j].solid.empty() &&
+                grown_box[pooled[pi]].overlap(solid_box[j]))
+            {
+                within_reach = true;
+                break;
+            }
+    if (!within_reach)
+        return region;
+
+    // Bodies and pockets: one union of the listed solids, every vertex tagged with its island.
+    Clipper2Lib::Paths64 paths;
+    auto add_path = [&paths](const Polygon &poly, int64_t tag)
+    {
+        Clipper2Lib::Path64 path;
+        path.reserve(poly.points.size());
+        for (const Point &pt : poly.points)
+            path.emplace_back(pt.x(), pt.y(), tag);
+        paths.push_back(std::move(path));
+    };
+    for (size_t i = 0; i < n; ++i)
+    {
+        if (!listed[i])
+            continue;
+        const int64_t tag = int64_t(i) + 1;
+        for (const ExPolygon &expoly : islands[i].solid)
+        {
+            add_path(expoly.contour, tag);
+            for (const Polygon &hole : expoly.holes)
+                add_path(hole, tag);
+        }
+    }
+    Clipper2Lib::Clipper64 clipper;
+    clipper.SetZCallback(tag_inner_brim_vertex);
+    clipper.AddSubject(paths);
+    Clipper2Lib::PolyTree64 tree;
+    clipper.Execute(Clipper2Lib::ClipType::Union, Clipper2Lib::FillRule::Positive, tree);
+
+    // Children of an outline are holes, children of a hole are outlines; the depth is carried, not walked.
+    std::vector<InnerBrimPocket> pockets;
+    std::vector<std::pair<const Clipper2Lib::PolyPath64 *, bool>> stack;
+    for (size_t c = 0; c < tree.Count(); ++c)
+        stack.emplace_back(tree[c], false);
+    std::vector<size_t> tags;
+    while (!stack.empty())
+    {
+        const Clipper2Lib::PolyPath64 *node = stack.back().first;
+        const bool is_hole = stack.back().second;
+        stack.pop_back();
+        for (size_t c = 0; c < node->Count(); ++c)
+            stack.emplace_back((*node)[c], !is_hole);
+        if (!is_hole || node->Polygon().empty())
+            continue;
+        InnerBrimPocket pocket;
+        pocket.region.contour = polygon_from_path(node->Polygon());
+        pocket.region.contour.make_counter_clockwise();
+        tags.clear();
+        for (const Clipper2Lib::Point64 &pt : node->Polygon())
+            read_island_tags(pt.z, n, tags);
+        for (size_t c = 0; c < node->Count(); ++c)
+        {
+            const Clipper2Lib::PolyPath64 *child = (*node)[c];
+            if (child->Polygon().empty())
+                continue;
+            Polygon outline = polygon_from_path(child->Polygon());
+            outline.make_clockwise();
+            pocket.region.holes.push_back(std::move(outline));
+            for (const Clipper2Lib::Point64 &pt : child->Polygon())
+                read_island_tags(pt.z, n, tags);
+        }
+        std::sort(tags.begin(), tags.end());
+        tags.erase(std::unique(tags.begin(), tags.end()), tags.end());
+        pocket.border = tags;
+        pocket.box = get_extents(pocket.region.contour);
+        pocket.hole_area = std::abs(pocket.region.contour.area());
+        pockets.push_back(std::move(pocket));
+    }
+
+    // The growth of each pooled island in the pockets it does not border. Z naming can miss an island whose edge an
+    // island beside it shares exactly, so a pocket the growth reaches is first tested for a touch by geometry.
+    ExPolygons foreign;
+    std::vector<size_t> targets;
+    for (const size_t i : pooled)
+    {
+        targets.clear();
+        for (size_t p = 0; p < pockets.size(); ++p)
+            if (pockets[p].box.overlap(grown_box[i]) && !pocket_borders(pockets[p], i))
+                targets.push_back(p);
+        if (targets.empty())
+            continue;
+        ExPolygons reached = intersection_ex(islands[i].grown, pocket_regions(pockets, targets));
+        if (reached.empty())
+            continue;
+        if (mark_touched_pockets(islands[i].solid, i, targets, pockets))
+        {
+            targets.erase(std::remove_if(targets.begin(), targets.end(),
+                                         [&pockets, i](size_t p) { return pocket_borders(pockets[p], i); }),
+                          targets.end());
+            if (targets.empty())
+                continue;
+            reached = intersection_ex(islands[i].grown, pocket_regions(pockets, targets));
+            if (reached.empty())
+                continue;
+        }
+        for (const size_t p : targets)
+            pockets[p].received = true;
+        append(foreign, std::move(reached));
+    }
+    if (foreign.empty())
+        return region;
+
+    // What the growths of the bordering pooled islands cover in those pockets stays.
+    ExPolygons own;
+    std::vector<size_t> bordered;
+    for (const size_t j : pooled)
+    {
+        bordered.clear();
+        for (size_t p = 0; p < pockets.size(); ++p)
+            if (pockets[p].received && pocket_borders(pockets[p], j) && pockets[p].box.overlap(grown_box[j]))
+                bordered.push_back(p);
+        if (!bordered.empty())
+            append(own, intersection_ex(islands[j].grown, pocket_regions(pockets, bordered)));
+    }
+    const ExPolygons removed = diff_ex(foreign, own);
+    for (const ExPolygon &piece : intersection_ex(removed, region))
+        if (std::abs(piece.area()) > floor_area)
+            ++counts.foreign_growth;
+    if (counts.foreign_growth > 0)
+        region = diff_ex(region, removed);
+    return region;
+}
+
 // Return vector of booleans indicated if polygons from bottom_layers_expolygons contain another polygon or not.
 // Every ExPolygon is counted as several Polygons (contour and holes). Contour polygon is always processed before holes.
 static std::vector<bool> has_polygons_nothing_inside(const Print &print,
@@ -557,11 +899,15 @@ static std::vector<bool> has_polygons_nothing_inside(const Print &print,
     for (size_t print_object_idx = 0; print_object_idx < print.objects().size(); ++print_object_idx)
     {
         const PrintObject *object = print.objects()[print_object_idx];
-        const Polygons islands_object = to_polygons(bottom_layers_expolygons[print_object_idx]);
-
-        islands.reserve(islands.size() + object->instances().size() * islands_object.size());
-        for (const PrintInstance &instance : object->instances())
-            append_and_translate(islands, islands_object, instance);
+        islands.reserve(islands.size() +
+                        object->instances().size() * number_polygons(bottom_layers_expolygons[print_object_idx]));
+        // Numbered object, island, instance: the order inner_brim_area() reads them in.
+        for (const ExPolygon &ex_poly : bottom_layers_expolygons[print_object_idx])
+        {
+            const Polygons island = to_polygons(ex_poly);
+            for (const PrintInstance &instance : object->instances())
+                append_and_translate(islands, island, instance);
+        }
     }
 
     ClipperZUtils::ZPaths islands_clip;
@@ -651,6 +997,8 @@ static std::vector<InnerBrimExPolygons> inner_brim_area(const Print &print,
         top_level_objects_idx.insert(object->id().id);
 
     std::vector<ExPolygons> brim_area_innermost(print.objects().size());
+    // Every hole with nothing inside it, less the separation, placed on the plate.
+    ExPolygons innermost_holes;
     ExPolygons brim_area;
     ExPolygons no_brim_area;
     Polygons holes_reversed;
@@ -667,24 +1015,27 @@ static std::vector<InnerBrimExPolygons> inner_brim_area(const Print &print,
         const float brim_separation = scale_(object->config().brim_separation.value);
         const float brim_width = scale_(object->config().brim_width.value);
         const bool top_outer_brim = top_level_objects_idx.find(object->id().id) != top_level_objects_idx.end();
+        // The brim width in whole lines, as the outer brim and the regular inner brim round it.
+        const size_t innermost_loops = size_t(floor(object->config().brim_width.value / print.brim_flow().spacing()));
 
         BRIM_LOG(
             "  object %zu: brim_type=%d, brim_sep=%.3f, brim_width=%.3f, top_outer=%d, expolys=%zu, instances=%zu\n",
             print_object_idx, (int) brim_type, unscale<double>(brim_separation), unscale<double>(brim_width),
             (int) top_outer_brim, bottom_layers_expolygons[print_object_idx].size(), object->instances().size());
 
-        ExPolygons brim_area_innermost_object;
         ExPolygons brim_area_object;
         ExPolygons no_brim_area_object;
         Polygons holes_reversed_object;
         for (const ExPolygon &ex_poly : bottom_layers_expolygons[print_object_idx])
         {
+#ifdef INNER_BRIM_DEBUG
             {
                 auto bb = get_extents(ex_poly);
                 BRIM_LOG("    expolygon: contour pts=%zu, holes=%zu, bbox=[%.2f,%.2f]-[%.2f,%.2f]\n",
                          ex_poly.contour.points.size(), ex_poly.holes.size(), unscale<double>(bb.min.x()),
                          unscale<double>(bb.min.y()), unscale<double>(bb.max.x()), unscale<double>(bb.max.y()));
             }
+#endif
 
             if (brim_type == BrimType::btOuterOnly || brim_type == BrimType::btOuterAndInner)
             {
@@ -699,7 +1050,7 @@ static std::vector<InnerBrimExPolygons> inner_brim_area(const Print &print,
             // After 7ff76d07684858fd937ef2f5d863f105a10f798e offset and shrink don't work with CW polygons (holes), so let's make it CCW.
             Polygons ex_poly_holes_reversed = ex_poly.holes;
             polygons_reverse(ex_poly_holes_reversed);
-            for ([[maybe_unused]] const PrintInstance &instance : object->instances())
+            for (const PrintInstance &instance : object->instances())
             {
                 ++polygon_idx; // Increase idx because of the contour of the ExPolygon.
 
@@ -708,14 +1059,25 @@ static std::vector<InnerBrimExPolygons> inner_brim_area(const Print &print,
                     {
                         size_t hole_idx = &hole - &ex_poly_holes_reversed.front();
                         bool nothing_inside = has_nothing_inside[polygon_idx + hole_idx];
+#ifdef INNER_BRIM_DEBUG
                         auto hbb = get_extents(hole);
                         BRIM_LOG(
                             "      hole %zu (poly_idx=%zu): pts=%zu, nothing_inside=%d, bbox=[%.2f,%.2f]-[%.2f,%.2f]\n",
                             hole_idx, polygon_idx + hole_idx, hole.points.size(), (int) nothing_inside,
                             unscale<double>(hbb.min.x()), unscale<double>(hbb.min.y()), unscale<double>(hbb.max.x()),
                             unscale<double>(hbb.max.y()));
+#endif
                         if (nothing_inside)
-                            append(brim_area_innermost_object, shrink_ex({hole}, brim_separation, JoinType::Square));
+                        {
+                            // The whole hole is cut out of the other group; only the band of whole lines is filled.
+                            append_and_translate(innermost_holes, shrink_ex({hole}, brim_separation, JoinType::Square),
+                                                 instance);
+                            const ExPolygons band = innermost_hole_brim_band(hole, brim_separation, innermost_loops,
+                                                                             float(print.brim_flow().scaled_spacing()));
+                            if (band.empty() && object->config().brim_width.value > 0.)
+                                DBG_COUNT("BRIM_INNER_NO_WHOLE_LINE");
+                            append_and_translate(brim_area_innermost[print_object_idx], band, instance);
+                        }
                         else
                             append(brim_area_object,
                                    diff_ex(shrink_ex({hole}, brim_separation, JoinType::Square),
@@ -739,12 +1101,11 @@ static std::vector<InnerBrimExPolygons> inner_brim_area(const Print &print,
                offset_ex(bottom_layers_expolygons[print_object_idx], brim_separation, JoinType::Square));
 
         BRIM_LOG("  object %zu result: innermost=%zu, brim_area=%zu, no_brim_area=%zu, holes_reversed=%zu\n",
-                 print_object_idx, brim_area_innermost_object.size(), brim_area_object.size(),
+                 print_object_idx, brim_area_innermost[print_object_idx].size(), brim_area_object.size(),
                  no_brim_area_object.size(), holes_reversed_object.size());
 
         for (const PrintInstance &instance : object->instances())
         {
-            append_and_translate(brim_area_innermost[print_object_idx], brim_area_innermost_object, instance);
             append_and_translate(brim_area, brim_area_object, instance);
             append_and_translate(no_brim_area, no_brim_area_object, instance);
             append_and_translate(holes_reversed, holes_reversed_object, instance);
@@ -755,7 +1116,6 @@ static std::vector<InnerBrimExPolygons> inner_brim_area(const Print &print,
     BRIM_LOG("inner_brim_area: total brim_area=%zu, no_brim_area=%zu, holes_reversed=%zu\n", brim_area.size(),
              no_brim_area.size(), holes_reversed.size());
 
-    ExPolygons brim_area_innermost_merged;
     // Append all innermost brim areas.
     std::vector<InnerBrimExPolygons> brim_area_out;
     for (size_t print_object_idx = 0; print_object_idx < print.objects().size(); ++print_object_idx)
@@ -764,7 +1124,6 @@ static std::vector<InnerBrimExPolygons> inner_brim_area(const Print &print,
         {
             BRIM_LOG("  innermost brim for object %zu: %zu expolygons, brim_width=%.2f\n", print_object_idx,
                      brim_area_innermost[print_object_idx].size(), brim_width);
-            append(brim_area_innermost_merged, brim_area_innermost[print_object_idx]);
             brim_area_out.push_back(
                 {std::move(brim_area_innermost[print_object_idx]), InnerBrimType::INNERMOST, brim_width});
         }
@@ -779,6 +1138,7 @@ static std::vector<InnerBrimExPolygons> inner_brim_area(const Print &print,
     ExPolygons normal_brim = diff_ex(intersection_ex(to_polygons(std::move(brim_area)), holes_reversed), no_brim_area);
     BRIM_LOG("  normal brim area (after intersect+diff): %zu expolygons, max_brim_width=%.2f\n", normal_brim.size(),
              max_brim_width);
+#ifdef INNER_BRIM_DEBUG
     for (size_t i = 0; i < normal_brim.size(); ++i)
     {
         auto bb = get_extents(normal_brim[i]);
@@ -787,10 +1147,11 @@ static std::vector<InnerBrimExPolygons> inner_brim_area(const Print &print,
                  unscale<double>(unscale<double>(normal_brim[i].area())), unscale<double>(bb.min.x()),
                  unscale<double>(bb.min.y()), unscale<double>(bb.max.x()), unscale<double>(bb.max.y()));
     }
+#endif
     brim_area_out.push_back({std::move(normal_brim), InnerBrimType::NORMAL, max_brim_width});
 
-    // Cut out a huge brim areas that overflows into the INNERMOST holes.
-    brim_area_out.back().brim_area = diff_ex(brim_area_out.back().brim_area, brim_area_innermost_merged);
+    // Cut the whole INNERMOST holes out of the normal brim, not only their bands.
+    brim_area_out.back().brim_area = diff_ex(brim_area_out.back().brim_area, innermost_holes);
 
     BRIM_LOG("inner_brim_area: returning %zu brim groups\n", brim_area_out.size());
     for (size_t i = 0; i < brim_area_out.size(); ++i)
@@ -908,6 +1269,87 @@ static Polylines connect_brim_lines(Polylines &&polylines, const Polygons &brim_
     return std::move(polylines);
 }
 
+// The islands the regular inner brim reads, each offset once per object island and translated per instance: first
+// every pooled island (an inner brim type with a width of a whole line) in object, island, instance order, then
+// every other island whose box, widened by its separation, meets the box of a pooled growth. An island out of
+// reach is not listed.
+static std::vector<InnerBrimIsland> regular_inner_brim_islands(const Print &print,
+                                                               const std::vector<ExPolygons> &bottom_layers_expolygons)
+{
+    const Flow flow = print.brim_flow();
+    auto is_pooled = [&flow](const PrintObject &object)
+    {
+        const BrimType bt = object.config().brim_type.value;
+        return (bt == BrimType::btInnerOnly || bt == BrimType::btOuterAndInner) &&
+               size_t(floor(object.config().brim_width.value / flow.spacing())) > 0;
+    };
+
+    std::vector<InnerBrimIsland> islands;
+    std::vector<BoundingBox> growth_boxes;
+    for (size_t obj_idx = 0; obj_idx < print.objects().size(); ++obj_idx)
+    {
+        const PrintObject *object = print.objects()[obj_idx];
+        if (!is_pooled(*object))
+            continue;
+        const float brim_sep = scale_(object->config().brim_separation.value);
+        // Quantize brim width to fit whole beads, matching outer brim's floor() behavior.
+        const auto num_loops = size_t(floor(object->config().brim_width.value / flow.spacing()));
+        const float brim_width = float(num_loops) * float(flow.scaled_spacing());
+        for (const ExPolygon &ex_poly : bottom_layers_expolygons[obj_idx])
+        {
+            Polygons holes = ex_poly.holes;
+            polygons_reverse(holes);
+            ExPolygons solid_sep = offset_ex(ExPolygon(ex_poly), brim_sep, JoinType::Square);
+            ExPolygons solid_exp = offset_ex(ExPolygon(ex_poly), brim_sep + brim_width, JoinType::Square);
+            for (const PrintInstance &instance : object->instances())
+            {
+                InnerBrimIsland island;
+                append_and_translate(island.holes, holes, instance);
+                append_and_translate(island.solid, solid_sep, instance);
+                append_and_translate(island.grown, solid_exp, instance);
+                if (!island.grown.empty())
+                    growth_boxes.push_back(get_extents(island.grown));
+                islands.push_back(std::move(island));
+            }
+        }
+    }
+    if (growth_boxes.empty())
+        return islands;
+
+    for (size_t obj_idx = 0; obj_idx < print.objects().size(); ++obj_idx)
+    {
+        const PrintObject *object = print.objects()[obj_idx];
+        if (is_pooled(*object))
+            continue;
+        const float brim_sep = scale_(object->config().brim_separation.value);
+        // A square join reaches up to sqrt(2) times the offset from a vertex.
+        const coordf_t reach = std::max(0., double(brim_sep)) * std::sqrt(2.) + 1.;
+        for (const ExPolygon &ex_poly : bottom_layers_expolygons[obj_idx])
+        {
+            const BoundingBox box = get_extents(ex_poly).inflated(reach);
+            ExPolygons solid_sep;
+            bool solid_made = false;
+            for (const PrintInstance &instance : object->instances())
+            {
+                BoundingBox placed = box;
+                placed.translate(coordf_t(instance.shift.x()), coordf_t(instance.shift.y()));
+                if (std::none_of(growth_boxes.begin(), growth_boxes.end(),
+                                 [&placed](const BoundingBox &growth) { return growth.overlap(placed); }))
+                    continue;
+                if (!solid_made)
+                {
+                    solid_sep = offset_ex(ExPolygon(ex_poly), brim_sep, JoinType::Square);
+                    solid_made = true;
+                }
+                InnerBrimIsland island;
+                append_and_translate(island.solid, solid_sep, instance);
+                islands.push_back(std::move(island));
+            }
+        }
+    }
+    return islands;
+}
+
 // Inner brim generation using shrink-from-boundary + clip approach.
 // Mirrors the outer brim's expand-from-boundary algorithm:
 //   Outer: expand islands outward each iteration, shrink by 0.5*spacing for centerline, clip to brim area.
@@ -917,43 +1359,20 @@ static void make_inner_brim(const Print &print, const ConstPrintObjectPtrs &top_
                             const std::vector<ExPolygons> &bottom_layers_expolygons, ExtrusionEntityCollection &brim)
 {
     assert(print.objects().size() == bottom_layers_expolygons.size());
-    const auto scaled_resolution = scaled<double>(print.default_object_config().gcode_resolution.value);
     Flow flow = print.brim_flow();
 
-    // Step 1: Compute inner brim areas = within brim_width of any solid boundary inside a hole.
-    // This covers both hole walls (brim going inward) AND inner feature contours (brim going outward).
-    Polygons all_holes_reversed;
-    ExPolygons all_solid_areas;
-    ExPolygons all_solid_areas_expanded;
+    // Step 1: an inner brim exists when an object of an inner type has a width of a whole line.
     bool any_inner_brim = false;
-    for (size_t obj_idx = 0; obj_idx < print.objects().size(); ++obj_idx)
+    for (const PrintObject *object : print.objects())
     {
-        const PrintObject *object = print.objects()[obj_idx];
         const BrimType bt = object->config().brim_type.value;
         const bool has_inner = (bt == BrimType::btInnerOnly || bt == BrimType::btOuterAndInner ||
                                 bt == BrimType::btEar || bt == BrimType::btPainted);
-        // Check quantized brim_width (not config value) - if brim_width rounds to 0 loops, skip
-        if (!has_inner || size_t(floor(object->config().brim_width.value / flow.spacing())) == 0)
-            continue;
-        any_inner_brim = true;
-        const float brim_sep = scale_(object->config().brim_separation.value);
-        // Quantize brim width to fit whole beads, matching outer brim's floor() behavior.
-        // This prevents Athena from squeezing in an extra compressed loop.
-        const auto num_loops = size_t(floor(object->config().brim_width.value / flow.spacing()));
-        const float brim_width = float(num_loops) * float(flow.scaled_spacing());
-
-        for (const ExPolygon &ex_poly : bottom_layers_expolygons[obj_idx])
+        // Quantized brim_width (not the config value): a width that rounds to 0 loops is no inner brim
+        if (has_inner && size_t(floor(object->config().brim_width.value / flow.spacing())) > 0)
         {
-            Polygons holes = ex_poly.holes;
-            polygons_reverse(holes);
-            ExPolygons solid_sep = offset_ex(ExPolygon(ex_poly), brim_sep, JoinType::Square);
-            ExPolygons solid_exp = offset_ex(ExPolygon(ex_poly), brim_sep + brim_width, JoinType::Square);
-            for (const PrintInstance &instance : object->instances())
-            {
-                append_and_translate(all_holes_reversed, holes, instance);
-                append_and_translate(all_solid_areas, solid_sep, instance);
-                append_and_translate(all_solid_areas_expanded, solid_exp, instance);
-            }
+            any_inner_brim = true;
+            break;
         }
     }
 
@@ -983,18 +1402,23 @@ static void make_inner_brim(const Print &print, const ConstPrintObjectPtrs &top_
     }
     else
     {
-        // For regular inner brim, compute brim_width rings around all solid boundaries inside holes.
-        // This covers both hole walls AND inner feature contours.
-        ExPolygons brim_band = diff_ex(all_solid_areas_expanded, all_solid_areas);
-        ExPolygons holes_as_ex;
-        for (const Polygon &h : all_holes_reversed)
-            holes_as_ex.emplace_back(ExPolygon(h));
-        brim_regions = union_ex(intersection_ex(brim_band, holes_as_ex));
+        // The regular inner brim: bands along the solid boundaries inside the pooled holes.
+        const std::vector<InnerBrimIsland> islands = regular_inner_brim_islands(print, bottom_layers_expolygons);
+        InnerBrimCounts counts;
+        brim_regions = regular_inner_brim_regions(islands, &counts);
+        if (!brim_regions.empty())
+            DBG_COUNT("BRIM_INNER_REGULAR");
+        if (counts.cut_objects > 0)
+            DBG_COUNT_ADD("BRIM_INNER_CUT_OBJECT", counts.cut_objects);
+        if (counts.foreign_growth > 0)
+            DBG_COUNT_ADD("BRIM_INNER_FOREIGN_GROWTH", counts.foreign_growth);
     }
 
+#ifdef INNER_BRIM_DEBUG
     for (const PrintObject *obj : print.objects())
         BRIM_LOG("  object brim_type=%d, brim_width=%.2f\n", (int) obj->config().brim_type.value,
                  obj->config().brim_width.value);
+#endif
     BRIM_LOG("make_inner_brim: any_ear_brim=%d, brim_regions=%zu\n", (int) any_ear_brim, brim_regions.size());
     if (brim_regions.empty())
     {
@@ -1009,6 +1433,7 @@ static void make_inner_brim(const Print &print, const ConstPrintObjectPtrs &top_
 
     BRIM_LOG("make_inner_brim: %zu brim regions (brim_width rings around all solid boundaries inside holes)\n",
              brim_regions.size());
+#ifdef INNER_BRIM_DEBUG
     for (size_t i = 0; i < brim_regions.size(); ++i)
     {
         auto bb = get_extents(brim_regions[i]);
@@ -1019,6 +1444,7 @@ static void make_inner_brim(const Print &print, const ConstPrintObjectPtrs &top_
     }
 
     const size_t inner_brim_start = brim.entities.size();
+#endif
 
     // Step 3: Fill inner brim areas using FillConcentric with Athena.
     // Same approach as painted mouse ears - Athena handles arbitrary ExPolygon regions,

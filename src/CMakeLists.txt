@@ -298,10 +298,14 @@ if (WIN32)
                   HINTS "${_tbbmalloc_proxy_libdir}/../bin" "${_tbbmalloc_proxy_libdir}" REQUIRED)
         find_file(TBBMALLOC_PROXY_DLL NAMES tbbmalloc_proxy.dll
                   HINTS "${_tbbmalloc_proxy_libdir}/../bin" "${_tbbmalloc_proxy_libdir}" REQUIRED)
-        add_custom_command(TARGET preFlight_app_console POST_BUILD
+        # A target of its own runs on every build, so a pair rebuilt by the deps build reaches the shims even when
+        # nothing relinks; a copy over a pair the running application holds fails the build.
+        add_custom_target(preFlight_tbbmalloc_pair ALL
             COMMAND ${CMAKE_COMMAND} -E copy_if_different
                 "${TBBMALLOC_DLL}" "${TBBMALLOC_PROXY_DLL}"
-                "$<TARGET_FILE_DIR:preFlight_app_console>")
+                "$<TARGET_FILE_DIR:preFlight_app_console>"
+            VERBATIM)
+        add_dependencies(preFlight_tbbmalloc_pair preFlight_app_console)
     endif ()
 
     # Match MSBuild output path for single-config generators (Ninja)

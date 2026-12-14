@@ -22,10 +22,13 @@ static int GetScaledBorderWidth()
     return std::max(1, DSKY::wxGetApp().em_unit() / 10); // 1px at 100%, min 1px
 }
 
+#ifdef __WXOSX__
+// Used only by the macOS Retina deflate in doRender()
 static int GetScaledDeflate()
 {
     return std::max(1, DSKY::wxGetApp().em_unit() / 10); // 1px at 100%, min 1px
 }
+#endif
 
 BEGIN_EVENT_TABLE(StaticBox, wxWindow)
 

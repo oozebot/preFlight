@@ -386,10 +386,10 @@ ObjectManipulation::ObjectManipulation(wxWindow *parent) : OG_Settings(parent, t
 
     // Add drop to bed button
     m_drop_to_bed_button = new ScalableButton(parent, wxID_ANY, ScalableBitmap(parent, "drop_to_bed"));
-    m_drop_to_bed_button->SetToolTip(_L("Drop to bed"));
+    m_drop_to_bed_button->SetToolTip(_L("Drop to build plate"));
     m_drop_to_bed_button->Bind(
         wxEVT_BUTTON,
-        [=](wxCommandEvent &e)
+        [=, this](wxCommandEvent &e)
         {
             // ???
             GLCanvas3D *canvas = wxGetApp().plater()->canvas3D();
@@ -407,14 +407,14 @@ ObjectManipulation::ObjectManipulation(wxWindow *parent) : OG_Settings(parent, t
                         diff = volume->get_volume_transformation().get_matrix_no_offset().inverse() * diff;
                     diff = m_cache.position - diff;
 
-                    Plater::TakeSnapshot snapshot(wxGetApp().plater(), _L("Drop to bed"));
+                    Plater::TakeSnapshot snapshot(wxGetApp().plater(), _L("Drop to build plate"));
                     change_position_value(0, diff.x());
                     change_position_value(1, diff.y());
                     change_position_value(2, diff.z());
                 }
                 else
                 {
-                    Plater::TakeSnapshot snapshot(wxGetApp().plater(), _L("Drop to bed"));
+                    Plater::TakeSnapshot snapshot(wxGetApp().plater(), _L("Drop to build plate"));
                     change_position_value(2, m_cache.position.z() - min_z);
                 }
             }
@@ -428,14 +428,14 @@ ObjectManipulation::ObjectManipulation(wxWindow *parent) : OG_Settings(parent, t
                                        volume->get_instance_transformation().get_matrix_no_offset().inverse() *
                                            (min_z * Vec3d::UnitZ());
 
-                    Plater::TakeSnapshot snapshot(wxGetApp().plater(), _L("Drop to bed"));
+                    Plater::TakeSnapshot snapshot(wxGetApp().plater(), _L("Drop to build plate"));
                     change_position_value(0, diff.x());
                     change_position_value(1, diff.y());
                     change_position_value(2, diff.z());
                 }
                 else
                 {
-                    Plater::TakeSnapshot snapshot(wxGetApp().plater(), _L("Drop to bed"));
+                    Plater::TakeSnapshot snapshot(wxGetApp().plater(), _L("Drop to build plate"));
                     change_position_value(2, m_cache.position.z() - min_z);
                 }
             }
@@ -1074,6 +1074,14 @@ void ObjectManipulation::change_position_value(int axis, double value)
     if (std::abs(m_cache.position_rounded(axis) - value) < EPSILON)
         return;
 
+    // A calibration test's objects move in X and Y alone: a refused Z field shows the model's value again
+    if (axis == 2 && wxGetApp().plater()->calibration_refuses("field_z"))
+    {
+        m_cache.position_rounded(axis) = DBL_MAX;
+        this->UpdateAndShow(true);
+        return;
+    }
+
     Vec3d position = m_cache.position;
     position(axis) = value;
 
@@ -1112,6 +1120,14 @@ void ObjectManipulation::change_rotation_value(int axis, double value)
     if (std::abs(m_cache.rotation_rounded(axis) - value) < EPSILON)
         return;
 
+    // Refused while a calibration test is open: the field shows the model's value again
+    if (wxGetApp().plater()->calibration_refuses("field_rotation"))
+    {
+        m_cache.rotation_rounded(axis) = DBL_MAX;
+        this->UpdateAndShow(true);
+        return;
+    }
+
     Vec3d rotation = m_cache.rotation;
     rotation(axis) = value;
 
@@ -1146,6 +1162,14 @@ void ObjectManipulation::change_scale_value(int axis, double value)
 
     if (std::abs(m_cache.scale_rounded(axis) - value) < EPSILON)
         return;
+
+    // Refused while a calibration test is open: the field shows the model's value again
+    if (wxGetApp().plater()->calibration_refuses("field_scale"))
+    {
+        m_cache.scale_rounded(axis) = DBL_MAX;
+        this->UpdateAndShow(true);
+        return;
+    }
 
     Vec3d scale = m_cache.scale;
     scale(axis) = value;
@@ -1182,6 +1206,14 @@ void ObjectManipulation::change_size_value(int axis, double value)
 
     if (std::abs(m_cache.size_rounded(axis) - value) < EPSILON)
         return;
+
+    // Refused while a calibration test is open: the field shows the model's value again
+    if (wxGetApp().plater()->calibration_refuses("field_size"))
+    {
+        m_cache.size_rounded(axis) = DBL_MAX;
+        this->UpdateAndShow(true);
+        return;
+    }
 
     Vec3d size = m_cache.size;
     size(axis) = value;

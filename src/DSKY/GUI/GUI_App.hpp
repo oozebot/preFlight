@@ -47,6 +47,8 @@ class ModelObject;
 class PrintHostJobQueue;
 class Model;
 class AppUpdater;
+struct BedType;
+struct Nozzle;
 
 namespace Search
 {
@@ -220,9 +222,9 @@ public:
     int OnExit() override;
     bool initialized() const { return m_initialized; }
     // The command line a restart runs preFlight with: this session's data directory, log level, renderer and
-    // OpenGL options, the G-code viewer mode and the current project if it is saved; files named at launch are
-    // not opened again
-    std::vector<std::string> restart_arguments() const;
+    // OpenGL options, the G-code viewer mode and, with `with_project`, the current project if it is saved; files
+    // named at launch are not opened again. The crash restart passes its recovery copy instead of the project.
+    std::vector<std::string> restart_arguments(bool with_project = true) const;
     // Runs preFlight again in a new process, which a change of the canvas pixel format (MSAA) needs. On Windows the
     // main frame closes first, with its unsaved-changes prompts; a cancelled close keeps this session.
     void restart_application();
@@ -319,6 +321,10 @@ public:
     void recreate_GUI(const wxString &message);
     void system_info();
     void keyboard_shortcuts();
+    // Whether the running release has release notes, read from the file at each call
+    bool has_release_notes() const;
+    // The running release's notes, from the Help menu
+    void release_notes();
     void load_project(wxWindow *parent, wxString &input_file) const;
     void import_model(wxWindow *parent, wxArrayString &input_files) const;
     void import_zip(wxWindow *parent, wxString &input_file) const;
@@ -355,6 +361,55 @@ public:
     void end_modal_dialogs();
     bool checked_tab(Tab *tab);
     void load_current_presets(bool check_printer_presets = true);
+    // Whether the selected printer preset's bed types can be saved: it is the user's own profile. Otherwise
+    // tells the user to save the printer as their own profile first and returns false.
+    bool check_bed_types_editable();
+    // Saves an edited build plate list and the installed plate into the selected printer preset: its file on disk
+    // and both copies in memory, the same list and the same installed plate in each, so neither shows as a
+    // modification. installed_name is the plate to install (its name after the edit; a name the list lacks installs
+    // the first entry). Writes nothing when the list and the installed plate already match the edited copy.
+    // Refuses on a system preset. A change records the edited copy's list and installed plate before it, for
+    // undo_bed_types. Refreshes both selectors and the marks.
+    void commit_bed_types(const std::vector<Luminary::BedType> &types, const std::string &installed_name);
+    // Installs a plate as the editor's OK would: the entry with its name, else the plate appended to the list
+    // (nothing when the list is full), recorded for undo_bed_types. The page line's lock installs the system
+    // preset's plate through it.
+    void install_bed_type(const Luminary::BedType &plate);
+    // Whether the selected printer preset has a commit_bed_types change of this session to take back.
+    bool can_undo_bed_types() const;
+    // Takes back the selected printer preset's last commit_bed_types change of this session, applied as a commit
+    // is: the list it replaced and the plate installed before it, into both copies and the file. Refuses on a
+    // system preset.
+    void undo_bed_types();
+    // Whether the selected printer preset's nozzles can be saved: it is a printer profile of the user's, not the
+    // built-in default placeholder. Otherwise tells the user to set up a printer profile first and returns false.
+    bool check_nozzles_editable();
+    // The one place the edited printer's nozzle list and installed nozzles agree: normalizes the edited copy, appends
+    // to the saved copy the entries it lacks, and copies each extruder's identifier and hardened flag into the saved
+    // copy where the saved copy has that extruder's diameter and high-flow flag, so neither copy shows as a
+    // modification. Where the saved facts differ (a project's nozzle) the saved identity stays, so the profile never
+    // pairs an identifier with other facts. Refreshes every nozzle selector.
+    void sync_nozzle_list();
+    // Saves an edited nozzle list and the installed nozzles into the selected printer preset: its file on disk and
+    // both copies in memory, so neither shows as a modification. installed_after holds, per extruder, the index into
+    // nozzles of the entry to install, or -1 to leave the extruder as it is. Writes nothing when the list and every
+    // installed identity already match the edited copy. Refuses on a system preset. A change records the edited
+    // copy's list and installed nozzles before it, for undo_nozzles.
+    void commit_nozzles(const std::vector<Luminary::Nozzle> &nozzles, const std::vector<int> &installed_after);
+    // Whether the selected printer preset has a commit_nozzles change of this session to take back.
+    bool can_undo_nozzles() const;
+    // Takes back the selected printer preset's last commit_nozzles change of this session, applied as a commit is:
+    // the list it replaced, and per extruder the nozzle installed before it (extruders beyond that change's count keep
+    // theirs). Refuses on a system preset.
+    void undo_nozzles();
+    // Installs a nozzle identity on one extruder as the editor's OK would (the list gains an entry for it when it
+    // has none; nothing when the list is full), recorded for undo_nozzles. The Nozzle line's lock reverts with it.
+    void install_nozzle_identity(size_t extruder, const Luminary::Nozzle &identity);
+    // Installs extruder 1's nozzle on every other extruder through commit_nozzles (a snapshot, both copies, the profile
+    // file), so undo_nozzles takes it back. Returns false and changes nothing when the printer has fewer than two
+    // extruders, when extruder 1 has no entry, or when check_nozzles_editable refuses (it shows its message); true
+    // otherwise, also when the nozzles already agree.
+    bool equalize_nozzles_to_first();
 
     wxString current_language_code() const { return m_wxLocale->GetCanonicalName(); }
     // Translate the language code to a supported translation code. Defaults to "en_US".
@@ -498,6 +553,31 @@ private:
     void window_pos_restore(wxTopLevelWindow *window, const std::string &name, bool default_maximized = false);
     void window_pos_sanitize(wxTopLevelWindow *window);
     bool select_language();
+    // After a nozzle commit: both tabs show the facts and their modified state, the sidebar's rows and settings panel
+    // follow, and the plater gets the new config
+    void refresh_after_nozzle_change();
+    // Writes a nozzle list into the selected printer preset: both copies take the list and each extruder with a pick
+    // (an entry of nozzles, nullptr to leave the extruder as it is) that entry's identity, the profile file is
+    // rewritten, the project is marked modified, and every nozzle selector, tab and mark follows
+    void apply_nozzles(const std::vector<Luminary::Nozzle> &nozzles,
+                       const std::vector<const Luminary::Nozzle *> &picks);
+
+    // The edited printer's nozzles before one commit_nozzles change: the list, and per extruder the installed identity
+    struct NozzleSnapshot
+    {
+        std::vector<Luminary::Nozzle> list;
+        std::vector<Luminary::Nozzle> installed;
+    };
+    // This session's commit_nozzles changes per printer preset name, the latest last
+    std::map<std::string, std::vector<NozzleSnapshot>> m_nozzle_undo;
+    // The edited printer's build plates before one commit_bed_types change: the list and the installed plate's name
+    struct BedTypeSnapshot
+    {
+        std::vector<Luminary::BedType> list;
+        std::string installed;
+    };
+    // This session's commit_bed_types changes per printer preset name, the latest last
+    std::map<std::string, std::vector<BedTypeSnapshot>> m_bed_type_undo;
 
     bool config_wizard_startup();
     // Returns true if the configuration is fine.

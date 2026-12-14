@@ -7,7 +7,10 @@
 ///|/
 #include "Http.hpp"
 
+#include <algorithm>
+#include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <functional>
 #include <thread>
 #include <deque>
@@ -27,6 +30,7 @@
 #endif
 
 #include <luminary/core/Prelude.hpp>
+#include <luminary/platform/concurrency/Thread.hpp>
 #include <luminary/platform/process/Process.hpp>
 #include <DSKY/GUI/I18N.hpp>
 #include <DSKY/GUI/format.hpp>
@@ -134,6 +138,10 @@ struct Http::priv
     size_t limit;
     bool cancel;
     std::unique_ptr<fs::ifstream> putFile;
+    // PUT body held in memory, served by string_read_cb from put_body_offset; set by set_put_body(std::string).
+    std::string put_body;
+    size_t put_body_offset = 0;
+    bool put_string_body = false;
 
     std::thread io_thread;
     Http::CompleteFn completefn;
@@ -153,6 +161,8 @@ struct Http::priv
     static int xfercb(void *userp, curl_off_t dltotal, curl_off_t dlnow, curl_off_t ultotal, curl_off_t ulnow);
     static int xfercb_legacy(void *userp, double dltotal, double dlnow, double ultotal, double ulnow);
     static size_t form_file_read_cb(char *buffer, size_t size, size_t nitems, void *userp);
+    static size_t string_read_cb(char *buffer, size_t size, size_t nitems, void *userp);
+    static int string_seek_cb(void *userp, curl_off_t offset, int origin);
 
     void set_timeout_connect(long timeout);
     void set_timeout_max(long timeout);
@@ -160,6 +170,7 @@ struct Http::priv
     void set_post_body(const fs::path &path);
     void set_post_body(const std::string &body);
     void set_put_body(const fs::path &path);
+    void set_put_body(const std::string &body);
     void set_range(const std::string &range);
 
     std::string curl_error(CURLcode curlcode);
@@ -294,6 +305,31 @@ size_t Http::priv::form_file_read_cb(char *buffer, size_t size, size_t nitems, v
     return stream->gcount();
 }
 
+size_t Http::priv::string_read_cb(char *buffer, size_t size, size_t nitems, void *userp)
+{
+    auto self = static_cast<priv *>(userp);
+    const size_t left = self->put_body.size() - std::min(self->put_body_offset, self->put_body.size());
+    const size_t count = std::min(left, size * nitems);
+    if (count > 0)
+    {
+        std::memcpy(buffer, self->put_body.data() + self->put_body_offset, count);
+        self->put_body_offset += count;
+    }
+    return count;
+}
+
+// Lets libcurl rewind the in-memory body, for a redirect or an authentication round trip.
+int Http::priv::string_seek_cb(void *userp, curl_off_t offset, int origin)
+{
+    auto self = static_cast<priv *>(userp);
+    if (origin != SEEK_SET || offset < 0 || static_cast<size_t>(offset) > self->put_body.size())
+    {
+        return CURL_SEEKFUNC_CANTSEEK;
+    }
+    self->put_body_offset = static_cast<size_t>(offset);
+    return CURL_SEEKFUNC_OK;
+}
+
 void Http::priv::set_timeout_connect(long timeout)
 {
     ::curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, timeout);
@@ -385,6 +421,15 @@ void Http::priv::set_put_body(const fs::path &path)
     ::curl_easy_setopt(curl, CURLOPT_INFILESIZE_LARGE, static_cast<curl_off_t>(filesize));
 }
 
+void Http::priv::set_put_body(const std::string &body)
+{
+    put_body = body;
+    put_body_offset = 0;
+    put_string_body = true;
+    // A known size makes libcurl send Content-Length (0 for an empty body) instead of chunked encoding.
+    ::curl_easy_setopt(curl, CURLOPT_INFILESIZE_LARGE, static_cast<curl_off_t>(put_body.size()));
+}
+
 void Http::priv::set_range(const std::string &range)
 {
     ::curl_easy_setopt(curl, CURLOPT_RANGE, range.c_str());
@@ -439,6 +484,14 @@ void Http::priv::http_perform(const HttpRetryOpt &retry_opts)
     ::curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, writecb);
     ::curl_easy_setopt(curl, CURLOPT_WRITEDATA, static_cast<void *>(this));
     ::curl_easy_setopt(curl, CURLOPT_READFUNCTION, form_file_read_cb);
+    if (put_string_body)
+    {
+        // An in-memory PUT body is served from this object instead of a file stream.
+        ::curl_easy_setopt(curl, CURLOPT_READFUNCTION, string_read_cb);
+        ::curl_easy_setopt(curl, CURLOPT_READDATA, static_cast<void *>(this));
+        ::curl_easy_setopt(curl, CURLOPT_SEEKFUNCTION, string_seek_cb);
+        ::curl_easy_setopt(curl, CURLOPT_SEEKDATA, static_cast<void *>(this));
+    }
 
     ::curl_easy_setopt(curl, CURLOPT_NOPROGRESS, 0L);
 #if LIBCURL_VERSION_NUM >= 0x072000 // equivalent to v7.32 or higher
@@ -488,6 +541,8 @@ void Http::priv::http_perform(const HttpRetryOpt &retry_opts)
             cancel = true;
             break;
         }
+        // Every attempt sends an in-memory body from its start.
+        put_body_offset = 0;
         res = ::curl_easy_perform(curl);
 
         if (res == CURLE_OK)
@@ -788,6 +843,15 @@ Http &Http::set_put_body(const fs::path &path)
     return *this;
 }
 
+Http &Http::set_put_body(const std::string &body)
+{
+    if (p)
+    {
+        p->set_put_body(body);
+    }
+    return *this;
+}
+
 Http &Http::on_complete(CompleteFn fn)
 {
     if (p)
@@ -878,7 +942,7 @@ Http::Ptr Http::perform(const HttpRetryOpt &retry_opts)
 
     if (self->p)
     {
-        auto io_thread = std::thread([self, &retry_opts]() { self->p->http_perform(retry_opts); });
+        auto io_thread = start_thread("pf_http", [self, &retry_opts]() { self->p->http_perform(retry_opts); });
         self->p->io_thread = std::move(io_thread);
     }
 
@@ -917,6 +981,14 @@ Http Http::put(std::string url)
 {
     Http http{std::move(url)};
     curl_easy_setopt(http.p->curl, CURLOPT_UPLOAD, 1L);
+    return http;
+}
+
+Http Http::del(const std::string &url)
+{
+    Http http{url};
+    // The method is replaced only; with no upload or POST option set, no body is sent.
+    curl_easy_setopt(http.p->curl, CURLOPT_CUSTOMREQUEST, "DELETE");
     return http;
 }
 

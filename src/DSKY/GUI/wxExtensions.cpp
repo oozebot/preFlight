@@ -96,17 +96,30 @@ wxMenuItem *append_menu_item(wxMenu *menu, int id, const wxString &string, const
     else
         menu->Insert(insert_pos, item);
 
+#ifdef _WIN32
+    // The command can arrive from an accelerator or from a drawn menu whose item state was refreshed
+    // earlier, so the condition is asked again when it runs
+    auto guarded_cb = [cb, cb_condition](wxCommandEvent &event)
+    {
+        if (cb_condition && !cb_condition())
+            return;
+        cb(event);
+    };
+#else
+    const auto &guarded_cb = cb;
+#endif
+
 #ifdef __WXMSW__
     if (event_handler != nullptr && event_handler != menu)
-        event_handler->Bind(wxEVT_MENU, cb, id);
+        event_handler->Bind(wxEVT_MENU, guarded_cb, id);
     else
 #endif // __WXMSW__
 #ifndef __APPLE__
         if (parent)
-        parent->Bind(wxEVT_MENU, cb, id);
+        parent->Bind(wxEVT_MENU, guarded_cb, id);
     else
 #endif // n__APPLE__
-        menu->Bind(wxEVT_MENU, cb, id);
+        menu->Bind(wxEVT_MENU, guarded_cb, id);
 
 #ifndef __APPLE__
     if (wxAcceleratorEntry *entry = wxAcceleratorEntry::Create(string))
@@ -211,12 +224,25 @@ wxMenuItem *append_menu_check_item(wxMenu *menu, int id, const wxString &string,
 
     wxMenuItem *item = menu->AppendCheckItem(id, string, description);
 
+#ifdef _WIN32
+    // The command can arrive from an accelerator or from a drawn menu whose item state was refreshed
+    // earlier, so the condition is asked again when it runs
+    auto guarded_cb = [cb, enable_condition](wxCommandEvent &event)
+    {
+        if (enable_condition && !enable_condition())
+            return;
+        cb(event);
+    };
+#else
+    const auto &guarded_cb = cb;
+#endif
+
 #ifdef __WXMSW__
     if (event_handler != nullptr && event_handler != menu)
-        event_handler->Bind(wxEVT_MENU, cb, id);
+        event_handler->Bind(wxEVT_MENU, guarded_cb, id);
     else
 #endif // __WXMSW__
-        menu->Bind(wxEVT_MENU, cb, id);
+        menu->Bind(wxEVT_MENU, guarded_cb, id);
 
     if (parent)
         parent->Bind(

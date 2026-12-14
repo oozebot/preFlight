@@ -37,6 +37,7 @@
 #include <wx/bmpbuttn.h>
 #include <wx/treectrl.h>
 #include <wx/imaglist.h>
+#include <wx/weakref.h>
 #include "Widgets/LabeledBorderPanel.hpp"
 #include "Widgets/ScrollablePanel.hpp"
 
@@ -52,9 +53,11 @@ class wxListCtrl;
 #include "wxExtensions.hpp"
 #include "ConfigManipulation.hpp"
 #include "OptionsGroup.hpp"
+#include "luminary/config/nozzles/Nozzles.hpp"
 #include "luminary/presets/preset/Preset.hpp"
 
 class CheckBox;
+class ComboBox;
 class SpinInputDouble;
 
 #include <string_view>
@@ -276,6 +279,10 @@ protected:
     // Tooltip text to be shown on the "Undo user changes" button next to each input field.
     wxString m_tt_white_bullet;
     wxString m_tt_value_revert;
+    // The Nozzle lines' undo arrow, which takes back the nozzle editor's last OK
+    wxString m_tt_nozzle_undo;
+    // The build plate line's undo arrow, which takes back the build plates editor's last change
+    wxString m_tt_bed_type_undo;
 
     int m_icon_count;
     std::map<std::string, size_t> m_icon_index;      // Map from an icon file name to its index
@@ -314,7 +321,9 @@ protected:
 
     HighlighterForWx m_highlighter;
 
-    DynamicPrintConfig m_cache_config;
+    // The options waiting to be moved into the preset selected next: one entry per transfer, its values and
+    // the comparison keys that name them, applied in the order they were cached
+    std::vector<std::pair<DynamicPrintConfig, std::vector<std::string>>> m_cache;
 
     bool m_page_switch_running = false;
     bool m_page_switch_planned = false;
@@ -362,10 +371,11 @@ public:
     void update_preset_choice();
     // Select a new preset, possibly delete the current one.
     // return false, if action was canceled
+    // use_stored_answer false: the question about this tab's own unsaved changes is always shown
     bool select_preset(std::string preset_name = "", bool delete_current = false,
-                       const std::string &last_selected_ph_printer_name = "");
-    bool may_discard_current_dirty_preset(PresetCollection *presets = nullptr,
-                                          const std::string &new_printer_name = "");
+                       const std::string &last_selected_ph_printer_name = "", bool use_stored_answer = true);
+    bool may_discard_current_dirty_preset(PresetCollection *presets = nullptr, const std::string &new_printer_name = "",
+                                          bool use_stored_answer = true);
 
     virtual void clear_pages();
     virtual void update_description_lines();
@@ -377,7 +387,13 @@ public:
     void compare_preset();
     void transfer_options(const std::string &name_from, const std::string &name_to, std::vector<std::string> options);
     void save_preset(std::string name = std::string(), bool detach = false);
+    // Whether the Rename control acts on the selected preset: a preset the user can rename and, for a printer,
+    // no physical printer selected. rename_preset() refuses by it
+    bool can_rename_preset() const;
     void rename_preset();
+    // Renames the selected preset and its file, without asking. False when the name is refused or the file
+    // cannot be moved; nothing is changed then.
+    bool rename_selected_preset(const std::string &new_name);
     void delete_preset();
     void toggle_show_hide_incompatible();
     void update_compatibility_ui();
@@ -540,8 +556,8 @@ public:
     void update() override;
     void clear_pages() override;
     void sys_color_changed() override;
+    void msw_rescale() override;
     bool supports_printer_technology(const PrinterTechnology tech) const override { return tech == ptFFF; }
-    void on_preset_loaded() override;
     void reload_config() override;
     wxSizer *create_manage_substitution_widget(wxWindow *parent);
     wxSizer *create_substitutions_widget(wxWindow *parent);
@@ -552,21 +568,49 @@ public:
     void on_spec_group_opened(ConfigOptionsGroupShp &optgroup, const SettingRow &first_row) override;
     void after_spec_row(ConfigOptionsGroupShp &optgroup, const SettingRow &row) override;
 
+    // The one write path of the print profile's tuned nozzles (print_nozzles): the Tuned for nozzle dialog's OK, the
+    // line's undo and lock, here and on the sidebar. A list of records has no field to carry it, so the nozzles are
+    // written in the canonical form into the edited config and the dirty state, the marks and the line's text follow.
+    void set_tuned_nozzle(const std::vector<Luminary::Nozzle> &nozzles);
+    // Shows the edited pin on the Tuned for nozzle line, when the line is built, and the warning under it while an
+    // extruder the plater's print uses has a nozzle the pin does not accept
+    void update_tuned_nozzle_line();
+
 private:
+    // The line's value text, the last widget of the line, at the lesser of its whole text and the room up to the
+    // row's right edge, so a long pin is ellipsized instead of running off the page
+    void fit_tuned_nozzle_line();
+
+    // The Tuned for nozzle line's value text, empty while the Nozzle page's controls are not built
+    wxWeakRef<wxWindow> m_tuned_nozzle_text;
+    // The warning line under it, in the warning colour, hidden while nothing mismatches; empty with the line
+    wxWeakRef<ogStaticText> m_tuned_nozzle_warning_line;
+    // The text the warning line was last given; its label holds the text wrapped
+    wxString m_tuned_nozzle_warning_text;
     ogStaticText *m_recommended_thin_wall_thickness_description_line = nullptr;
     ogStaticText *m_top_bottom_shell_thickness_explanation = nullptr;
     ogStaticText *m_post_process_explanation = nullptr;
     ogStaticText *m_export_script_explanation = nullptr;
     ScalableButton *m_del_all_substitutions_btn{nullptr};
     SubstitutionManager m_subst_manager;
+    // The config as the page last showed it: an edit's previous value, which a rejected edit is put back to
+    std::unique_ptr<DynamicPrintConfig> m_accepted_config;
 };
 
 class TabFilament : public Tab
 {
     BitmapComboBox *m_extruders_cb{nullptr};
     int m_active_extruder{0};
+    // The extruder set_active_extruder is switching to, taken by select_preset_by_name; -1 outside a switch
+    int m_pending_extruder{-1};
     ogStaticText *m_volumetric_speed_description_line{nullptr};
+    // The volumetric flow hint computed with the high flow max print speed, under the high flow override group
+    ogStaticText *m_high_flow_volumetric_description_line{nullptr};
     ogStaticText *m_cooling_description_line{nullptr};
+    // Says which extruders the high flow override group applies to (those with a high flow nozzle)
+    ogStaticText *m_high_flow_description_line{nullptr};
+    // Says which extruders the standard override group applies to (those with a regular flow nozzle)
+    ogStaticText *m_standard_flow_description_line{nullptr};
 
     void create_line_with_near_label_widget(ConfigOptionsGroupShp optgroup, const std::string &opt_key,
                                             int opt_index = 0);
@@ -575,19 +619,30 @@ class TabFilament : public Tab
     void update_filament_overrides_page();
 
     // The spec renderer's hooks: the ramming row, the nullable rows (the idle temperature, the
-    // override page), the wider filament type field, the narrow label column of the cooling
-    // groups, the group change handlers (spool weight, the volumetric flow alias) and the
-    // description texts and script widget that follow a row
+    // override page), the wider filament type field, the unlabelled options of the pressure
+    // advance lines, the narrow label column of the cooling groups, the group change handlers
+    // (spool weight, the volumetric flow alias) and the description texts and script widget
+    // that follow a row
     void build_spec_custom_row(ConfigOptionsGroupShp &optgroup, const SettingRow &row) override;
     void build_spec_nullable_row(ConfigOptionsGroupShp &optgroup, const SettingRow &row) override;
     int spec_group_label_width(const SettingRow &first_row) override;
     void on_spec_option(Option &option, const SettingRow &row) override;
+    void on_spec_line(Line &line, ConfigOptionsGroupShp &optgroup, const SettingRow &row, size_t extruder_idx) override;
     void on_spec_group_opened(ConfigOptionsGroupShp &optgroup, const SettingRow &first_row) override;
     void after_spec_row(ConfigOptionsGroupShp &optgroup, const SettingRow &row) override;
     void create_extruder_combobox();
     void update_volumetric_flow_preset_hints();
+    // Gives the fan curve graph under the Dynamic fan speeds group the edited preset's curve and its shown state
+    void update_dynamic_fan_curve();
 
     std::map<std::string, wxWindow *> m_overrides_options;
+    // The last value each override held while it was set, exactly: its field keeps only the text it showed
+    DynamicPrintConfig m_override_values;
+    void remember_override_value(const std::string &opt_key);
+    // Leaving N/A: copies the remembered value when it is the one the field would restore. False when the field
+    // has to restore its own.
+    bool restore_override_value(ConfigOptionsGroup &optgroup, const Field &field, const std::string &opt_key,
+                                int opt_index);
 
 public:
     TabFilament(wxBookCtrlBase *parent) : Tab(parent, _L("Filaments"), Luminary::Preset::TYPE_FILAMENT) {}
@@ -600,12 +655,32 @@ public:
     void clear_pages() override;
     void msw_rescale() override;
     void sys_color_changed() override;
+    void reload_config() override;
     bool supports_printer_technology(const PrinterTechnology tech) const override { return tech == ptFFF; }
     void load_current_preset() override;
 
-    // set actiev extruder and update preset combobox if needed
-    // return false, if new preset wasn't selected
-    bool set_active_extruder(int new_selected_extruder);
+    // Makes new_selected_extruder the extruder whose filament this tab edits. An extruder the printer does
+    // not have is refused. An extruder that holds the filament being edited is taken with no preset
+    // switch: nothing is asked and unsaved edits stay. Any other extruder switches the preset, with the
+    // unsaved-changes question; the tab's extruder moves only once the switch is made, so what the
+    // question saves is seated on the extruder it was edited for. use_stored_answer false: the question is
+    // always shown. Returns false, with the tab left on its extruder, when refused or cancelled, and
+    // while an earlier call's question is still open.
+    bool set_active_extruder(int new_selected_extruder, bool use_stored_answer = true);
+    // After the filament slots were cut: when the extruder this tab edits has no slot, moves the tab to
+    // the extruder PresetBundle::realign_edited_filament gives, the tab's extruder first, then its
+    // dropdown's. Loads nothing. Returns whether the tab moved; with no slot at all nothing changes
+    bool leave_removed_extruder();
+    // Called once, immediately before the filament slots are cut to slot_count. When the cut would drop
+    // unsaved edits of the filament this tab edits, the tab moves to extruder 1 first, by
+    // set_active_extruder(0, false): the unsaved-changes question, always shown and without "Remember my
+    // choice", whose Save, Transfer and Discard act as at the extruder selector; it lists nothing when the
+    // changed keys have no row. The tab has moved, and a Save has written its file, even when the caller
+    // then does not cut. Returns false when the question was cancelled, or refused because an earlier
+    // extruder switch's question is open; the caller then leaves the extruder count, and the control that
+    // shows it, as they were. Returns true when nothing would be dropped, when the filament differs from its
+    // saved preset only in empty entries of its script list, or when the question was answered.
+    bool leave_extruders_cut_to(size_t slot_count);
     void invalidate_active_extruder() { m_active_extruder = -1; }
     void update_extruder_combobox();
     int get_active_extruder() const { return m_active_extruder; }
@@ -636,7 +711,31 @@ private:
 
     ogStaticText *m_fff_print_host_upload_description_line{nullptr};
 
+    // The General page's build plate selector (a ::ComboBox), empty while the page's controls are not built; a weak
+    // reference, since a registry dump builds and destroys a page's controls without clearing the pages
+    wxWeakRef<wxWindow> m_bed_type_combo;
+
+    // The Extruder pages' nozzle selectors by extruder, empty while a page's controls are not built (a page's
+    // controls are destroyed whenever another page is shown, so the references clear themselves)
+    std::vector<wxWeakRef<wxWindow>> m_nozzle_fields;
+    // The text beside each selector with the rest of the nozzle's description (flags and identifier), same lifetime
+    std::vector<wxWeakRef<wxWindow>> m_nozzle_details;
+
 public:
+    // Opens the build plates editor (from the gear of the page's or the sidebar row's build plate selector); OK saves
+    // the edited list and the installed plate into the printer profile
+    void edit_bed_types();
+    // Sets the marks of the General page's build plate line as the sidebar's row shows them: the undo arrow while the
+    // build plates editor has a change to take back, the lock against the system preset's installed plate
+    void decorate_bed_type_line();
+    // Opens the nozzles editor for one extruder (from the gear of its Extruder page's or sidebar row's selector, or
+    // the abrasive notice's link); OK saves the edited list and the installed nozzles into the printer profile. An
+    // extruder past the printer's count opens nothing
+    void edit_nozzles(size_t extruder);
+    // Sets the marks of every Extruder page's Nozzle line as the sidebar's nozzle rows show them: the undo arrow
+    // while the nozzle editor has an OK to take back, the lock against the system preset's nozzle
+    void decorate_nozzle_lines();
+
     size_t m_extruders_count;
     size_t m_extruders_count_old = 0;
     size_t m_initial_extruders_count;
@@ -654,6 +753,8 @@ public:
     void reload_config() override;
     void activate_selected_page(std::function<void()> throw_if_canceled) override;
     void clear_pages() override;
+    void msw_rescale() override;
+    void sys_color_changed() override;
     void toggle_options() override;
     void update() override;
     void update_fff();
@@ -666,10 +767,17 @@ public:
     bool supports_printer_technology(const PrinterTechnology /* tech */) const override { return true; }
 
     void update_rrf_retrieve_btn_state();
+    // Sets the build plate selector from the edited config: the printer's plates as its list, the installed one
+    // selected, its name on the face
+    void update_bed_type_selector();
+    // Sets the Extruder pages' nozzle selectors from the edited config: the printer's nozzles as each list, the
+    // extruder's installed nozzle as normalization resolves it selected, the diameter on the face and the
+    // description as tooltip
+    void update_nozzle_fields();
 
     // The spec renderer's hooks. The machine limits, extruder and single extruder MM pages are
     // dynamic: their builders above create the page at the moment the state asks and fill it
-    // from the spec. The rest: the bed shape and thumbnails rows, the Klipper limits as plain
+    // from the spec. The rest: the bed shape, bed type, nozzle and thumbnails rows, the Klipper limits as plain
     // rows, the extruders count pseudo-row and the group change handlers of the General page,
     // the machine limits' row filter by firmware family, the flavour-named RRF group, the
     // stealth legend and the second column, the descriptions and buttons, the extruder colour
@@ -691,6 +799,11 @@ public:
 
     wxSizer *create_bed_shape_widget(wxWindow *parent);
     void cache_extruder_cnt(const DynamicPrintConfig *config = nullptr);
+    // The extruder count the printer will have once a switch to preset_name is carried out: the count a
+    // question of this switch cached for a transfer, else the nozzle count of the stored preset the switch
+    // will select (the named one when it exists and is visible, else the first visible one), never of the
+    // edited copy.
+    size_t extruder_count_after_switch_to(const std::string &preset_name) const;
     bool apply_extruder_cnt_from_cache();
 };
 

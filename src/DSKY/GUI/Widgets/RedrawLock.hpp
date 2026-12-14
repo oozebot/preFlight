@@ -4,6 +4,9 @@
 ///|/
 #pragma once
 
+#include <utility>
+#include <vector>
+
 #include <wx/weakref.h>
 #include <wx/window.h>
 
@@ -14,7 +17,8 @@ namespace DSKY
 // once when the last lock on it ends. On Windows that is one WM_SETREDRAW on the window alone,
 // where wxWindow::Freeze visits every descendant and invalidates each shown one on the thaw
 // (thousands of windows in the sidebar); a window that is not on screen is not locked at all.
-// Elsewhere it is wx's freeze.
+// A window that floats over an OpenGL canvas, as the sidebar does, has its children locked
+// instead of itself, so the canvas keeps drawing around it. Elsewhere it is wx's freeze.
 class RedrawLock
 {
 public:
@@ -26,9 +30,13 @@ public:
 private:
     wxWeakRef<wxWindow> m_window;
 #ifdef _WIN32
-    WXWidget m_handle{nullptr};
+    // The windows sent WM_SETREDRAW: the window itself, or the children of one over an OpenGL canvas
+    std::vector<std::pair<wxWeakRef<wxWindow>, WXWidget>> m_handles;
 #endif
     bool m_locked{false};
 };
+
+// Paints what a window and the windows in it have waiting to be painted, before returning
+void paint_pending_now(wxWindow *window);
 
 } // namespace DSKY

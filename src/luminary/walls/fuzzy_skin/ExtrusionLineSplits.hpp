@@ -131,8 +131,6 @@ template<typename ExtrusionLineT>
 std::vector<SplitResult<ExtrusionLineT>> split_at_overhang_boundaries(const ExtrusionLineT &ext,
                                                                       const Polygons *lower_slices)
 {
-    // Use decltype to get junction type from the junctions vector
-    using JunctionT = typename std::decay<decltype(ext.junctions[0])>::type;
     std::vector<SplitResult<ExtrusionLineT>> result;
 
     if (!lower_slices || lower_slices->empty() || ext.size() < 2)

@@ -314,9 +314,6 @@ public:
 
     // helper methods to change the model
 
-    unsigned int GetColumnCount() const override { return 3; }
-    wxString GetColumnType(unsigned int col) const override;
-
     void GetValue(wxVariant &variant, const wxDataViewItem &item, unsigned int col) const override;
     bool SetValue(const wxVariant &variant, const wxDataViewItem &item, unsigned int col) override;
     bool SetValue(const wxVariant &variant, const int item_idx, unsigned int col);
@@ -384,4 +381,3 @@ private:
 };
 
 } // namespace DSKY
-

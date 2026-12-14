@@ -4,16 +4,20 @@
 ///|/
 #include "ExtrusionProcessor.hpp"
 
+#include <algorithm>
+#include <array>
 #include <cassert>
 #include <cmath>
 #include <iterator>
 #include <map>
 #include <optional>
 #include <cstddef>
+#include <vector>
 
 #include "luminary/geometry/clipper/ClipperUtils.hpp"
 #include "luminary/config/model/Config.hpp"
 #include "luminary/core/Exception.hpp"
+#include "luminary/core/diagnostics/DebugCounters.hpp"
 #include "luminary/geometry/primitives/Line.hpp"
 #include "luminary/geometry/contours/Polygon.hpp"
 
@@ -216,165 +220,131 @@ ExtrusionEntityCollection calculate_and_split_overhanging_extrusions(
     return result;
 };
 
+OverhangBandReference overhang_band_reference(const FullPrintConfig &config, const ExtrusionRole &role,
+                                              double max_volumetric_flow, double max_print_speed,
+                                              double path_mm3_per_mm)
+{
+    OverhangBandReference reference;
+    reference.speed = config.get_abs_value(role.is_external() ? "external_perimeter_speed" : "perimeter_speed");
+    reference.automatic = config.auto_speed.value || reference.speed == 0;
+    if (reference.automatic && max_volumetric_flow > 0)
+        reference.speed = std::min(max_volumetric_flow / path_mm3_per_mm, max_print_speed);
+    return reference;
+}
+
+// A band table read at `key`: a key on a configured band, or past either end of the bands, gets that
+// band's value exactly. A key between two bands is interpolated linearly and rounded to the `quantum`
+// grid so consecutive segments on a gentle gradient collapse to one value (fewer F or M106 changes,
+// smaller G-code); the rounded value is kept within the two bands' values and stays within half a grid
+// step of the true curve. With `keep_positive` a positive value that rounds to 0 keeps its unrounded
+// value. The keys are distances in the engine and overhang percents on the settings surfaces.
+static constexpr float OVERHANG_SPEED_QUANTUM = 2.f; // mm/s; quality vs G-code-size knob, safe range 1-5
+static float interpolate_speed(const std::map<float, float> &values, float key, float quantum, bool keep_positive)
+{
+    assert(!values.empty()); // always holds: the fully supported anchor is never dropped
+    auto upper = values.lower_bound(key);
+    if (upper == values.end())
+    {
+        return values.rbegin()->second; // beyond full overhang: the most-overhang band's speed
+    }
+    if (upper == values.begin() || upper->first == key)
+    {
+        return upper->second; // fully supported, or exactly on a band: that band's speed
+    }
+    auto lower = std::prev(upper);
+    const float span = upper->first - lower->first;
+    const float t = (span > 0.f) ? (key - lower->first) / span : 1.f;
+    const float speed = (1.f - t) * lower->second + t * upper->second;
+    const float slower = std::min(lower->second, upper->second);
+    const float faster = std::max(lower->second, upper->second);
+    const float rounded = std::round(speed / quantum) * quantum;
+    const float bounded = std::clamp(rounded, slower, faster);
+    // A print speed never rounds down to 0 (that would emit an F0 move): it keeps the unrounded speed.
+    return (keep_positive && speed > 0.f && bounded <= 0.f) ? speed : bounded;
+}
+
+// Print speed: the band table on the 2 mm/s grid, never rounded to 0
+static float interpolate_print_speed(const std::map<float, float> &values, float key)
+{
+    return interpolate_speed(values, key, OVERHANG_SPEED_QUANTUM, true);
+}
+
+// Fan speed: the band table on the fan's grid. A request that rounds to 0 is 0, the layer's own fan.
+static float interpolate_fan(const std::map<float, float> &values, float key)
+{
+    return interpolate_speed(values, key, OVERHANG_FAN_QUANTUM, false);
+}
+
+// True when `key` lies strictly between two keys of the table: not on a key and not past either end
+static bool key_between_bands(const std::map<float, float> &values, float key)
+{
+    const auto upper = values.lower_bound(key);
+    return upper != values.end() && upper != values.begin() && upper->first != key;
+}
+
+// Distance past the previous layer of a curve point on a wall of this width
+static float overhang_point_distance(float width, int overhang_percent)
+{
+    return width * (1.f - (float(100 - overhang_percent) / 100.f));
+}
+
+// The distance table of the overhang speed curve. Built from full overhang to the anchor, so on a
+// collapsed width the anchor is the key that stays. With dynamic overhang speeds off the result's
+// print speed is discarded.
 static std::map<float, float> calc_print_speed_sections(const ExtrusionAttributes &attributes,
-                                                        const FullPrintConfig &config,
-                                                        const float external_perimeter_reference_speed,
+                                                        const FullPrintConfig &config, const float reference_speed,
                                                         const float default_speed)
 {
-    struct OverhangWithSpeed
-    {
-        int percent;
-        ConfigOptionFloatOrPercent print_speed;
-    };
-
-    const float speed_base = external_perimeter_reference_speed > 0 ? external_perimeter_reference_speed
-                                                                    : default_speed;
-
-    std::vector<OverhangWithSpeed> overhangs_with_speeds = {{100, ConfigOptionFloatOrPercent{default_speed, false}}};
-    if (config.enable_dynamic_overhang_speeds)
-    {
-        overhangs_with_speeds = {{0, config.overhang_speed_0},
-                                 {25, config.overhang_speed_1},
-                                 {50, config.overhang_speed_2},
-                                 {75, config.overhang_speed_3},
-                                 {100, ConfigOptionFloatOrPercent{default_speed, false}}};
-
-        // Enabled but every band left at 0: treat as unconfigured and fall back to the default
-        // bands (percent of perimeter speed) instead of applying no slowdown at all.
-        // Defaults mirror PrintConfig.cpp overhang_speed_0..3 set_default_value() - keep them in sync.
-        if (config.overhang_speed_0.get_abs_value(speed_base) < EPSILON &&
-            config.overhang_speed_1.get_abs_value(speed_base) < EPSILON &&
-            config.overhang_speed_2.get_abs_value(speed_base) < EPSILON &&
-            config.overhang_speed_3.get_abs_value(speed_base) < EPSILON)
-        {
-            overhangs_with_speeds = {{0, ConfigOptionFloatOrPercent{40, true}},
-                                     {25, ConfigOptionFloatOrPercent{55, true}},
-                                     {50, ConfigOptionFloatOrPercent{70, true}},
-                                     {75, ConfigOptionFloatOrPercent{85, true}},
-                                     {100, ConfigOptionFloatOrPercent{default_speed, false}}};
-        }
-    }
-
+    const std::vector<OverhangCurvePoint> points = overhang_speed_curve(config, attributes.role.is_external(),
+                                                                        reference_speed, default_speed);
     std::map<float, float> speed_sections;
-    for (OverhangWithSpeed &overhangs_with_speed : overhangs_with_speeds)
+    for (auto point = points.rbegin(); point != points.rend(); ++point)
     {
-        const float distance = attributes.width * (1.f - (float(overhangs_with_speed.percent) / 100.f));
-        const float speed = float(overhangs_with_speed.print_speed.get_abs_value(speed_base));
-
-        // Drop an individual zero band so interpolation bridges from the configured neighbours
-        // rather than substituting the base speed (which would make worse overhangs print faster).
-        // The fully-supported 100% anchor is always kept so the table is never empty.
-        if (speed < EPSILON && overhangs_with_speed.percent != 100)
-        {
-            continue;
-        }
-
-        speed_sections[distance] = (speed < EPSILON) ? speed_base : speed;
+        if (!point->dropped)
+            speed_sections[overhang_point_distance(attributes.width, point->overhang_percent)] = point->speed;
     }
-
     return speed_sections;
 }
 
+// The distance table of the dynamic fan curve, built in the same order. With dynamic fan speeds off
+// the result's fan speed is discarded.
 static std::map<float, float> calc_fan_speed_sections(const ExtrusionAttributes &attributes,
                                                       const FullPrintConfig &config, const size_t extruder_id)
 {
-    struct OverhangWithFanSpeed
-    {
-        int percent;
-        ConfigOptionInts fan_speed;
-    };
-
-    std::vector<OverhangWithFanSpeed> overhang_with_fan_speeds = {{100, ConfigOptionInts{0}}};
-    if (config.enable_dynamic_fan_speeds.get_at(extruder_id))
-    {
-        overhang_with_fan_speeds = {{0, config.overhang_fan_speed_0},
-                                    {25, config.overhang_fan_speed_1},
-                                    {50, config.overhang_fan_speed_2},
-                                    {75, config.overhang_fan_speed_3},
-                                    {100, ConfigOptionInts{0}}};
-    }
-
+    const std::vector<OverhangFanPoint> points = overhang_fan_curve(config, extruder_id);
     std::map<float, float> fan_speed_sections;
-    for (OverhangWithFanSpeed &overhang_with_fan_speed : overhang_with_fan_speeds)
-    {
-        float distance = attributes.width * (1.f - (float(overhang_with_fan_speed.percent) / 100.f));
-        float fan_speed = float(overhang_with_fan_speed.fan_speed.get_at(extruder_id));
-        fan_speed_sections[distance] = fan_speed;
-    }
-
+    for (auto point = points.rbegin(); point != points.rend(); ++point)
+        fan_speed_sections[overhang_point_distance(attributes.width, point->overhang_percent)] = float(
+            point->fan_speed);
     return fan_speed_sections;
 }
 
 OverhangSpeeds calculate_overhang_speed(const ExtrusionAttributes &attributes, const FullPrintConfig &config,
-                                        const size_t extruder_id, const float external_perimeter_reference_speed,
+                                        const size_t extruder_id, const float reference_speed,
                                         const float default_speed, const std::optional<float> &current_fan_speed)
 {
     assert(attributes.overhang_attributes.has_value());
 
-    // Print speed: a distance on a configured overhang band, or past either end of the bands, gets
-    // that band's speed exactly. A distance between two bands is interpolated linearly and rounded to
-    // a coarse grid so consecutive segments on a gentle gradient collapse to one speed (fewer F
-    // changes, smaller G-code); the rounded speed is kept within the two bands' speeds and stays
-    // within half a grid step of the true curve. Use the result as is, do not apply further
-    // arithmetic. Fan speed stays snapped to discrete bands to avoid emitting a new M106 on every
-    // segment.
-    static constexpr float OVERHANG_SPEED_QUANTUM = 2.f; // mm/s; quality vs G-code-size knob, safe range 1-5
-    auto interpolate_speed = [](const std::map<float, float> &values, float distance)
-    {
-        assert(!values.empty()); // always holds: the 100% (fully-supported) anchor is never dropped
-        auto upper = values.lower_bound(distance);
-        if (upper == values.end())
-        {
-            return values.rbegin()->second; // beyond full overhang: the most-overhang band's speed
-        }
-        if (upper == values.begin() || upper->first == distance)
-        {
-            return upper->second; // fully supported, or exactly on a band: that band's speed
-        }
-        auto lower = std::prev(upper);
-        const float span = upper->first - lower->first;
-        const float t = (span > 0.f) ? (distance - lower->first) / span : 1.f;
-        const float speed = (1.f - t) * lower->second + t * upper->second;
-        const float slower = std::min(lower->second, upper->second);
-        const float faster = std::max(lower->second, upper->second);
-        const float rounded = std::round(speed / OVERHANG_SPEED_QUANTUM) * OVERHANG_SPEED_QUANTUM;
-        const float bounded = std::clamp(rounded, slower, faster);
-        // Never round a positive speed down to 0 (that would emit an F0 move): keep the unrounded speed.
-        return (speed > 0.f && bounded <= 0.f) ? speed : bounded;
-    };
+    // Print speed and fan speed are both read from their distance tables by interpolate_speed(): the
+    // speed on the 2 mm/s grid, the fan on the OVERHANG_FAN_QUANTUM grid. Between two bands the fan is
+    // interpolated, never snapped to a band. Use the results as they are, do not apply further
+    // arithmetic.
+    const float start_distance = attributes.overhang_attributes->start_distance_from_prev_layer;
+    const float end_distance = attributes.overhang_attributes->end_distance_from_prev_layer;
 
-    auto snap_to_nearest_speed = [](const std::map<float, float> &values, float distance)
-    {
-        auto upper_dist = values.lower_bound(distance);
-        if (upper_dist == values.end())
-        {
-            return values.rbegin()->second;
-        }
-        else if (upper_dist == values.begin())
-        {
-            return upper_dist->second;
-        }
-
-        auto lower_dist = std::prev(upper_dist);
-        float midpoint = (lower_dist->first + upper_dist->first) * 0.5f;
-        return (distance < midpoint) ? lower_dist->second : upper_dist->second;
-    };
-
-    const std::map<float, float> speed_sections = calc_print_speed_sections(attributes, config,
-                                                                            external_perimeter_reference_speed,
+    const std::map<float, float> speed_sections = calc_print_speed_sections(attributes, config, reference_speed,
                                                                             default_speed);
     const std::map<float, float> fan_speed_sections = calc_fan_speed_sections(attributes, config, extruder_id);
 
-    const float extrusion_speed =
-        std::min(interpolate_speed(speed_sections, attributes.overhang_attributes->start_distance_from_prev_layer),
-                 interpolate_speed(speed_sections, attributes.overhang_attributes->end_distance_from_prev_layer));
-    const float curled_base_speed = interpolate_speed(speed_sections,
-                                                      attributes.width *
-                                                          attributes.overhang_attributes->proximity_to_curled_lines);
+    const float extrusion_speed = std::min(interpolate_print_speed(speed_sections, start_distance),
+                                           interpolate_print_speed(speed_sections, end_distance));
+    const float curled_base_speed = interpolate_print_speed(
+        speed_sections, attributes.width * attributes.overhang_attributes->proximity_to_curled_lines);
 
-    const float fan_speed = std::min(
-        snap_to_nearest_speed(fan_speed_sections, attributes.overhang_attributes->start_distance_from_prev_layer),
-        snap_to_nearest_speed(fan_speed_sections, attributes.overhang_attributes->end_distance_from_prev_layer));
+    // The fan is the request at the more overhanging end: the splitter seeds each piece at its most
+    // overhanging point, so the end with the larger distance past the previous layer decides
+    const float deciding_distance = std::max(start_distance, end_distance);
+    const float fan_speed = interpolate_fan(fan_speed_sections, deciding_distance);
 
     OverhangSpeeds overhang_speeds = {std::min(curled_base_speed, extrusion_speed), fan_speed};
     if (!config.enable_dynamic_overhang_speeds)
@@ -386,14 +356,94 @@ OverhangSpeeds calculate_overhang_speed(const ExtrusionAttributes &attributes, c
     {
         overhang_speeds.fan_speed = -1;
     }
-    else if (current_fan_speed.has_value() && (fan_speed < *current_fan_speed) &&
-             (*current_fan_speed - fan_speed) <= MIN_FAN_SPEED_NEGATIVE_CHANGE_TO_EMIT)
+    else
     {
-        // Always allow the fan speed to be increased without any hysteresis, but the speed will be decreased only when it exceeds a limit for minimum change.
-        overhang_speeds.fan_speed = *current_fan_speed;
+        // The deciding end lies between two bands of the fan curve
+        if (key_between_bands(fan_speed_sections, deciding_distance))
+            DBG_COUNT("OVERHANG_FAN_INTERPOLATED");
+        // The more overhanging end requests more fan than the other end
+        if (fan_speed > interpolate_fan(fan_speed_sections, std::min(start_distance, end_distance)))
+            DBG_COUNT("OVERHANG_FAN_END_DIFFERS");
+
+        if (current_fan_speed.has_value() && (fan_speed < *current_fan_speed) &&
+            (*current_fan_speed - fan_speed) <= MIN_FAN_SPEED_NEGATIVE_CHANGE_TO_EMIT)
+        {
+            // An increase is always emitted; a decrease only when it exceeds the minimum change.
+            overhang_speeds.fan_speed = *current_fan_speed;
+        }
     }
 
     return overhang_speeds;
+}
+
+std::vector<OverhangCurvePoint> overhang_speed_curve(const FullPrintConfig &config, bool external,
+                                                     float reference_speed, float anchor_speed)
+{
+    const float speed_base = reference_speed > 0 ? reference_speed : anchor_speed;
+
+    // An external wall (the serpentine included) follows the external bands, an inner wall the inner
+    // bands; listed from a quarter to full overhang
+    std::array<ConfigOptionFloatOrPercent, 4> bands{
+        external ? config.external_overhang_speed_3 : config.overhang_speed_3,
+        external ? config.external_overhang_speed_2 : config.overhang_speed_2,
+        external ? config.external_overhang_speed_1 : config.overhang_speed_1,
+        external ? config.external_overhang_speed_0 : config.overhang_speed_0};
+
+    // Every band of the wall's set left at 0: treat the set as unconfigured and fall back to the
+    // default bands (percent of the reference speed) instead of applying no slowdown at all. The
+    // values are the bands' defaults.
+    if (std::all_of(bands.begin(), bands.end(), [speed_base](const ConfigOptionFloatOrPercent &band)
+                    { return band.get_abs_value(speed_base) < EPSILON; }))
+    {
+        bands = {ConfigOptionFloatOrPercent{85, true}, ConfigOptionFloatOrPercent{70, true},
+                 ConfigOptionFloatOrPercent{55, true}, ConfigOptionFloatOrPercent{40, true}};
+    }
+
+    // The fully supported anchor is always kept so the table is never empty
+    std::vector<OverhangCurvePoint> points;
+    points.reserve(5);
+    points.push_back({0, (anchor_speed < EPSILON) ? speed_base : anchor_speed, false});
+    for (size_t i = 0; i < bands.size(); ++i)
+    {
+        const float speed = float(bands[i].get_abs_value(speed_base));
+        // Drop an individual zero band so interpolation bridges from the configured neighbours rather
+        // than substituting the base speed (which would make worse overhangs print faster).
+        points.push_back({int(25 * (i + 1)), speed, speed < EPSILON});
+    }
+    for (OverhangCurvePoint &point : points)
+    {
+        if (point.dropped)
+            point.speed = interpolate_overhang_speed(points, float(point.overhang_percent));
+    }
+    return points;
+}
+
+float interpolate_overhang_speed(const std::vector<OverhangCurvePoint> &points, float overhang_percent)
+{
+    std::map<float, float> kept;
+    for (const OverhangCurvePoint &point : points)
+    {
+        if (!point.dropped)
+            kept[float(point.overhang_percent)] = point.speed;
+    }
+    return kept.empty() ? 0.f : interpolate_print_speed(kept, overhang_percent);
+}
+
+float interpolate_overhang_fan(const std::vector<OverhangFanPoint> &points, float overhang_percent)
+{
+    std::map<float, float> table;
+    for (const OverhangFanPoint &point : points)
+        table[float(point.overhang_percent)] = float(point.fan_speed);
+    return table.empty() ? 0.f : interpolate_fan(table, overhang_percent);
+}
+
+std::vector<OverhangFanPoint> overhang_fan_curve(const FullPrintConfig &config, size_t extruder_id)
+{
+    return {{0, 0},
+            {25, config.overhang_fan_speed_3.get_at(extruder_id)},
+            {50, config.overhang_fan_speed_2.get_at(extruder_id)},
+            {75, config.overhang_fan_speed_1.get_at(extruder_id)},
+            {100, config.overhang_fan_speed_0.get_at(extruder_id)}};
 }
 
 } // namespace Luminary::ExtrusionProcessor

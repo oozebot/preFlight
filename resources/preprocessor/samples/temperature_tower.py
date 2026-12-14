@@ -1,3 +1,7 @@
+#/|/ Copyright (c) preFlight 2025+ oozeBot, LLC
+#/|/
+#/|/ Released under AGPLv3 or higher
+#/|/
 """Generate a temperature tower from a single-temp sliced model.
 
 Sample script - set TEMPS to the range you want to test.

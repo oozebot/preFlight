@@ -19,6 +19,8 @@ extern size_t get_utf8_sequence_length(const char *seq, size_t size);
 
 std::string string_printf(const char *format, ...);
 
+// Escapes the five XML characters. With is_marked the text is markup: "<" and ">" are kept, and so is an "&" that
+// starts one of XML's five named entities or a well-formed character reference (&#60; or &#x3C;).
 extern std::string xml_escape(std::string text, bool is_marked = false);
 extern std::string xml_escape_double_quotes_attribute_value(std::string text);
 

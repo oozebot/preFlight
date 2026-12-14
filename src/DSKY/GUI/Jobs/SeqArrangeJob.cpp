@@ -63,18 +63,19 @@ void SeqArrangeJob::finalize(bool canceled, std::exception_ptr &eptr)
         }
         catch (const ExceptionCannotApplySeqArrange &)
         {
-            ErrorDialog dlg(wxGetApp().plater(),
-                            _L("The result of the single-bed arrange would scatter "
-                               "instances of a single object between several beds, possibly affecting order of printing "
-                               "of the non-selected beds. Consider using global arrange across all beds."),
-                            false);
+            ErrorDialog dlg(
+                wxGetApp().plater(),
+                _L("The result of the single-plate arrange would scatter "
+                   "instances of a single object between several plates, possibly affecting order of printing "
+                   "of the non-selected plates. Consider using global arrange across all plates."),
+                false);
             dlg.ShowModal();
             error = true;
             eptr = nullptr; // The exception is handled.
         }
         catch (const Sequential::ObjectTooLargeException &)
         {
-            ErrorDialog dlg(wxGetApp().plater(), _L("One of the objects is too large to fit the bed."), false);
+            ErrorDialog dlg(wxGetApp().plater(), _L("One of the objects is too large to fit the build plate."), false);
             dlg.ShowModal();
             error = true;
             eptr = nullptr; // The exception is handled.

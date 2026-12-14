@@ -1,3 +1,7 @@
+#/|/ Copyright (c) preFlight 2025+ oozeBot, LLC
+#/|/
+#/|/ Released under AGPLv3 or higher
+#/|/
 """Optimize feedrates based on motion analysis and annotate moves.
 
 Sample script - uses physics-based calculations so no tuning is needed,
@@ -19,12 +23,14 @@ Benefits:
 """
 
 import math
+import re
 import preFlight
 from preFlight import MoveType
 
 
 def process(gcode: preFlight.GCode):
-    if tuple(int(x) for x in preFlight.version.split(".")) < (0, 9, 13):
+    # A pre-release version carries a suffix ("1.5.0-beta1"); compare the numeric part
+    if tuple(int(x) for x in re.sub(r'[^0-9.].*', '', preFlight.version).split(".")) < (0, 9, 13):
         print(f"[motion_optimizer] Requires preFlight 0.9.13+ (running {preFlight.version})")
         return
 

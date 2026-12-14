@@ -16,6 +16,8 @@
 #include "luminary/geometry/primitives/Line.hpp"
 #include "luminary/geometry/contours/Polygon.hpp"
 #include "luminary/geometry/contours/Polyline.hpp"
+#include "luminary/core/diagnostics/DebugCounters.hpp"
+#include "luminary/toolpath/flow/Flow.hpp"
 
 namespace Luminary
 {
@@ -319,9 +321,56 @@ BoundingBox get_extents(const ExtrusionLine &extrusion_line)
 
 namespace Luminary
 {
-void extrusion_paths_append(ExtrusionPaths &dst, const ClipperZUtils::ZPaths &extrusion_paths, const ExtrusionRole role,
-                            const Flow &flow, const uint32_t perimeter_index)
+namespace
 {
+// A line this close to the flow's spacing is that flow's own wall (mm; line values are whole
+// nanometres, so this takes in 2 nm and leaves out 3).
+constexpr float nominal_spacing_snap = 2.5e-6f;
+
+// A width as the G-code prints it, in microns.
+long label_microns(const float width)
+{
+    return std::lround(double(width) * 1000.);
+}
+
+// An Arachne line carries the spacing its bead covers. Each path built from it takes the width
+// that fills that spacing at the flow's height; a line at the flow's own spacing takes the flow
+// itself. A path that prints as the minimum bead width was widened to that width by the generator
+// and keeps the bead it was built with. A bridging flow keeps its own bead.
+void set_bead_from_spacing(ExtrusionPaths &paths, const size_t first, const ExtrusionRole role, const Flow &flow,
+                           const coord_t min_bead_width)
+{
+    if (first >= paths.size())
+        return;
+    if (role.is_bridge() && flow.bridge())
+        return;
+    const float nominal_spacing = unscale<float>(flow.scaled_spacing());
+    const double nominal = flow.mm3_per_mm();
+    const float edge = flow.height() * float(1. - 0.25 * PI);
+    const long min_bead_label = label_microns(unscale<float>(min_bead_width));
+    for (size_t i = first; i < paths.size(); ++i)
+    {
+        ExtrusionAttributes &attributes = paths[i].attributes();
+        const bool at_nominal = std::abs(attributes.width - nominal_spacing) <= nominal_spacing_snap;
+        if (!at_nominal && label_microns(attributes.width) == min_bead_label)
+        {
+            DBG_COUNT("ARACHNE_MIN_BEAD_KEPT");
+            continue;
+        }
+        const Flow bead = at_nominal ? flow : flow.with_width(attributes.width + edge);
+        attributes.mm3_per_mm = bead.mm3_per_mm();
+        attributes.width = bead.width();
+        if (!role.has(ExtrusionRoleModifier::Interlocking) && !role.is_bridge() && nominal > 0.)
+            attributes.flow_ratio = float(std::max(1., bead.mm3_per_mm() / nominal));
+        DBG_COUNT("ARACHNE_SPACING_TO_WIDTH");
+    }
+}
+} // namespace
+
+void extrusion_paths_append(ExtrusionPaths &dst, const ClipperZUtils::ZPaths &extrusion_paths, const ExtrusionRole role,
+                            const Flow &flow, const uint32_t perimeter_index, const coord_t min_bead_width)
+{
+    const size_t first = dst.size();
     for (const ClipperZUtils::ZPath &extrusion_path : extrusion_paths)
     {
         ThickPolyline thick_polyline = Arachne::to_thick_polyline(extrusion_path);
@@ -330,16 +379,20 @@ void extrusion_paths_append(ExtrusionPaths &dst, const ClipperZUtils::ZPaths &ex
                                                                                float(SCALED_EPSILON), perimeter_index)
                                   .paths);
     }
+    // Once, after the loop: a second pass over a converted path would widen it again.
+    set_bead_from_spacing(dst, first, role, flow, min_bead_width);
 }
 
 void extrusion_paths_append(ExtrusionPaths &dst, const Arachne::ExtrusionLine &extrusion, const ExtrusionRole role,
-                            const Flow &flow, const uint32_t perimeter_index)
+                            const Flow &flow, const uint32_t perimeter_index, const coord_t min_bead_width)
 {
+    const size_t first = dst.size();
     ThickPolyline thick_polyline = Arachne::to_thick_polyline(extrusion);
     ExtrusionMultiPath multi_path = PerimeterGenerator::thick_polyline_to_multi_path(thick_polyline, role, flow,
                                                                                      scaled<float>(0.05),
                                                                                      float(SCALED_EPSILON),
                                                                                      perimeter_index);
     Luminary::append(dst, multi_path.paths);
+    set_bead_from_spacing(dst, first, role, flow, min_bead_width);
 }
 } // namespace Luminary

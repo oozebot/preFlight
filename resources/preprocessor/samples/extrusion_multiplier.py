@@ -1,3 +1,7 @@
+#/|/ Copyright (c) preFlight 2025+ oozeBot, LLC
+#/|/
+#/|/ Released under AGPLv3 or higher
+#/|/
 """Per-feature extrusion multiplier - adjust flow ratio by feature type.
 
 Sample script - tune the multiplier values for your filament. The

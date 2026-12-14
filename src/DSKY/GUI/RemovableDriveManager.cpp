@@ -5,6 +5,7 @@
 ///|/
 #include "RemovableDriveManager.hpp"
 #include "format.hpp"
+#include "luminary/platform/concurrency/Thread.hpp"
 #include "luminary/platform/host/Platform.hpp"
 #include <luminary/core/Prelude.hpp>
 
@@ -379,7 +380,8 @@ void RemovableDriveManager::eject_drive()
     std::string correct_path(m_last_save_path);
 #if __APPLE__
     // On Apple, run the eject asynchronously on a worker thread.
-    m_eject_thread = new boost::thread(
+    m_eject_thread = new boost::thread(create_thread(
+        "pf_eject",
         [this, correct_path, drive_data]()
 #endif
         {
@@ -462,7 +464,7 @@ void RemovableDriveManager::eject_drive()
             }
         }
 #if __APPLE__
-    );
+        ));
 #endif // __APPLE__
 }
 
@@ -518,7 +520,7 @@ void RemovableDriveManager::init(wxEvtHandler *callback_evt_handler)
     this->update();
 #else  // REMOVABLE_DRIVE_MANAGER_OS_CALLBACKS
     // Don't call update() manually, as the UI triggered APIs call this->update() anyways.
-    m_thread = boost::thread((boost::bind(&RemovableDriveManager::thread_proc, this)));
+    m_thread = create_thread("pf_drives", [this]() { thread_proc(); });
 #endif // REMOVABLE_DRIVE_MANAGER_OS_CALLBACKS
 }
 

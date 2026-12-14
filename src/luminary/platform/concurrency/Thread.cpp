@@ -52,6 +52,8 @@ static_assert(false, "TBB_VERSION_MAJOR not defined");
 
 #include "Thread.hpp"
 #include "LocalesUtils.hpp"
+// Named threads are registered with the crash report.
+#include "luminary/platform/crash/CrashReport.hpp"
 
 namespace Luminary
 {
@@ -155,8 +157,16 @@ bool set_thread_name(boost::thread &thread, const char *thread_name)
     return WindowsSetThreadName(static_cast<HANDLE>(thread.native_handle()), thread_name);
 }
 
+// Set once the calling thread has been named, so the TBB observer does not rename it.
+static thread_local bool t_crash_thread_named = false;
+
 bool set_current_thread_name(const char *thread_name)
 {
+    // The crash report shows the thread under this name, and the guarantee leaves the capture room
+    // after a stack overflow.
+    crash::set_thread_name(thread_name);
+    crash::set_stack_guarantee();
+    t_crash_thread_named = true;
     return WindowsSetThreadName(::GetCurrentThread(), thread_name);
 }
 
@@ -189,8 +199,20 @@ bool set_thread_name(boost::thread &thread, const char *thread_name)
     return false;
 }
 
+#if defined(PREFLIGHT_CRASH_REPORT)
+// Set once the calling thread has been named, so the TBB observer does not rename it.
+static thread_local bool t_crash_thread_named = false;
+#endif
+
 bool set_current_thread_name(const char *thread_name)
 {
+#if defined(PREFLIGHT_CRASH_REPORT)
+    // The crash report shows the thread under this name, and the guarantee leaves the capture room
+    // after a stack overflow.
+    crash::set_thread_name(thread_name);
+    crash::set_stack_guarantee();
+    t_crash_thread_named = true;
+#endif
     pthread_setname_np(thread_name);
     return true;
 }
@@ -218,8 +240,20 @@ bool set_thread_name(boost::thread &thread, const char *thread_name)
     return true;
 }
 
+#if defined(PREFLIGHT_CRASH_REPORT)
+// Set once the calling thread has been named, so the TBB observer does not rename it.
+static thread_local bool t_crash_thread_named = false;
+#endif
+
 bool set_current_thread_name(const char *thread_name)
 {
+#if defined(PREFLIGHT_CRASH_REPORT)
+    // The crash report shows the thread under this name, and the guarantee leaves the capture room
+    // after a stack overflow.
+    crash::set_thread_name(thread_name);
+    crash::set_stack_guarantee();
+    t_crash_thread_named = true;
+#endif
     pthread_setname_np(pthread_self(), thread_name);
     return true;
 }
@@ -368,6 +402,27 @@ void set_current_thread_qos()
 #endif // __APPLE__
 }
 
+void register_tbb_worker_thread()
+{
+#if defined(PREFLIGHT_CRASH_REPORT)
+    if (!t_crash_thread_named)
+    {
+        crash::set_thread_name("pf_tbb");
+        crash::set_stack_guarantee();
+        t_crash_thread_named = true;
+    }
+#endif
+}
+
+void register_main_thread_pool()
+{
+    // Observes the main thread's arena only, and once. The observer is never destroyed, like the thread cap
+    if (!is_main_thread_active())
+        return;
+    static TBBWorkerRegistrar *registrar = new TBBWorkerRegistrar();
+    (void) registrar;
+}
+
 void ThreadData::tbb_worker_thread_set_c_locales()
 {
     //    static std::atomic<int> cnt = 0;
@@ -378,6 +433,8 @@ void ThreadData::tbb_worker_thread_set_c_locales()
         set_c_locales();
         // OSX specific: Elevate QOS on Apple Silicon.
         set_current_thread_qos();
+        // A worker created after the naming barrier is registered with the crash report here
+        register_tbb_worker_thread();
         m_tbb_worker_thread_c_locales_set = true;
     }
 }

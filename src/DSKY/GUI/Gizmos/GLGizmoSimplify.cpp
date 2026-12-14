@@ -17,6 +17,7 @@
 #include "luminary/presets/app_config/AppConfig.hpp"
 #include "luminary/model/scene/Model.hpp"
 #include "luminary/gizmo/simplify/QuadricEdgeCollapse.hpp"
+#include "luminary/platform/concurrency/Thread.hpp"
 
 #include <glad/gl.h>
 
@@ -373,7 +374,8 @@ void GLGizmoSimplify::on_render_input_window(float x, float y, float bottom_limi
 
     ImGui::NewLine();
     ImGui::SameLine(m_gui_cfg->bottom_left_width);
-    ImGui::Text(_u8L("%d triangles").c_str(), m_configuration.wanted_count);
+    // Format the translation first, so ImGui reads no directive from the translated text
+    ImGui::Text("%s", DSKY::format(_u8L("%d triangles"), m_configuration.wanted_count).c_str());
     m_imgui->disabled_end(); // use_count
 
     ImGui::Checkbox(_u8L("Show wireframe").c_str(), &m_show_wireframe);
@@ -503,7 +505,7 @@ void GLGizmoSimplify::process()
 
     // Create a copy of current meshes to pass to the worker thread.
     // Using unique_ptr instead of pass-by-value to avoid an extra
-    // copy (which would happen when passing to std::thread).
+    // copy when the meshes move into the thread.
     const Selection &selection = m_parent.get_selection();
     State::Data its;
     for (const auto &id : m_volume_ids)
@@ -512,67 +514,71 @@ void GLGizmoSimplify::process()
         its[id] = std::make_unique<indexed_triangle_set>(volume->mesh().its); // copy
     }
 
-    m_worker = std::thread(
-        [this](State::Data its)
-        {
-            // Checks that the UI thread did not request cancellation, throws if so.
-            std::function<void(void)> throw_on_cancel = [this]()
-            {
-                std::lock_guard lk(m_state_mutex);
-                if (m_state.status == State::cancelling)
-                    throw SimplifyCanceledException();
-            };
+    m_worker = Luminary::start_thread("pf_simplify",
+                                      [this, its = std::move(its)]() mutable
+                                      {
+                                          // The simplification runs its parallel loops outside a slice, so their
+                                          // TBB workers are registered as well
+                                          Luminary::TBBWorkerRegistrar pool_workers;
 
-            // Called by worker thread, updates progress bar.
-            // Using CallAfter so the rerequest function is run in UI thread.
-            std::function<void(int)> statusfn = [this](int percent)
-            {
-                std::lock_guard lk(m_state_mutex);
-                m_state.progress = percent;
-                call_after_if_active([this]() { request_rerender(); }, m_parent);
-            };
+                                          // Checks that the UI thread did not request cancellation, throws if so.
+                                          std::function<void(void)> throw_on_cancel = [this]()
+                                          {
+                                              std::lock_guard lk(m_state_mutex);
+                                              if (m_state.status == State::cancelling)
+                                                  throw SimplifyCanceledException();
+                                          };
 
-            // Initialize.
-            uint32_t triangle_count = 0;
-            float max_error = std::numeric_limits<float>::max();
-            {
-                std::lock_guard lk(m_state_mutex);
-                if (m_state.config.use_count)
-                    triangle_count = m_state.config.wanted_count;
-                if (!m_state.config.use_count)
-                    max_error = m_state.config.max_error;
-                m_state.progress = 0;
-                m_state.result.clear();
-                m_state.status = State::Status::running;
-            }
+                                          // Called by worker thread, updates progress bar.
+                                          // Using CallAfter so the rerequest function is run in UI thread.
+                                          std::function<void(int)> statusfn = [this](int percent)
+                                          {
+                                              std::lock_guard lk(m_state_mutex);
+                                              m_state.progress = percent;
+                                              call_after_if_active([this]() { request_rerender(); }, m_parent);
+                                          };
 
-            // Start the actual calculation.
-            try
-            {
-                for (const auto &it : its)
-                {
-                    float me = max_error;
-                    its_quadric_edge_collapse(*it.second, triangle_count, &me, throw_on_cancel, statusfn);
-                }
-            }
-            catch (SimplifyCanceledException &)
-            {
-                std::lock_guard lk(m_state_mutex);
-                m_state.status = State::idle;
-            }
+                                          // Initialize.
+                                          uint32_t triangle_count = 0;
+                                          float max_error = std::numeric_limits<float>::max();
+                                          {
+                                              std::lock_guard lk(m_state_mutex);
+                                              if (m_state.config.use_count)
+                                                  triangle_count = m_state.config.wanted_count;
+                                              if (!m_state.config.use_count)
+                                                  max_error = m_state.config.max_error;
+                                              m_state.progress = 0;
+                                              m_state.result.clear();
+                                              m_state.status = State::Status::running;
+                                          }
 
-            std::lock_guard lk(m_state_mutex);
-            if (m_state.status == State::Status::running)
-            {
-                // We were not cancelled, the result is valid.
-                m_state.status = State::Status::idle;
-                m_state.result = std::move(its);
-            }
+                                          // Start the actual calculation.
+                                          try
+                                          {
+                                              for (const auto &it : its)
+                                              {
+                                                  float me = max_error;
+                                                  its_quadric_edge_collapse(*it.second, triangle_count, &me,
+                                                                            throw_on_cancel, statusfn);
+                                              }
+                                          }
+                                          catch (SimplifyCanceledException &)
+                                          {
+                                              std::lock_guard lk(m_state_mutex);
+                                              m_state.status = State::idle;
+                                          }
 
-            // Update UI. Use CallAfter so the function is run on UI thread.
-            call_after_if_active([this]() { worker_finished(); }, m_parent);
-        },
-        std::move(its));
+                                          std::lock_guard lk(m_state_mutex);
+                                          if (m_state.status == State::Status::running)
+                                          {
+                                              // We were not cancelled, the result is valid.
+                                              m_state.status = State::Status::idle;
+                                              m_state.result = std::move(its);
+                                          }
+
+                                          // Update UI. Use CallAfter so the function is run on UI thread.
+                                          call_after_if_active([this]() { worker_finished(); }, m_parent);
+                                      });
 }
 
 void GLGizmoSimplify::apply_simplify()

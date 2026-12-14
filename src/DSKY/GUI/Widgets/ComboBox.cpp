@@ -34,11 +34,13 @@ ComboBox::ComboBox(wxWindow *parent, wxWindowID id, const wxString &value, const
                       style | wxTE_PROCESS_ENTER);
     drop.Create(this, style);
 
-    SetFont(DSKY::wxGetApp().normal_font());
     m_readonly = (style & wxCB_READONLY) != 0;
     if (style & wxCB_READONLY)
         GetTextCtrl()->Hide();
-    else
+    // After the hide, so a read-only combo's own window font is set (its text is drawn with it)
+    // instead of the one inherited from a bold group box
+    SetFont(DSKY::wxGetApp().normal_font());
+    if (!(style & wxCB_READONLY))
         GetTextCtrl()->Bind(wxEVT_KEY_DOWN, &ComboBox::keyDown, this);
 
     SetBorderColor(TextInput::GetBorderColor());
@@ -99,8 +101,19 @@ void ComboBox::SetSelection(int n)
 {
     drop.SetSelection(n);
     SetLabel(drop.GetValue());
-    if (drop.selection >= 0)
+    if (!fixed_icon && drop.selection >= 0)
         SetIcon(icons[drop.selection]);
+}
+
+void ComboBox::SetFixedIcon(const wxBitmapBundle &bundle)
+{
+    fixed_icon = true;
+    TextInput::SetIcon(bundle);
+}
+
+void ComboBox::SetKeyboardSelection(bool enable)
+{
+    keyboard_selection = enable;
 }
 
 void ComboBox::Rescale()
@@ -143,7 +156,7 @@ void ComboBox::SetValue(const wxString &value)
 {
     drop.SetValue(value);
     SetLabel(value);
-    if (drop.selection >= 0)
+    if (!fixed_icon && drop.selection >= 0)
         SetIcon(icons[drop.selection]);
 }
 
@@ -407,6 +420,13 @@ void ComboBox::mouseWheelMoved(wxMouseEvent &event)
 void ComboBox::keyDown(wxKeyEvent &event)
 {
     int key_code = event.GetKeyCode();
+    // Without keyboard selection the arrow keys leave the selection alone and pass on, so a parent may scroll
+    if (!keyboard_selection &&
+        (key_code == WXK_UP || key_code == WXK_DOWN || key_code == WXK_LEFT || key_code == WXK_RIGHT))
+    {
+        event.Skip();
+        return;
+    }
     switch (key_code)
     {
     case WXK_RETURN:
@@ -473,7 +493,8 @@ void ComboBox::keyDown(wxKeyEvent &event)
         break;
     default:
     {
-        if (drop.IsShown() && HasFlag(wxCB_READONLY))
+        // Type-ahead selects the first item starting with the typed character, unless keyboard selection is off
+        if (keyboard_selection && drop.IsShown() && HasFlag(wxCB_READONLY))
         {
             for (size_t n = 0; n < texts.size(); n++)
             {

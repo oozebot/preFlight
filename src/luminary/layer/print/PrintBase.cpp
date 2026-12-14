@@ -10,6 +10,7 @@
 #include <boost/lexical_cast.hpp>
 
 #include "luminary/core/I18N.hpp"
+#include "luminary/core/diagnostics/DebugCounters.hpp"
 
 namespace Luminary
 {
@@ -73,6 +74,22 @@ std::string PrintBase::output_filename(const std::string &format, const std::str
     if (config_override != nullptr)
         cfg = *config_override;
     cfg.set_key_value("version", new ConfigOptionString(std::string(PREFLIGHT_VERSION)));
+    // As in custom G-code, z_offset is the whole offset applied to the print: the printer's plus the installed
+    // build plate's
+    auto parser_float = [this](const char *key) -> const ConfigOptionFloat *
+    {
+        const PlaceholderParser &parser = this->placeholder_parser();
+        if (const auto *value = parser.config().option<ConfigOptionFloat>(key))
+            return value;
+        return parser.external_config() != nullptr ? parser.external_config()->option<ConfigOptionFloat>(key) : nullptr;
+    };
+    const ConfigOptionFloat *printer_z = parser_float("z_offset");
+    const ConfigOptionFloat *plate_z = parser_float("bed_type_z_offset");
+    if (printer_z != nullptr && plate_z != nullptr && !cfg.has("z_offset"))
+        cfg.set_key_value("z_offset", new ConfigOptionFloat(printer_z->value + plate_z->value));
+    else if (!cfg.has("z_offset"))
+        // The file name then reads the printer's own z_offset, without the plate's
+        DBG_COUNT("FILENAME_Z_OFFSET_UNRESOLVED");
     PlaceholderParser::update_timestamp(cfg);
     this->update_object_placeholders(cfg, default_ext);
     if (!filename_base.empty())
@@ -90,8 +107,8 @@ std::string PrintBase::output_filename(const std::string &format, const std::str
     }
     catch (std::runtime_error &err)
     {
-        throw Luminary::PlaceholderParserError(_u8L("Failed processing of the output_filename_format template.") +
-                                               "\n" + err.what());
+        throw Luminary::PlaceholderParserError(_u8L("Output filename format could not be processed.") + "\n" +
+                                               err.what());
     }
 }
 

@@ -114,6 +114,16 @@ void Camera::select_view(const std::string &direction)
         look_at(m_target + m_distance * Vec3d::UnitY(), m_target, Vec3d::UnitZ());
 }
 
+bool Camera::is_oriented_as(const std::string &direction) const
+{
+    // Turning a copy keeps each view's orientation written in one place, select_view
+    Camera named = *this;
+    named.select_view(direction);
+    const Eigen::Quaterniond current(m_view_matrix.linear());
+    const Eigen::Quaterniond wanted(named.m_view_matrix.linear());
+    return current.angularDistance(wanted) <= Geometry::deg2rad(0.5);
+}
+
 double Camera::get_near_left() const
 {
     switch (m_type)

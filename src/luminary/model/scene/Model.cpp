@@ -70,6 +70,8 @@ Model &Model::assign_copy(const Model &rhs)
     this->custom_gcode_per_print_z_vector = rhs.custom_gcode_per_print_z_vector;
     this->wipe_tower_vector = rhs.wipe_tower_vector;
     this->project_notes = rhs.project_notes;
+    // The calibration test travels with its objects, so a print's copy carries it
+    this->m_calibration = rhs.m_calibration;
 
     return *this;
 }
@@ -94,6 +96,8 @@ Model &Model::assign_copy(Model &&rhs)
     this->custom_gcode_per_print_z_vector = std::move(rhs.custom_gcode_per_print_z_vector);
     this->wipe_tower_vector = rhs.wipe_tower_vector;
     this->project_notes = std::move(rhs.project_notes);
+    // The calibration test travels with its objects
+    this->m_calibration = std::move(rhs.m_calibration);
 
     return *this;
 }

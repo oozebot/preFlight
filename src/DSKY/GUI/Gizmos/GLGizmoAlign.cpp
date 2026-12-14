@@ -464,7 +464,6 @@ void GLGizmoAlign::snap_align(int align_x, int align_y)
     if (m_source.object_idx < 0 || m_target.object_idx < 0)
         return;
 
-    Vec3d z_axis = m_target.normal.normalized();
     Vec3d x_axis, y_axis;
     build_plane_axes(m_target.normal, x_axis, y_axis);
 

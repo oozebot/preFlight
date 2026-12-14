@@ -10,11 +10,18 @@
 #include <luminary/arrange/packing/NFPArrangeItemTraits.hpp>
 #include <luminary/arrange/packing/Beds.hpp>
 #include <luminary/arrange/packing/DataStoreTraits.hpp>
+#include <luminary/core/diagnostics/DebugCounters.hpp>
 
 namespace Luminary
 {
 namespace arr2
 {
+
+// Every instantiation of find_initial_position counts here, so the counter has one registration site
+inline void count_irregular_bed_off_center()
+{
+    DBG_COUNT_LOAD("ARRANGE_IRREGULAR_BED_OFF_CENTER");
+}
 
 template<class Itm, class Bed, class Context>
 bool find_initial_position(Itm &itm, const Vec2crd &sink, const Bed &bed, const Context &packing_context)
@@ -50,6 +57,41 @@ bool find_initial_position(Itm &itm, const Vec2crd &sink, const Bed &bed, const 
                     break;
                 }
             }
+        }
+    }
+    else if constexpr (std::is_convertible_v<Bed, IrregularBed>)
+    {
+        // The packer tries positions only along the edge of the free area, so on an empty bed of any
+        // other outline the first item would land against the edge nearest the sink. Put it at the sink
+        // when its hull fits wholly inside the outline there.
+        if (all_items_range(packing_context).empty())
+        {
+            const ExPolygons &outline = static_cast<const IrregularBed &>(bed).poly;
+            auto rotations = allowed_rotations(itm);
+            set_rotation(itm, 0.);
+            auto chull = envelope_convex_hull(itm);
+
+            for (double rot : rotations)
+            {
+                auto placed = chull;
+                placed.rotate(rot);
+                Vec2crd d = sink - bounding_box(placed).center();
+                placed.translate(d);
+
+                if (diff_ex(placed, outline).empty())
+                {
+                    rotate(itm, rot);
+                    translate(itm, d);
+                    ret = true;
+                    break;
+                }
+            }
+
+            // The hull crosses the outline at the sink at every allowed rotation (a notch, or a sink
+            // outside the bed); the packer places the item. This also runs in the arranger's trial that
+            // packs each item alone on an empty bed, so it counts once per item there.
+            if (!ret)
+                count_irregular_bed_off_center();
         }
     }
 

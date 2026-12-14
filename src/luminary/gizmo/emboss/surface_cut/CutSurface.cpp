@@ -5,7 +5,8 @@
 ///|/
 // In CGAL 6.0:
 //   - add_property_map() returns std::pair<PropertyMap, bool> - use .first
-//   - property_map() returns std::optional<PropertyMap> - use * or .value()
+//   - property_map() returns std::optional<PropertyMap> by value - copy the map out of a named optional,
+//     never bind a reference to * of the call
 //   - AABB_traits renamed to AABB_traits_3
 #include "CutSurface.hpp"
 
@@ -1474,8 +1475,16 @@ priv::CutAOIs priv::cut_from_model(CutMesh &cgal_model, const ExPolygons &shapes
     // detect anomalities in visitor.
     bool is_valid = true;
     // map are created when convert shapes to cgal model
-    const EdgeShapeMap &edge_shape_map = *cgal_shape.property_map<EI, IntersectingElement>(edge_shape_map_name);
-    const FaceShapeMap &face_shape_map = *cgal_shape.property_map<FI, IntersectingElement>(face_shape_map_name);
+    // property_map returns its optional by value: hold the maps, not references into the temporaries
+    std::optional<EdgeShapeMap> edge_shape_map_opt = cgal_shape.property_map<EI, IntersectingElement>(
+        edge_shape_map_name);
+    std::optional<FaceShapeMap> face_shape_map_opt = cgal_shape.property_map<FI, IntersectingElement>(
+        face_shape_map_name);
+    assert(edge_shape_map_opt.has_value() && face_shape_map_opt.has_value());
+    if (!edge_shape_map_opt.has_value() || !face_shape_map_opt.has_value())
+        return {};
+    const EdgeShapeMap edge_shape_map = *edge_shape_map_opt;
+    const FaceShapeMap face_shape_map = *face_shape_map_opt;
     Visitor visitor{cgal_model, cgal_shape, edge_shape_map, face_shape_map, vert_shape_map, &is_valid};
 
     // a property map containing the constrained-or-not status of each edge
@@ -1644,8 +1653,16 @@ void priv::collect_surface_data(std::queue<FI> &process, std::vector<FI> &faces,
 
 void priv::create_reduce_map(ReductionMap &reduction_map, const CutMesh &mesh)
 {
-    const VertexShapeMap &vert_shape_map = *mesh.property_map<VI, const IntersectingElement *>(vert_shape_map_name);
-    const EdgeBoolMap &ecm = *mesh.property_map<EI, bool>(is_constrained_edge_name);
+    // property_map returns its optional by value: hold the maps, not references into the temporaries
+    std::optional<VertexShapeMap> vert_shape_map_opt = mesh.property_map<VI, const IntersectingElement *>(
+        vert_shape_map_name);
+    std::optional<EdgeBoolMap> ecm_opt = mesh.property_map<EI, bool>(is_constrained_edge_name);
+    // both are added by cut_from_model; without them no vertex is reduced
+    assert(vert_shape_map_opt.has_value() && ecm_opt.has_value());
+    if (!vert_shape_map_opt.has_value() || !ecm_opt.has_value())
+        return;
+    const VertexShapeMap vert_shape_map = *vert_shape_map_opt;
+    const EdgeBoolMap ecm = *ecm_opt;
 
     // check if vertex was made by edge_2 which is diagonal of quad
     auto is_reducible_vertex = [&vert_shape_map](VI reduction_from) -> bool
@@ -1834,11 +1851,17 @@ priv::VDistances priv::calc_distances(const SurfacePatches &patches, const CutMe
     for (const SurfacePatch &patch : patches)
     {
         // map is created during intersection by corefine visitor
-        const VertexShapeMap &vert_shape_map = *models[patch.model_id].property_map<VI, const IntersectingElement *>(
-            vert_shape_map_name);
+        std::optional<VertexShapeMap> vert_shape_map_opt =
+            models[patch.model_id].property_map<VI, const IntersectingElement *>(vert_shape_map_name);
         uint32_t patch_index = &patch - &patches.front();
         // map is created during patch creation / dividing
-        const CvtVI2VI &cvt = *patch.mesh.property_map<VI, VI>(patch_source_name);
+        std::optional<CvtVI2VI> cvt_opt = patch.mesh.property_map<VI, VI>(patch_source_name);
+        // property_map returns its optional by value: hold the maps, not references into the temporaries
+        assert(vert_shape_map_opt.has_value() && cvt_opt.has_value());
+        if (!vert_shape_map_opt.has_value() || !cvt_opt.has_value())
+            continue;
+        const VertexShapeMap vert_shape_map = *vert_shape_map_opt;
+        const CvtVI2VI cvt = *cvt_opt;
         // for each point on outline
         for (const Loop &loop : patch.loops)
             for (const VI &vi_patch : loop)
@@ -2454,7 +2477,6 @@ struct Source
     int sdim = 0;
 };
 using Sources = std::vector<Source>;
-const std::string vertex_source_map_name = "v:SourceIntersecting";
 using VertexSourceMap = CutMesh::Property_map<VI, Source>;
 
 /// <summary>
@@ -3067,7 +3089,13 @@ bool priv::is_patch_inside_of_model(const SurfacePatch &patch, const Tree &tree,
 uint32_t priv::get_shape_point_index(const CutAOI &cut, const CutMesh &model)
 {
     // map is created during intersection by corefine visitor
-    const VertexShapeMap &vert_shape_map = *model.property_map<VI, const IntersectingElement *>(vert_shape_map_name);
+    // property_map returns its optional by value: hold the map, not a reference into the temporary
+    std::optional<VertexShapeMap> vert_shape_map_opt = model.property_map<VI, const IntersectingElement *>(
+        vert_shape_map_name);
+    assert(vert_shape_map_opt.has_value());
+    if (!vert_shape_map_opt.has_value())
+        return 0;
+    const VertexShapeMap vert_shape_map = *vert_shape_map_opt;
     // for each half edge of outline
     for (HI hi : cut.second)
     {
@@ -3114,7 +3142,19 @@ void priv::divide_patch(size_t i, SurfacePatchesEx &patches)
     std::string patch_number_name = "f:patch_number";
     CutMesh::Property_map<FI, bool> is_processed = cm.add_property_map<FI, bool>(patch_number_name, false).first;
 
-    const CvtVI2VI &cvt_from = *patch.mesh.property_map<VI, VI>(patch_source_name);
+    // property_map returns its optional by value: hold the map, not a reference into the temporary
+    std::optional<CvtVI2VI> cvt_from_opt = patch.mesh.property_map<VI, VI>(patch_source_name);
+    // every patch is made by create_surface_patch, which adds this map
+    assert(cvt_from_opt.has_value());
+    if (!cvt_from_opt.has_value())
+    {
+        // keep the patch undivided
+        cm.remove_property_map(is_processed);
+        patch.bb = bounding_box(cm);
+        patch.is_whole_aoi = false;
+        return;
+    }
+    const CvtVI2VI cvt_from = *cvt_from_opt;
 
     std::vector<FI> fis;
     fis.reserve(cm.faces().size());
@@ -3321,7 +3361,13 @@ bool priv::is_over_whole_expoly(const SurfacePatch &patch, const ExPolygons &sha
 bool priv::is_over_whole_expoly(const CutAOI &cutAOI, const ExPolygon &shape, const CutMesh &mesh)
 {
     // NonInterupted contour is without other point and contain all from shape
-    const VertexShapeMap &vert_shape_map = *mesh.property_map<VI, const IntersectingElement *>(vert_shape_map_name);
+    // property_map returns its optional by value: hold the map, not a reference into the temporary
+    std::optional<VertexShapeMap> vert_shape_map_opt = mesh.property_map<VI, const IntersectingElement *>(
+        vert_shape_map_name);
+    assert(vert_shape_map_opt.has_value());
+    if (!vert_shape_map_opt.has_value())
+        return false;
+    const VertexShapeMap vert_shape_map = *vert_shape_map_opt;
     for (HI hi : cutAOI.second)
     {
         const IntersectingElement *ie_s = vert_shape_map[mesh.source(hi)];

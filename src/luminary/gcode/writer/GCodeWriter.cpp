@@ -22,6 +22,7 @@
 #include <cinttypes>
 
 #include "luminary/core/Prelude.hpp"
+#include "luminary/config/catalog/MachineLimits.hpp"
 
 #ifdef __APPLE__
 #include <boost/spirit/include/karma.hpp>
@@ -46,19 +47,21 @@ void GCodeWriter::apply_print_config(const PrintConfig &print_config)
     this->config.apply(print_config, true);
     m_extrusion_axis = get_extrusion_axis(this->config);
     m_single_extruder_multi_material = print_config.single_extruder_multi_material.value;
-    bool use_mach_limits = print_config.gcode_flavor.value == gcfMarlinLegacy ||
-                           print_config.gcode_flavor.value == gcfMarlinFirmware ||
-                           print_config.gcode_flavor.value == gcfRepRapFirmware ||
-                           print_config.gcode_flavor.value == gcfRapid;
+    // The limits are written to the G-code on a Marlin printer alone, and only there is an acceleration command
+    // lowered to them. A print command is lowered to Maximum acceleration when extruding. A travel command is lowered
+    // to Maximum acceleration for travel moves on Marlin 2, and to Maximum acceleration when extruding on Marlin
+    // (legacy), whose one command serves printing and travel and whose header writes that row.
+    const bool written = machine_limits_written(print_config.gcode_flavor.value,
+                                                print_config.machine_limits_usage.value);
     m_max_acceleration = static_cast<unsigned int>(
-        std::round((use_mach_limits && print_config.machine_limits_usage.value == MachineLimitsUsage::EmitToGCode)
-                       ? print_config.machine_max_acceleration_extruding.values.front()
-                       : 0));
-    m_max_travel_acceleration = static_cast<unsigned int>(
-        std::round((use_mach_limits && print_config.machine_limits_usage.value == MachineLimitsUsage::EmitToGCode &&
-                    supports_separate_travel_acceleration(print_config.gcode_flavor.value))
-                       ? print_config.machine_max_acceleration_travel.values.front()
-                       : 0));
+        std::round(written ? print_config.machine_max_acceleration_extruding.values.front() : 0));
+    if (!written)
+        m_max_travel_acceleration = 0;
+    else if (supports_separate_travel_acceleration(print_config.gcode_flavor.value))
+        m_max_travel_acceleration = static_cast<unsigned int>(
+            std::round(print_config.machine_max_acceleration_travel.values.front()));
+    else
+        m_max_travel_acceleration = m_max_acceleration;
 }
 
 void GCodeWriter::set_extruders(std::vector<unsigned int> extruder_ids)
@@ -163,6 +166,9 @@ std::string GCodeWriter::set_temperature(unsigned int temperature, bool wait, in
     if ((FLAVOR_IS(gcfTeacup) || FLAVOR_IS(gcfRepRapFirmware) || FLAVOR_IS(gcfRapid)) && wait)
         gcode << "M116 ; wait for temperature to be reached\n";
 
+    // Every command returned is noted, so that a schedule sweeping the nozzle temperature can write its value again
+    // after it
+    m_nozzle_temperature_noted = true;
     return gcode.str();
 }
 
@@ -211,17 +217,30 @@ std::string GCodeWriter::set_bed_temperature(unsigned int temperature, bool wait
     return gcode.str();
 }
 
+// static
+std::string GCodeWriter::pressure_advance_number(double pa)
+{
+    std::ostringstream number;
+    number << std::fixed << std::setprecision(4) << pa;
+    return number.str();
+}
+
 std::string GCodeWriter::set_pressure_advance(double pa, unsigned int extruder_id) const
 {
+    // The ;CAL set line of a calibration test's ridge carries the same number, and the check of its G-code expects it
+    const std::string number = pressure_advance_number(pa);
     std::ostringstream gcode;
-    gcode << std::fixed << std::setprecision(4);
     if (FLAVOR_IS(gcfRepRapFirmware) || FLAVOR_IS(gcfRapid))
-        gcode << "M572 D" << extruder_id << " S" << pa;
+        gcode << "M572 D" << extruder_id << " S" << number;
     else if (FLAVOR_IS(gcfKlipper))
-        gcode << "SET_PRESSURE_ADVANCE ADVANCE=" << pa;
+        gcode << "SET_PRESSURE_ADVANCE ADVANCE=" << number;
     else
-        gcode << "M900 K" << pa;
+        gcode << "M900 K" << number;
     gcode << " ; pressure advance\n";
+
+    // Every command returned is noted, so that a schedule sweeping the pressure advance can write its value again
+    // after it
+    m_pressure_advance_noted = true;
     return gcode.str();
 }
 
@@ -254,11 +273,21 @@ std::string GCodeWriter::set_acceleration_internal(Acceleration type, unsigned i
         acceleration = m_max_travel_acceleration;
 
     // Are we setting travel acceleration for a flavour that supports separate travel and print acc?
-    bool separate_travel = (type == Acceleration::Travel &&
-                            supports_separate_travel_acceleration(this->config.gcode_flavor));
+    const bool travel_command = supports_separate_travel_acceleration(this->config.gcode_flavor);
+    bool separate_travel = (type == Acceleration::Travel && travel_command);
+
+    // On a firmware with one command a travel's value stays in force for the extrusions after it, so the print may
+    // refuse every travel acceleration there
+    if (type == Acceleration::Travel && !travel_command && !m_allow_shared_travel_acceleration)
+        return {};
+    if (acceleration == 0)
+        return {};
+    // Every request above 0 decides whose value is in force, also one that writes nothing because its value already is
+    if (!travel_command)
+        m_travel_acceleration_in_force = type == Acceleration::Travel;
 
     auto &last_value = separate_travel ? m_last_travel_acceleration : m_last_acceleration;
-    if (acceleration == 0 || acceleration == last_value)
+    if (acceleration == last_value)
         return {};
 
     last_value = acceleration;
@@ -514,7 +543,7 @@ std::string GCodeWriter::retract(bool before_wipe)
 {
     double factor = before_wipe ? m_extruder->retract_before_wipe() : 1.;
     assert(factor >= 0. && factor <= 1. + EPSILON);
-    return this->_retract(factor * m_extruder->retract_length(), m_extruder->retract_restart_extra(), "retract");
+    return this->_retract(factor * m_extruder->retract_length(), m_extruder->retract_restart_extra(), false, "retract");
 }
 
 std::string GCodeWriter::retract_for_toolchange(bool before_wipe)
@@ -522,10 +551,10 @@ std::string GCodeWriter::retract_for_toolchange(bool before_wipe)
     double factor = before_wipe ? m_extruder->retract_before_wipe() : 1.;
     assert(factor >= 0. && factor <= 1. + EPSILON);
     return this->_retract(factor * m_extruder->retract_length_toolchange(),
-                          m_extruder->retract_restart_extra_toolchange(), "retract for toolchange");
+                          m_extruder->retract_restart_extra_toolchange(), true, "retract for toolchange");
 }
 
-std::string GCodeWriter::_retract(double length, double restart_extra, const std::string_view comment)
+std::string GCodeWriter::_retract(double length, double restart_extra, bool toolchange, const std::string_view comment)
 {
     assert(std::abs(length) < 1000.0);
     assert(std::abs(restart_extra) < 1000.0);
@@ -546,7 +575,7 @@ std::string GCodeWriter::_retract(double length, double restart_extra, const std
     }
 
     std::string gcode;
-    if (auto [dE, emitE] = m_extruder->retract(length, restart_extra); dE != 0)
+    if (auto [dE, emitE] = m_extruder->retract(length, restart_extra, toolchange); dE != 0)
     {
         if (this->config.use_firmware_retraction)
         {

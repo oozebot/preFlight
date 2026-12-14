@@ -284,7 +284,8 @@ PrintObjectSupportMaterial::PrintObjectSupportMaterial(const PrintObject *object
 {
 }
 
-void PrintObjectSupportMaterial::generate(PrintObject &object)
+void PrintObjectSupportMaterial::generate(PrintObject &object, const bool record_regions,
+                                          const bool auto_supports_elsewhere)
 {
     BOOST_LOG_TRIVIAL(info) << "Support generator - Start";
     PerfStageTimer pf_support;
@@ -309,6 +310,7 @@ void PrintObjectSupportMaterial::generate(PrintObject &object)
             if (mv->is_support_enforcer() ||
                 (mv->is_model_part() && (mv->supported_facets.has_facets(*mv, TriangleStateType::ENFORCER) ||
                                          mv->supported_facets.has_facets(*mv, TriangleStateType::ORGANIC_ENFORCER) ||
+                                         mv->supported_facets.has_facets(*mv, TriangleStateType::BAOBAB_ENFORCER) ||
                                          mv->supported_facets.has_facets(*mv, TriangleStateType::GRID_ENFORCER))))
             {
                 has_enforcers = true;
@@ -355,7 +357,11 @@ void PrintObjectSupportMaterial::generate(PrintObject &object)
     // layer_support_areas contains the per object layer support areas. These per object layer support areas
     // may get merged and trimmed by this->generate_base_layers() if the support layers are not synchronized with object layers.
     std::vector<Polygons> layer_support_areas;
-    const bool painted_only = !m_object_config->support_material_auto.value;
+    // When another pass supports the object's automatic overhangs, this pass still projects its paint
+    // as it does with automatic supports on: onto the grid of its style.
+    const bool painted_only = !m_object_config->support_material_auto.value && !auto_supports_elsewhere;
+    if (auto_supports_elsewhere)
+        DBG_COUNT("SUPPORT_PAINT_PROJECTED_AUTO_ELSEWHERE");
     SupportGeneratorLayersPtr bottom_contacts =
         painted_only
             ? this->bottom_contact_layers_painted_fast(object, top_contacts, layer_storage, layer_support_areas)
@@ -484,7 +490,7 @@ void PrintObjectSupportMaterial::generate(PrintObject &object)
     // Generate the actual toolpaths and save them into each layer.
     generate_support_toolpaths(object.support_layers(), *m_object_config, m_support_params, m_slicing_params,
                                raft_layers, bottom_contacts, top_contacts, intermediate_layers, interface_layers,
-                               base_interface_layers);
+                               base_interface_layers, false, nullptr, record_regions);
     pf_support.stage("  snug: generate_support_toolpaths");
     if (debug_enabled(DBG_PERIMETERS))
         for (const SupportLayer *layer : object.support_layers())
@@ -1094,13 +1100,15 @@ struct SupportAnnotations
         // Append custom supports.
         object.project_and_append_custom_facets(false, TriangleStateType::ENFORCER, enforcers_layers);
         object.project_and_append_custom_facets(false, TriangleStateType::BLOCKER, blockers_layers);
-        object.project_and_append_custom_facets(false, TriangleStateType::ORGANIC_ENFORCER, organic_enforcers_layers);
+        object.project_and_append_custom_facets(false, TriangleStateType::ORGANIC_ENFORCER, tree_enforcers_layers);
+        object.project_and_append_custom_facets(false, TriangleStateType::BAOBAB_ENFORCER, tree_enforcers_layers);
         object.project_and_append_custom_facets(false, TriangleStateType::GRID_ENFORCER, grid_enforcers_layers);
     }
 
     std::vector<Polygons> enforcers_layers;
     std::vector<Polygons> blockers_layers;
-    std::vector<Polygons> organic_enforcers_layers;
+    // Facets painted for either tree type, Organic or Baobab.
+    std::vector<Polygons> tree_enforcers_layers;
     std::vector<Polygons> grid_enforcers_layers;
     const std::vector<Polygons> &buildplate_covered;
 };
@@ -1199,8 +1207,9 @@ static inline std::tuple<Polygons, Polygons, Polygons, Polygons, float> detect_o
         // angle, a speck, or a painted slope) prints as a sliver contact over a toothpick
         // column. Widen such pieces by one support line, beyond the wall below, so the column
         // and its contact print at full width. Grid snaps to its cells and needs none of this.
-        // The widened band is subject to the same blockers, organic-enforcer keepout and (on the
-        // auto path) build-plate-only mask the strip itself was, since it grows past them.
+        // The widened band is subject to the same blockers, tree-painted keepout (Organic and
+        // Baobab paint belong to the tree passes) and (on the auto path) build-plate-only mask the
+        // strip itself was, since it grows past them.
         auto snug_widen = [&](Polygons &polys, bool auto_path)
         {
             const float sw = float(support_material_flow(layer.object(), float(layer.height)).scaled_width());
@@ -1216,9 +1225,8 @@ static inline std::tuple<Polygons, Polygons, Polygons, Polygons, float> detect_o
             if (!annotations.blockers_layers.empty() && !annotations.blockers_layers[layer_id].empty())
                 widened = diff(widened,
                                expand(union_(annotations.blockers_layers[layer_id]), float(1000. * SCALED_EPSILON)));
-            if (!annotations.organic_enforcers_layers.empty() &&
-                !annotations.organic_enforcers_layers[layer_id].empty())
-                widened = diff(widened, expand(union_(annotations.organic_enforcers_layers[layer_id]),
+            if (!annotations.tree_enforcers_layers.empty() && !annotations.tree_enforcers_layers[layer_id].empty())
+                widened = diff(widened, expand(union_(annotations.tree_enforcers_layers[layer_id]),
                                                float(1000. * SCALED_EPSILON)));
             if (auto_path && buildplate_only && !annotations.buildplate_covered[layer_id].empty())
                 widened = diff(widened, annotations.buildplate_covered[layer_id]);
@@ -1297,12 +1305,12 @@ static inline std::tuple<Polygons, Polygons, Polygons, Polygons, float> detect_o
                                                            float(1000. * SCALED_EPSILON)));
             }
 
-            // Organic enforcers should only be handled by TreeSupport, not by PrintObjectSupportMaterial.
-            // Treat organic enforcer regions as blockers to prevent sparse infill support underneath tree branches.
-            if (!annotations.organic_enforcers_layers.empty() &&
-                !annotations.organic_enforcers_layers[layer_id].empty())
+            // Regions painted for a tree type, Organic or Baobab, belong to the tree passes, not to
+            // PrintObjectSupportMaterial. Treat them as blockers to prevent sparse infill support
+            // underneath tree branches.
+            if (!annotations.tree_enforcers_layers.empty() && !annotations.tree_enforcers_layers[layer_id].empty())
             {
-                diff_polygons = diff(diff_polygons, expand(union_(annotations.organic_enforcers_layers[layer_id]),
+                diff_polygons = diff(diff_polygons, expand(union_(annotations.tree_enforcers_layers[layer_id]),
                                                            float(1000. * SCALED_EPSILON)));
             }
 
@@ -2356,7 +2364,8 @@ SupportGeneratorLayersPtr PrintObjectSupportMaterial::bottom_contact_layers_and_
     return bottom_contacts;
 }
 
-// Painted-only fast path: precompute the downward projection, then process layers in parallel.
+// Painted-only fast path: precompute the downward projection and trim it by every layer in parallel,
+// then carry down only what no object layer above blocked.
 // Replaces the serial bottom_contact_layers_and_layer_support_areas when auto-detection is disabled.
 SupportGeneratorLayersPtr PrintObjectSupportMaterial::bottom_contact_layers_painted_fast(
     const PrintObject &object, const SupportGeneratorLayersPtr &top_contacts,
@@ -2368,16 +2377,19 @@ SupportGeneratorLayersPtr PrintObjectSupportMaterial::bottom_contact_layers_pain
     PerfStageTimer pf_painted;
     pf_painted.reset();
 
-    const size_t num_layers = object.total_layer_count();
+    // Object layers only: every index below reads object.get_layer() and object.layers().
+    const size_t num_layers = object.layer_count();
     layer_support_areas.assign(num_layers, Polygons());
 
     // Phase 1 (serial): Build sparse change-point table of the downward projection.
     // The projection only changes when new contacts are added. Between change points,
     // all layers share the same projection - no copies needed.
+    // `added` holds the contacts first seen at the change point's layer, for phase 2b.
     struct ChangePoint
     {
         int layer_id;
         Polygons projection;
+        Polygons added;
     };
     std::vector<ChangePoint> change_points;
     {
@@ -2386,6 +2398,8 @@ SupportGeneratorLayersPtr PrintObjectSupportMaterial::bottom_contact_layers_pain
         for (int layer_id = int(num_layers) - 2; layer_id >= 0; --layer_id)
         {
             const Layer &layer = *object.get_layer(layer_id);
+            // Contacts of this layer are appended after this index.
+            const size_t num_running = running.size();
             bool added = false;
             for (; contact_idx >= 0 && top_contacts[contact_idx]->print_z > layer.print_z - EPSILON; --contact_idx)
             {
@@ -2400,8 +2414,9 @@ SupportGeneratorLayersPtr PrintObjectSupportMaterial::bottom_contact_layers_pain
                 continue;
             if (added)
             {
+                Polygons fresh(running.begin() + std::ptrdiff_t(num_running), running.end());
                 running = union_(running);
-                change_points.push_back({layer_id, running});
+                change_points.push_back({layer_id, running, union_(fresh)});
             }
         }
     }
@@ -2424,14 +2439,8 @@ SupportGeneratorLayersPtr PrintObjectSupportMaterial::bottom_contact_layers_pain
     }
     pf_painted.stage("  painted_fast: accumulate projection");
 
-    // Phase 2 (parallel): For each layer, trim against object geometry, detect bottom contacts.
-    struct BottomContactInfo
-    {
-        size_t layer_id;
-        Polygons touching;
-    };
-    tbb::concurrent_vector<BottomContactInfo> bc_infos;
-
+    // Phase 2 (parallel): For each layer, the projection that applies there minus the object's slices.
+    std::vector<Polygons> trimmed(num_layers);
     tbb::parallel_for(tbb::blocked_range<size_t>(0, num_layers),
                       [&](const tbb::blocked_range<size_t> &range)
                       {
@@ -2445,25 +2454,74 @@ SupportGeneratorLayersPtr PrintObjectSupportMaterial::bottom_contact_layers_pain
                               const Layer &layer = *object.get_layer(layer_id);
 
                               Polygons trimming = offset(layer.lslices, float(SCALED_EPSILON));
-                              Polygons trimmed = diff(projection, trimming);
-                              remove_sticks(trimmed);
-                              remove_degenerate(trimmed);
-
-                              if (trimmed.empty())
-                                  continue;
-
-                              layer_support_areas[layer_id] = std::move(trimmed);
-
-                              Polygons top = collect_region_slices_by_type(layer, stTop);
-                              if (!top.empty())
-                              {
-                                  Polygons touching = intersection(top, projection);
-                                  if (!touching.empty())
-                                      bc_infos.push_back({layer_id, std::move(touching)});
-                              }
+                              Polygons &layer_trimmed = trimmed[layer_id];
+                              layer_trimmed = diff(projection, trimming);
+                              remove_sticks(layer_trimmed);
+                              remove_degenerate(layer_trimmed);
                           }
                       });
-    pf_painted.stage("  painted_fast: parallel trim + detect");
+    pf_painted.stage("  painted_fast: parallel trim");
+
+    // Phase 2b (serial): carry down only the projection the object above did not block, as the serial
+    // path does, so a column that lands on solid material stops there instead of reappearing below it.
+    // Bottom contacts are detected with what reaches each layer, before that layer trims it.
+    struct BottomContactInfo
+    {
+        size_t layer_id;
+        Polygons touching;
+    };
+    std::vector<BottomContactInfo> bc_infos;
+    {
+        Polygons alive;
+        size_t cp_next = 0;
+        for (int layer_id = change_points.front().layer_id; layer_id >= 0; --layer_id)
+        {
+            if (cp_next < change_points.size() && change_points[cp_next].layer_id == layer_id)
+            {
+                polygons_append(alive, std::move(change_points[cp_next].added));
+                alive = union_(alive);
+                ++cp_next;
+            }
+            const Layer &layer = *object.get_layer(layer_id);
+            const Polygons &layer_trimmed = trimmed[layer_id];
+            // Area of this layer's per-layer trim that solid material above blocked, in mm2.
+            double area_blocked = 0.;
+            if (!alive.empty())
+            {
+                Polygons top = collect_region_slices_by_type(layer, stTop);
+                if (!top.empty())
+                {
+                    Polygons touching = intersection(top, alive);
+                    if (!touching.empty())
+                        bc_infos.push_back({size_t(layer_id), std::move(touching)});
+                }
+                // What solid material above keeps from this layer.
+                Polygons blocked = diff(layer_trimmed, alive);
+                area_blocked = unscaled<double>(unscaled<double>(area(blocked)));
+                if (area_blocked <= 0.01)
+                    // Nothing blocked here: the per-layer trim is the layer's area, kept as it is.
+                    alive = layer_trimmed;
+                else
+                {
+                    // alive lies inside this layer's projection, so this is alive minus the layer's slices.
+                    alive = intersection(alive, layer_trimmed);
+                    remove_sticks(alive);
+                    remove_degenerate(alive);
+                }
+                layer_support_areas[layer_id] = alive;
+            }
+            else if (!layer_trimmed.empty())
+                // Solid material above blocked all of this layer's projection.
+                area_blocked = unscaled<double>(unscaled<double>(area(layer_trimmed)));
+            if (area_blocked > 0.01)
+            {
+                DBG_COUNT("SUPPORT_PAINTED_THROUGH_SOLID");
+                if (debug_enabled(DBG_SUPPORT))
+                    dbg_log(DBG_SUPPORT, layer.print_z, "SUPPORT-THROUGH", "area_blocked=%.3f", area_blocked);
+            }
+        }
+    }
+    pf_painted.stage("  painted_fast: carry projection");
 
     // Phase 3 (serial): Create bottom contact layers from collected info.
     SupportGeneratorLayersPtr bottom_contacts;
@@ -3102,6 +3160,8 @@ void PrintObjectSupportMaterial::trim_support_layers_by_object(const PrintObject
                       [this, &object, &nonempty_layers, gap_extra_above, gap_extra_below,
                        gap_xy_scaled](const tbb::blocked_range<size_t> &range)
                       {
+                          // Only the assert below reads this, and it is compiled out with NDEBUG.
+                          (void) this;
                           size_t idx_object_layer_overlapping = size_t(-1);
                           for (size_t idx_layer = range.begin(); idx_layer < range.end(); ++idx_layer)
                           {

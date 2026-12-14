@@ -9,6 +9,7 @@
 #include <deque>
 #include <functional>
 #include <set>
+#include <system_error>
 #include <unordered_map>
 #include <utility>
 
@@ -159,6 +160,8 @@ public:
     bool is_compatible = true;
 
     bool is_user() const { return !this->is_default && !this->is_system; }
+    // A preset the user can rename: one of the user's own, with a file of its own in the data directory
+    bool is_renamable() const { return !is_default && !is_system && !is_external; }
 
     // Name of the preset, usually derived form the file name.
     std::string name;
@@ -342,6 +345,129 @@ struct ExternalPreset
 // preFlight and reading the user Print / Filament / Printer profiles.
 using PresetsConfigSubstitutions = std::vector<PresetConfigSubstitutions>;
 
+// The entries of a listing of load substitutions that name a profile file of the user: each file once, in the
+// listing's order. An entry of a config bundle and an entry without a file are left out.
+std::vector<const PresetConfigSubstitutions *> substituted_profile_files(
+    const PresetsConfigSubstitutions &substitutions);
+
+// What rewrite_profile_file or save_limits_usage_switch did. Written is the only outcome after which the file differs
+enum class ProfileRewrite
+{
+    Written,     // the file now holds what a load of it gives
+    Clean,       // a load of the file substitutes nothing and the file holds the listed values: nothing to write
+    Unreadable,  // the file is missing, cannot be opened or read whole, does not load, or holds a section
+    Changed,     // the file no longer loads as the listing shows
+    NotWritten,  // the file cannot be written or is a link, or the new file could not be written beside it
+    Unstable,    // a load of the new file would change it again
+    NotReplaced, // the new file could not be moved over the old one
+};
+
+struct ProfileRewriteResult
+{
+    ProfileRewrite outcome;
+    std::string reason; // a fixed phrase, a key's name or the system's message when there is one; never a value
+};
+
+// Moves the new file over the old one in one step and returns the system's error when it could not
+using ProfileReplace = std::error_code (*)(const std::string &from, const std::string &to);
+
+// Reads the listed profile file as a start reads it (legacy keys converted, numbers beyond their range and unknown
+// choices replaced) and writes it back, so a later load substitutes nothing. Nothing is written unless the file was
+// read whole and its load substitutes exactly what the listing shows. The new file is written beside the old one
+// under a name of its own, read back and compared, then moved over the old one in one step. On every outcome but
+// Written the file is byte for byte what it was. Never throws.
+ProfileRewriteResult rewrite_profile_file(const PresetConfigSubstitutions &listed);
+// The same with the replace step given, so a replace that fails can be exercised
+ProfileRewriteResult rewrite_profile_file(const PresetConfigSubstitutions &listed, ProfileReplace replace);
+
+// A profile file's text with the value of one setting replaced and every other byte kept. The setting's
+// line is found as a load finds it: the text is split at line feeds, a line is trimmed of its blanks, a
+// line that starts with ';', '#' or '[' is not a setting, the key is the trimmed text before the first
+// '=' and the value is the trimmed text after it. A blank is a space, a tab, a carriage return, a
+// vertical tab or a form feed. Returns true and gives the new text only where exactly one line holds the
+// key and its value is `stored`; otherwise the new text is left empty.
+bool profile_text_with_value(const std::string &text, const std::string &key, const std::string &stored,
+                             const std::string &value, std::string &edited);
+// That edit as a step that can be given
+using ProfileValueEdit = bool (*)(const std::string &text, const std::string &key, const std::string &stored,
+                                  const std::string &value, std::string &edited);
+
+// Saves the one change a load makes to a profile file without listing it: a file that stores a How to
+// apply limits mode its firmware does not keep gets the mode the load gives it. The value on that
+// setting's line is the only thing that changes; every other byte of the file stays. Nothing is written
+// unless the file was read whole, its firmware is one this version reads, and its text with the new value
+// differs in that value alone and loads to the same configuration, with the same substitutions and
+// without the switch. The new file is written beside the old one, flushed to the disk, read back and
+// compared byte for byte. It is moved over the old one in one step, and only while the old one is still
+// what was read. Clean: a load of the file switches nothing. Changed is never returned. On every outcome
+// but Written the save has changed no byte of the file. Never throws.
+ProfileRewriteResult save_limits_usage_switch(const std::string &file);
+// The same with the replace step and the edit given, so that a replace that fails, an edit of the wrong
+// bytes and a file that changes during the save can be exercised
+ProfileRewriteResult save_limits_usage_switch(const std::string &file, ProfileReplace replace, ProfileValueEdit edit);
+
+// Why the selected preset cannot take a new name
+enum class PresetRenameRefusal
+{
+    None,
+    NotRenamable, // the selected preset is a default, a system or an external one, or nothing is selected
+    InvalidName,  // the name is empty or is not a plain file name
+    NameInUse,    // another preset of the collection has the name, letter case ignored
+    FileExists,   // the file the name maps to exists and is not the selected preset's own file
+};
+
+// What the name of a profile brought in from outside meets in a collection
+enum class ProfileNameState
+{
+    Free,      // no preset has the name and its file is not there
+    Replaces,  // a preset of the user's has the name
+    Protected, // a default or a system preset has the name
+    Occupied,  // an external preset has the name, or its file is there and no preset owns it
+    Unusable,  // the name is not its own cleaned form and no preset has it
+};
+
+struct ProfileNameVerdict
+{
+    ProfileNameState state = ProfileNameState::Free;
+    // The preset's name, or the file's path when no preset owns the file; empty for Free and Unusable
+    std::string taken_by;
+};
+
+// What store_imported did. Stored is the only outcome after which the collection or a file differs
+enum class ProfileStore
+{
+    Stored,      // the profile's file holds the profile and the collection has it, unless memory ran out after the file
+                 // was replaced
+    NameRefused, // the name is not what the caller said it is: not a new one, or not the user's profile to replace
+    NotWritten,  // the profile's file or the new file beside it could not be written
+    NotReplaced, // the new file could not be moved over the profile's file
+};
+
+struct ProfileStoreResult
+{
+    ProfileStore outcome = ProfileStore::NotWritten;
+    std::string file;             // the profile's file
+    std::error_code error;        // the system's error, when it gave one
+    std::string reason;           // a fixed phrase for the log, never a value
+    ConfigSubstitutions repaired; // the numbers repair_for_saving listed
+};
+
+// New: a name that no profile and no file has. Replacement: the user's profile of exactly this name, which the user
+// was asked about.
+enum class ProfileStoreAs
+{
+    New,
+    Replacement,
+};
+
+// The system's own message for the error as one sentence in UTF-8 that ends in a full stop; empty when the system
+// gives none
+std::string system_error_sentence(const std::error_code &error);
+// The C runtime's last error on this thread. It keeps an earlier failure's code after a later call succeeds, so it is
+// cleared before a call and read only straight after that call failed.
+void clear_c_runtime_error();
+std::error_code c_runtime_error();
+
 // Collections of presets of the same type (one of the Print, Filament or Printer type).
 class PresetCollection
 {
@@ -409,6 +535,14 @@ public:
         // Select the preset after loading?
         LoadAndSelect select = LoadAndSelect::Always);
 
+    // For the printers. A file with no build plate list says nothing about a printer's build plates. Called on a
+    // file's config as read, before Preset::normalize. When the config has no list and load_external_preset would lay
+    // it over a preset of this collection, the config takes that preset's bed_types, bed_type and z_offset: from the
+    // edited copy when that preset is the selected one, else from the preset. Returns true when it did. A config that
+    // lands on no preset here is left as read. Counts each file it keeps the plates for, and each such file whose
+    // own z_offset the kept plate does not print.
+    bool keep_bed_types_of_named_preset(DynamicPrintConfig &file_config) const;
+
     // Save the preset under a new name. If the name is different from the old one,
     // a new preset is stored into the list of presets.
     // All presets are marked as not modified and the new preset is activated.
@@ -425,6 +559,46 @@ public:
     // Delete the current preset, activate the first visible preset.
     // returns true if the preset was deleted successfully.
     bool delete_preset(const std::string &name);
+
+    // The file a rename of the selected preset to new_name writes: the folder of its own file and new_name
+    // with the ".ini" suffix added, whatever new_name ends in
+    std::string renamed_file_path(const std::string &new_name) const;
+
+    // Whether a preset of this collection may get `name` and the file `file`: NameInUse when a preset other
+    // than the one at excluded_idx has the name, letter case ignored, the default presets included; FileExists
+    // when `file` exists and is not `own_file`; else None. With excluded_idx size_t(-1) and own_file empty
+    // nothing is excluded.
+    PresetRenameRefusal name_or_file_taken(const std::string &name, const std::string &file,
+                                           const std::string &own_file, size_t excluded_idx) const;
+
+    // Whether the selected preset may be renamed to new_name
+    PresetRenameRefusal rename_refusal(const std::string &new_name) const;
+
+    // What a profile brought in under `name` meets here. The preset found is the one with exactly this name, else
+    // the first whose name is the same with letter case ignored, else the one whose file is the name's file by the
+    // file system's word. The name is taken as given, not cleaned.
+    ProfileNameVerdict import_name_verdict(const std::string &name) const;
+
+    // Stores a profile that comes from outside the application under `name`, as a new profile or over the user's
+    // profile of exactly that name, as the caller says. The values are repaired so they can be saved, written to a
+    // new file beside the profile's file, read back and moved over it in one step, and only then put in the
+    // collection; the selected profile stays selected. On every outcome but Stored the collection and the files are
+    // what they were. Never throws.
+    ProfileStoreResult store_imported(const std::string &name, DynamicPrintConfig &&config, ProfileStoreAs as);
+    // The same with the replace step given, so a replace that fails can be exercised
+    ProfileStoreResult store_imported(const std::string &name, DynamicPrintConfig &&config, ProfileStoreAs as,
+                                      ProfileReplace replace);
+
+    // Makes the profile a load makes of the values it read from a file: `loaded` laid over the default preset it
+    // selects, normalized, with the keys of other types removed. A profile whose extruders normalize capped is noted
+    // under `name`. Returns the removed keys, separated by ", ".
+    std::string profile_config_from_loaded(DynamicPrintConfig &&loaded, const std::string &name,
+                                           DynamicPrintConfig &profile_config);
+    // Makes `config` the profile a load of its saved file gives: its values repaired so they can be saved, read back
+    // from the text a save writes, and made a profile as a load makes one. The repaired values and the values the read
+    // back changed are added to `listed`. Returns false when the text cannot be read back; the config is then
+    // repaired and not read back.
+    bool config_as_loaded(DynamicPrintConfig &config, const std::string &name, ConfigSubstitutions &listed);
 
     // Enable / disable the "- default -" preset.
     void set_default_suppressed(bool default_suppressed);
@@ -599,12 +773,12 @@ public:
     // Compare the content of get_selected_preset() with get_edited_preset() configs, return the list of keys where they differ.
     std::vector<std::string> current_dirty_options(const bool deep_compare = false) const
     {
-        return dirty_options(&this->get_edited_preset(), &this->get_selected_preset(), deep_compare);
+        return edited_dirty_options(&this->get_edited_preset(), &this->get_selected_preset(), deep_compare);
     }
     // Compare the content of get_selected_preset() with get_edited_preset() configs, return the list of keys where they differ.
     std::vector<std::string> current_different_from_parent_options(const bool deep_compare = false) const
     {
-        return dirty_options(&this->get_edited_preset(), this->get_selected_preset_parent(), deep_compare);
+        return edited_dirty_options(&this->get_edited_preset(), this->get_selected_preset_parent(), deep_compare);
     }
 
     // Compare the content of get_saved_preset() with get_edited_preset() configs, return true if they differ.
@@ -683,6 +857,9 @@ private:
     {
         return const_cast<PresetCollection *>(this)->find_preset_internal(name);
     }
+    // The index of the first preset other than the one at excluded_idx whose name is `name` with letter case
+    // ignored, the default presets included; size_t(-1) for none
+    size_t index_of_name_case_ignored(const std::string &name, size_t excluded_idx) const;
     std::deque<Preset>::iterator find_preset_renamed(const std::string &name)
     {
         auto it_renamed = m_map_system_profile_renamed.find(name);
@@ -696,6 +873,10 @@ private:
     {
         return const_cast<PresetCollection *>(this)->find_preset_renamed(name);
     }
+    // The index of the preset a loaded file's profile lands on, size_t(-1) for none: the preset of the name the file
+    // gives, else the one renamed from that name, else the one of the name the file inherits. by_inherits is set when
+    // the third found it. An empty inherits skips the third.
+    size_t find_external_target(const std::string &original_name, const std::string &inherits, bool &by_inherits) const;
 
     size_t update_compatible_internal(const PresetWithVendorProfile &active_printer,
                                       const PresetWithVendorProfile *active_print,
@@ -703,8 +884,26 @@ private:
 
 public:
     static bool is_dirty(const Preset *edited, const Preset *reference);
+    // The keys whose values differ between two presets, every key included
     static std::vector<std::string> dirty_options(const Preset *edited, const Preset *reference,
                                                   const bool deep_compare = false);
+    // The keys of the edited preset that differ from its own saved copy or its parent. For a printer it leaves out
+    // the installed nozzle and build plate keys, which their editors write and which are never a per-key edit
+    static std::vector<std::string> edited_dirty_options(const Preset *edited, const Preset *reference,
+                                                         const bool deep_compare = false);
+
+    // The option a comparison key names: the key, or the part before "#" of a per-element key
+    static std::string option_of_key(const std::string &key);
+
+    // Copies the options a comparison listed (dirty_options) from `from` into `to`. A per-element key "name#i"
+    // copies element i only: from element i of the source, or from its first element when the source is
+    // shorter (the element the comparison held it against). An element `to` does not have is left out when the
+    // option holds one value per extruder, so no such vector changes its length; any other vector grows to
+    // hold it. A key without "#" copies the whole option. A key whose option is not defined is left out.
+    // Returns the number of keys left out.
+    static size_t apply_listed_options(DynamicPrintConfig &to, const DynamicPrintConfig &from,
+                                       const std::vector<std::string> &keys);
+
     static bool is_independent_from_extruder_number_option(const std::string &opt_key);
 
     const std::vector<std::pair<std::string, std::string>> &map_alias_to_profile_name()
@@ -717,10 +916,17 @@ public:
     void note_capped_on_load(const std::string &name) { m_capped_on_load.push_back(name); }
     std::vector<std::string> take_capped_on_load() { return std::exchange(m_capped_on_load, {}); }
 
+    // The printer profile files whose load switched How to apply limits, noted by the collection's last load
+    void note_limits_usage_switched(const std::string &file) { m_limits_usage_switched.push_back(file); }
+    // Saves each noted file with the mode it has now (save_limits_usage_switch) and forgets the notes.
+    // Returns how many files it wrote.
+    size_t save_limits_usage_switches();
+
 private:
     // Type of this PresetCollection: TYPE_PRINT, TYPE_FILAMENT or TYPE_PRINTER.
     Preset::Type m_type;
     std::vector<std::string> m_capped_on_load;
+    std::vector<std::string> m_limits_usage_switched;
     // List of presets, starting with the "- default -" preset.
     // Use deque to force the container to allocate an object per each entry,
     // so that the addresses of the presets don't change during resizing of the container.

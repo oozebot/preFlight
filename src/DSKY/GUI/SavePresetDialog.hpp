@@ -46,8 +46,7 @@ public:
              bool is_for_multiple_save);
 
         // Item as a separate control(f.e. as a part of ConfigWizard to check name of the new custom priter)
-        Item(wxWindow *parent, wxBoxSizer *sizer, const std::string &def_name, PresetBundle *preset_bundle,
-             PrinterTechnology pt = ptFFF);
+        Item(wxWindow *parent, wxBoxSizer *sizer, const std::string &def_name, PresetBundle *preset_bundle);
 
         void update_valid_bmp();
         void accept();
@@ -56,6 +55,15 @@ public:
         bool is_valid() const { return m_valid_type != ValidationType::NoValid; }
         Preset::Type type() const { return m_type; }
         std::string preset_name() const;
+
+#ifdef PREFLIGHT_TEST_HOOKS
+        // Sets the name as typing sets it, and reads the verdict and the line under the field
+        void set_name_for_test(const std::string &name);
+        ValidationType verdict_for_test() const { return m_valid_type; }
+        std::string info_for_test() const;
+        // The text the name field holds
+        std::string text_for_test() const;
+#endif
 
         struct PresetName
         {
@@ -70,7 +78,6 @@ public:
         std::string m_preset_name;
         bool m_use_text_ctrl{true};
 
-        PrinterTechnology m_printer_technology{ptAny};
         ValidationType m_valid_type{ValidationType::NoValid};
         wxWindow *m_parent{nullptr};
         wxStaticBitmap *m_valid_bmp{nullptr};
@@ -129,6 +136,33 @@ public:
 
     bool get_template_filament_checkbox();
 
+#ifdef PREFLIGHT_TEST_HOOKS
+    // The first item's name set as typing sets it, and what the dialog then shows for it
+    void set_first_item_name_for_test(const std::string &name);
+    std::string first_item_verdict_for_test() const; // "valid", "warning" or "invalid"
+    std::string first_item_info_for_test() const;    // the line under the field
+
+    // What the form shows for each item: its type (print, filament or printer), the name field's text, the verdict
+    // ("valid", "warning" or "invalid") and the line under the field
+    struct ItemForTest
+    {
+        std::string type;
+        std::string text;
+        std::string verdict;
+        std::string info;
+    };
+    std::vector<ItemForTest> items_for_test() const;
+    // The physical printer part of a printer item: whether it is shown, the labels of its three choices and the one
+    // chosen ("change", "add", "switch", or "undef" when the form has no such part)
+    struct PhPrinterPartForTest
+    {
+        bool shown{false};
+        std::vector<std::string> labels;
+        std::string chosen;
+    };
+    PhPrinterPartForTest ph_printer_part_for_test() const;
+#endif
+
 protected:
     void on_dpi_changed(const wxRect &suggested_rect) override;
     void on_sys_color_changed() override {}
@@ -140,4 +174,3 @@ private:
 };
 
 } // namespace DSKY
-

@@ -11,6 +11,11 @@
 #include "luminary/model/build_volume/BuildVolume.hpp" // IWYU pragma: keep
 #include "luminary/model/edit/ModelProcessing.hpp"
 #include "luminary/format/reader/FileReader.hpp"
+// The crash report's breadcrumbs for the edits made from the object list
+#include "luminary/platform/crash/CrashReport.hpp"
+#include "luminary/core/diagnostics/DebugCounters.hpp"
+// Which objects belong to the open calibration test
+#include "luminary/calibration/Calibration.hpp"
 #include "GUI_ObjectList.hpp"
 #include "GUI_Factories.hpp"
 #include "GUI_ObjectManipulation.hpp"
@@ -99,6 +104,32 @@ static void take_snapshot(const wxString &snapshot_name)
     Plater *plater = wxGetApp().plater();
     if (plater)
         plater->take_snapshot(snapshot_name);
+}
+
+// Notes an extruder change in the crash report's user actions as an edit of the extruder setting at the scope of the
+// item's overrides, by its place among the print configuration's definitions, and takes the snapshot without noting
+// it again as an other edit. A setting with no definition is noted as a plain other edit and counted.
+static void take_extruder_snapshot(const wxString &snapshot_name, const wxDataViewItem &item)
+{
+    OverrideScope scope = OverrideScope::Object;
+    ObjectSettings::scope_of(item, scope);
+    const crash::SettingScope where = scope == OverrideScope::Part         ? crash::SettingScope::Part
+                                      : scope == OverrideScope::Modifier   ? crash::SettingScope::Modifier
+                                      : scope == OverrideScope::LayerRange ? crash::SettingScope::LayerRange
+                                                                           : crash::SettingScope::Object;
+    const int64_t payload = crash::setting_edit_payload(print_config_def.options, "extruder", where, 1);
+    if (payload == 0)
+        DBG_COUNT_LOAD("CRASH_SETTING_EDIT_UNNAMED");
+    crash::note_action(crash::Action::EditOther, payload);
+    Plater::CrashActionNote crash_note(crash::Action::EditOther, false);
+    take_snapshot(snapshot_name);
+}
+
+// True for an object of the calibration test that is open
+static bool is_calibration_object(const ModelObject *object)
+{
+    const CalibrationPtr &calibration = wxGetApp().model().calibration();
+    return calibration && object != nullptr && calibration->owns(object->id());
 }
 
 #ifdef _WIN32
@@ -997,6 +1028,19 @@ void ObjectList::update_extruder_in_config(const wxDataViewItem &item)
     if (m_prevent_update_extruder_in_config)
         return;
 
+    // Refused while a calibration test is open: the column shows the extruder the item's config holds again
+    if (wxGetApp().plater()->calibration_refuses("extruder_column"))
+    {
+        if (item.IsOk() && (m_objects_model->GetItemType(item) & (itObject | itVolume | itLayer)))
+        {
+            const ModelConfig &config = get_item_config(item);
+            const int extruder = config.has("extruder") ? config.extruder() : 0;
+            m_objects_model->SetExtruder(extruder <= 0 ? wxString(_L("default")) : wxString::Format("%d", extruder),
+                                         item);
+        }
+        return;
+    }
+
     const ItemType item_type = m_objects_model->GetItemType(item);
     if (item_type & itObject)
     {
@@ -1020,7 +1064,7 @@ void ObjectList::update_extruder_in_config(const wxDataViewItem &item)
     if (!m_config)
         return;
 
-    take_snapshot(_(L("Change Extruder")));
+    take_extruder_snapshot(_(L("Change Extruder")), item);
 
     const int extruder = m_objects_model->GetExtruderNumber(item);
     m_config->set_key_value("extruder", new ConfigOptionInt(extruder));
@@ -1036,6 +1080,21 @@ static wxString get_item_name(const std::string &name, const bool is_text_volume
 
 void ObjectList::update_name_in_model(const wxDataViewItem &item) const
 {
+    // Refused while a calibration test is open: the item shows the model's name again
+    if (wxGetApp().plater()->calibration_refuses("rename"))
+    {
+        if (const ModelObject *obj = object(m_objects_model->GetObjectIdByItem(item)))
+        {
+            const int vol_idx = m_objects_model->GetVolumeIdByItem(item);
+            if (m_objects_model->GetItemType(item) & itObject)
+                m_objects_model->SetName(get_item_name(obj->name, obj->is_text()), item);
+            else if (vol_idx >= 0 && size_t(vol_idx) < obj->volumes.size())
+                m_objects_model->SetName(get_item_name(obj->volumes[vol_idx]->name, obj->volumes[vol_idx]->is_text()),
+                                         item);
+        }
+        return;
+    }
+
     const int obj_idx = m_objects_model->GetObjectIdByItem(item);
     if (obj_idx < 0)
         return;
@@ -1168,6 +1227,10 @@ void ObjectList::copy_layers_to_clipboard()
 
 void ObjectList::paste_layers_into_list()
 {
+    // Refused while a calibration test is open
+    if (wxGetApp().plater()->calibration_refuses("paste_layers"))
+        return;
+
     const int obj_idx = m_objects_model->GetObjectIdByItem(GetSelection());
     t_layer_config_ranges &cache_ranges = m_clipboard.get_ranges_cache();
 
@@ -1565,6 +1628,13 @@ void ObjectList::OnBeginDrag(wxDataViewEvent &event)
     m_mouse_left_down = false;
 #endif // __WXMSW__
 
+    // Refused while a calibration test is open: its objects and volumes keep their order
+    if (wxGetApp().plater()->calibration_refuses("list_drag"))
+    {
+        event.Veto();
+        return;
+    }
+
     if (m_is_editing_started)
         m_is_editing_started = false;
 #ifdef __WXGTK__
@@ -1765,6 +1835,10 @@ bool ObjectList::is_selected_object_cut()
 
 void ObjectList::load_subobject(ModelVolumeType type, bool from_galery /* = false*/)
 {
+    // Refused while a calibration test is open, before the file dialog
+    if (wxGetApp().plater()->calibration_refuses("add_part"))
+        return;
+
     if (type == ModelVolumeType::INVALID && from_galery)
     {
         load_shape_object_from_gallery();
@@ -1796,11 +1870,13 @@ void ObjectList::load_subobject(ModelVolumeType type, bool from_galery /* = fals
     if (input_files.IsEmpty())
         return;
 
-    take_snapshot((type == ModelVolumeType::MODEL_PART) ? _L("Load Part") : _L("Load Modifier"));
+    Plater::CrashActionNote crash_note(crash::Action::AddPart);
 
     std::vector<ModelVolume *> volumes;
-    load_from_files(input_files, *(*m_objects)[obj_idx], volumes, type, from_galery);
+    load_from_files(input_files, *(*m_objects)[obj_idx], volumes, type,
+                    (type == ModelVolumeType::MODEL_PART) ? _L("Load Part") : _L("Load Modifier"), from_galery);
 
+    // Every file failed: the object, the list and the undo stack are unchanged
     if (volumes.empty())
         return;
 
@@ -1823,9 +1899,19 @@ void ObjectList::load_subobject(ModelVolumeType type, bool from_galery /* = fals
 }
 
 void ObjectList::load_from_files(const wxArrayString &input_files, ModelObject &model_object,
-                                 std::vector<ModelVolume *> &added_volumes, ModelVolumeType type, bool from_galery)
+                                 std::vector<ModelVolume *> &added_volumes, ModelVolumeType type,
+                                 const wxString &snapshot_name, bool from_galery)
 {
     wxWindow *parent = wxGetApp().tab_panel()->GetPage(0);
+
+    // A file that fails to load is reported and skipped; the application keeps running and the rest still load
+    auto skip_file = [parent](const std::string &input_file, const char *what)
+    {
+        DBG_COUNT_LOAD("PART_FILE_LOAD_FAILED");
+        auto msg = _L("Error!") + " " + input_file + " : " + _(what) + ".";
+        show_error(parent, msg);
+    };
+    bool snapshot_taken = false;
 
     wxProgressDialog dlg(_L("Loading") + dots, "", 100, wxGetApp().mainframe, wxPD_AUTO_HIDE);
     wxBusyCursor busy;
@@ -1869,9 +1955,8 @@ void ObjectList::load_from_files(const wxArrayString &input_files, ModelObject &
         }
         catch (std::exception &e)
         {
-            auto msg = _L("Error!") + " " + input_file + " : " + _(e.what()) + ".";
-            show_error(parent, msg);
-            exit(1);
+            skip_file(input_file, e.what());
+            continue;
         }
 
         if (from_galery)
@@ -1893,6 +1978,20 @@ void ObjectList::load_from_files(const wxArrayString &input_files, ModelObject &
         }
 
         TriangleMesh mesh = model.mesh();
+        // A file with no geometry (a project holding only settings) would add an empty part
+        if (mesh.empty())
+        {
+            skip_file(input_file, L("The supplied file couldn't be read because it's empty"));
+            continue;
+        }
+
+        // The model is untouched until here, so the snapshot holds the state before the first added part
+        if (!snapshot_taken)
+        {
+            take_snapshot(snapshot_name);
+            snapshot_taken = true;
+        }
+
         // Mesh will be centered when loading.
         ModelVolume *new_volume = model_object.add_volume(std::move(mesh), type);
         new_volume->name = boost::filesystem::path(input_file).filename().string();
@@ -1947,6 +2046,10 @@ static TriangleMesh create_mesh(const std::string &type_name, const BoundingBoxf
 
 void ObjectList::load_generic_subobject(const std::string &type_name, const ModelVolumeType type)
 {
+    // Refused while a calibration test is open
+    if (wxGetApp().plater()->calibration_refuses("add_generic_part"))
+        return;
+
     if (type == ModelVolumeType::INVALID)
     {
         load_shape_object(type_name);
@@ -1968,6 +2071,7 @@ void ObjectList::load_generic_subobject(const std::string &type_name, const Mode
     if (instance_idx == -1)
         return;
 
+    Plater::CrashActionNote crash_note(crash::Action::AddPart);
     take_snapshot(_L("Add Generic Subobject"));
 
     // Selected object
@@ -2033,11 +2137,16 @@ void ObjectList::load_generic_subobject(const std::string &type_name, const Mode
 
 void ObjectList::load_shape_object(const std::string &type_name)
 {
+    // Refused while a calibration test is open
+    if (wxGetApp().plater()->calibration_refuses("add_shape"))
+        return;
+
     const Selection &selection = wxGetApp().plater()->canvas3D()->get_selection();
     assert(selection.get_object_idx() == -1); // Add nothing is something is selected on 3DScene
     if (selection.get_object_idx() != -1)
         return;
 
+    Plater::CrashActionNote crash_note(crash::Action::AddPart);
     take_snapshot(_L("Add Shape"));
 
     // Create mesh
@@ -2051,6 +2160,10 @@ void ObjectList::load_shape_object(const std::string &type_name)
 
 void ObjectList::load_shape_object_from_gallery()
 {
+    // Refused while a calibration test is open, before the gallery
+    if (wxGetApp().plater()->calibration_refuses("add_gallery"))
+        return;
+
     if (wxGetApp().plater()->canvas3D()->get_selection().get_object_idx() != -1)
         return; // Add nothing if something is selected on 3DScene
 
@@ -2066,6 +2179,10 @@ void ObjectList::load_shape_object_from_gallery()
 
 void ObjectList::load_shape_object_from_gallery(const wxArrayString &input_files)
 {
+    // Refused while a calibration test is open
+    if (wxGetApp().plater()->calibration_refuses("add_gallery_files"))
+        return;
+
     std::vector<boost::filesystem::path> paths;
     for (const auto &file : input_files)
         paths.push_back(into_path(file));
@@ -2076,6 +2193,7 @@ void ObjectList::load_shape_object_from_gallery(const wxArrayString &input_files
     for (size_t i = 1; i < paths.size(); ++i)
         snapshot_label += ", " + wxString::FromUTF8(paths[i].filename().string().c_str());
 
+    Plater::CrashActionNote crash_note(crash::Action::AddPart);
     take_snapshot(snapshot_label);
     if (!wxGetApp().plater()->load_files(paths, true, false).empty())
         wxGetApp().mainframe->update_title();
@@ -2083,6 +2201,10 @@ void ObjectList::load_shape_object_from_gallery(const wxArrayString &input_files
 
 void ObjectList::load_mesh_object(const TriangleMesh &mesh, const std::string &name, bool center)
 {
+    // Refused while a calibration test is open
+    if (wxGetApp().plater()->calibration_refuses("add_mesh"))
+        return;
+
     PlaterAfterLoadAutoArrange plater_after_load_auto_arrange;
     // Add mesh to model as a new object
     Model &model = wxGetApp().plater()->model();
@@ -2130,12 +2252,20 @@ void ObjectList::load_mesh_object(const TriangleMesh &mesh, const std::string &n
 
 bool ObjectList::del_object(const int obj_idx)
 {
+    // Refused while a calibration test is open
+    if (wxGetApp().plater()->calibration_refuses("del_object"))
+        return false;
+
     return wxGetApp().plater()->delete_object_from_model(obj_idx);
 }
 
 // Delete subobject
 bool ObjectList::del_subobject_item(wxDataViewItem &item)
 {
+    // Refused while a calibration test is open
+    if (wxGetApp().plater()->calibration_refuses("del_subobject_item"))
+        return false;
+
     if (!item)
         return false;
 
@@ -2179,6 +2309,10 @@ bool ObjectList::del_subobject_item(wxDataViewItem &item)
 
 void ObjectList::del_info_item(const int obj_idx, InfoItemType type)
 {
+    // Refused while a calibration test is open
+    if (wxGetApp().plater()->calibration_refuses("del_info_item"))
+        return;
+
     Plater *plater = wxGetApp().plater();
     GLCanvas3D *cnv = plater->canvas3D();
 
@@ -2227,7 +2361,7 @@ void ObjectList::del_info_item(const int obj_idx, InfoItemType type)
         break;
 
     case InfoItemType::Sinking:
-        Plater::TakeSnapshot(plater, _L("Shift objects to bed"));
+        Plater::TakeSnapshot(plater, _L("Shift objects to build plate"));
         (*m_objects)[obj_idx]->ensure_on_bed();
         cnv->reload_scene(true, true);
         break;
@@ -2248,6 +2382,10 @@ void ObjectList::del_info_item(const int obj_idx, InfoItemType type)
 
 void ObjectList::del_instances_from_object(const int obj_idx)
 {
+    // Refused while a calibration test is open
+    if (wxGetApp().plater()->calibration_refuses("del_instances"))
+        return;
+
     auto &instances = (*m_objects)[obj_idx]->instances;
     if (instances.size() <= 1)
         return;
@@ -2264,6 +2402,10 @@ void ObjectList::del_instances_from_object(const int obj_idx)
 
 void ObjectList::del_layer_from_object(const int obj_idx, const t_layer_height_range &layer_range)
 {
+    // Refused while a calibration test is open
+    if (wxGetApp().plater()->calibration_refuses("del_layer"))
+        return;
+
     const auto del_range = object(obj_idx)->layer_config_ranges.find(layer_range);
     if (del_range == object(obj_idx)->layer_config_ranges.end())
         return;
@@ -2277,6 +2419,10 @@ void ObjectList::del_layer_from_object(const int obj_idx, const t_layer_height_r
 
 void ObjectList::del_layers_from_object(const int obj_idx)
 {
+    // Refused while a calibration test is open
+    if (wxGetApp().plater()->calibration_refuses("del_layers"))
+        return;
+
     object(obj_idx)->layer_config_ranges.clear();
 
     changed_object(obj_idx);
@@ -2285,6 +2431,10 @@ void ObjectList::del_layers_from_object(const int obj_idx)
 bool ObjectList::del_from_cut_object(bool is_cut_connector, bool is_model_part /* = false*/,
                                      bool is_negative_volume /* = false*/)
 {
+    // Refused while a calibration test is open, before the dialog
+    if (wxGetApp().plater()->calibration_refuses("del_from_cut"))
+        return false;
+
     const long buttons_style = is_cut_connector ? (wxYES | wxNO | wxCANCEL) : (wxYES | wxCANCEL);
 
     const wxString title = is_cut_connector     ? _L("Delete connector from object which is a part of cut")
@@ -2323,6 +2473,10 @@ bool ObjectList::del_from_cut_object(bool is_cut_connector, bool is_model_part /
 
 bool ObjectList::del_subobject_from_object(const int obj_idx, const int idx, const int type)
 {
+    // Refused while a calibration test is open
+    if (wxGetApp().plater()->calibration_refuses("del_subobject"))
+        return false;
+
     assert(idx >= 0);
     if (m_objects->empty() || int(m_objects->size()) <= obj_idx)
         // Cannot delete a wipe tower
@@ -2351,6 +2505,7 @@ bool ObjectList::del_subobject_from_object(const int obj_idx, const int idx, con
             return false;
         }
 
+        Plater::CrashActionNote crash_note(crash::Action::Delete);
         take_snapshot(_L("Delete Subobject"));
 
         object->delete_volume(idx);
@@ -2392,6 +2547,7 @@ bool ObjectList::del_subobject_from_object(const int obj_idx, const int idx, con
             return false;
         }
 
+        Plater::CrashActionNote crash_note(crash::Action::Delete);
         take_snapshot(_L("Delete Instance"));
         object->delete_instance(idx);
     }
@@ -2405,6 +2561,10 @@ bool ObjectList::del_subobject_from_object(const int obj_idx, const int idx, con
 
 void ObjectList::split()
 {
+    // Refused while a calibration test is open
+    if (wxGetApp().plater()->calibration_refuses("list_split"))
+        return;
+
     const auto item = GetSelection();
     const int obj_idx = get_selected_obj_idx();
     if (!item || obj_idx < 0)
@@ -2424,6 +2584,7 @@ void ObjectList::split()
         return;
     }
 
+    Plater::CrashActionNote crash_note(crash::Action::Split);
     take_snapshot(_(L("Split to Parts")));
 
     ModelProcessing::split(volume, nozzle_dmrs_cnt);
@@ -2444,6 +2605,10 @@ void ObjectList::split()
 
 void ObjectList::merge(bool to_multipart_object)
 {
+    // Refused while a calibration test is open
+    if (wxGetApp().plater()->calibration_refuses("merge"))
+        return;
+
     // merge selected objects to the multipart object
     if (to_multipart_object)
     {
@@ -2650,6 +2815,10 @@ void ObjectList::merge(bool to_multipart_object)
 
 void ObjectList::layers_editing()
 {
+    // Refused while a calibration test is open
+    if (wxGetApp().plater()->calibration_refuses("list_layers_editing"))
+        return;
+
     const Selection &selection = scene_selection();
     const int obj_idx = selection.get_object_idx();
     wxDataViewItem item = obj_idx >= 0 && GetSelectedItemsCount() > 1 && selection.is_single_full_object()
@@ -3035,7 +3204,6 @@ void ObjectList::part_selection_changed()
         {
             const ItemType type = m_objects_model->GetItemType(item);
             const wxDataViewItem parent = m_objects_model->GetParent(item);
-            const ItemType parent_type = m_objects_model->GetItemType(parent);
             obj_idx = m_objects_model->GetObjectIdByItem(item);
             ModelObject *object = (*m_objects)[obj_idx];
 
@@ -3437,6 +3605,10 @@ void ObjectList::update_lock_icons_for_model()
 
 bool ObjectList::delete_from_model_and_list(const ItemType type, const int obj_idx, const int sub_obj_idx)
 {
+    // Refused while a calibration test is open
+    if (wxGetApp().plater()->calibration_refuses("delete_item"))
+        return false;
+
     if (type & (itObject | itVolume | itInstance))
     {
         if (type & itObject)
@@ -3463,6 +3635,10 @@ bool ObjectList::delete_from_model_and_list(const ItemType type, const int obj_i
 
 bool ObjectList::delete_from_model_and_list(const std::vector<ItemForDelete> &items_for_delete)
 {
+    // Refused while a calibration test is open
+    if (wxGetApp().plater()->calibration_refuses("delete_items"))
+        return false;
+
     if (items_for_delete.empty())
         return false;
 
@@ -3626,6 +3802,10 @@ static void update_selection(wxDataViewItemArray &sels, ObjectList::SELECTION_MO
 
 void ObjectList::remove()
 {
+    // Refused while a calibration test is open
+    if (wxGetApp().plater()->calibration_refuses("list_remove"))
+        return;
+
     if (GetSelectedItemsCount() == 0)
         return;
 
@@ -3669,6 +3849,7 @@ void ObjectList::remove()
         UnselectAll();
         update_selection(sels, sels_mode, m_objects_model);
 
+        Plater::CrashActionNote crash_note(crash::Action::Delete);
         Plater::TakeSnapshot snapshot = Plater::TakeSnapshot(wxGetApp().plater(), _(L("Delete Selected")));
 
         for (auto &item : sels)
@@ -3691,6 +3872,10 @@ void ObjectList::remove()
 
 void ObjectList::del_layer_range(const t_layer_height_range &range)
 {
+    // Refused while a calibration test is open
+    if (wxGetApp().plater()->calibration_refuses("del_layer_range"))
+        return;
+
     const int obj_idx = get_selected_obj_idx();
     if (obj_idx < 0)
         return;
@@ -3708,10 +3893,12 @@ void ObjectList::del_layer_range(const t_layer_height_range &range)
     select_item(selectable_item);
 }
 
+// The slicer's own minimum for the extruder (0 is the default extruder): a Min layer height of 0 reads as 0.07 mm,
+// and no minimum is under 0.01 mm
 static double get_min_layer_height(const int extruder_idx)
 {
     const DynamicPrintConfig &config = wxGetApp().preset_bundle->printers.get_edited_preset().config;
-    return config.opt_float("min_layer_height", std::max(0, extruder_idx - 1));
+    return Slicing::min_layer_height_from_nozzle(config, std::max(1, extruder_idx));
 }
 
 static double get_max_layer_height(const int extruder_idx)
@@ -3730,6 +3917,10 @@ static double get_max_layer_height(const int extruder_idx)
 // When editing this function, please synchronize the conditions with can_add_new_range_after_current().
 void ObjectList::add_layer_range_after_current(const t_layer_height_range current_range)
 {
+    // Refused while a calibration test is open
+    if (wxGetApp().plater()->calibration_refuses("add_layer_range"))
+        return;
+
     const int obj_idx = get_selected_obj_idx();
     assert(obj_idx >= 0);
     if (obj_idx < 0)
@@ -3770,7 +3961,7 @@ void ObjectList::add_layer_range_after_current(const t_layer_height_range curren
                 const auto old_config = ranges.at(next_range);
                 const coordf_t delta = next_range.second - next_range.first;
                 // Layer height of the current layer.
-                const coordf_t old_min_layer_height = get_min_layer_height(old_config.opt_int("extruder"));
+                const coordf_t old_min_layer_height = get_min_layer_height(old_config.extruder());
                 // Layer height of the layer to be inserted.
                 const coordf_t new_min_layer_height = get_min_layer_height(0);
                 if (delta >= old_min_layer_height + new_min_layer_height - EPSILON)
@@ -3849,7 +4040,7 @@ wxString ObjectList::can_add_new_range_after_current(const t_layer_height_range 
         if (current_range.second == next_range.first)
         {
             if (next_range.second - next_range.first <
-                get_min_layer_height(it_next_range->second.opt_int("extruder")) + get_min_layer_height(0) - EPSILON)
+                get_min_layer_height(it_next_range->second.extruder()) + get_min_layer_height(0) - EPSILON)
                 return _(L("Cannot insert a new layer range after the current layer range.\n"
                            "The next layer range is too thin to be split to two\n"
                            "without violating the minimum layer height."));
@@ -3876,15 +4067,40 @@ void ObjectList::add_layer_item(const t_layer_height_range &range, const wxDataV
     if (obj_idx < 0)
         return;
 
-    const DynamicPrintConfig &config = object(obj_idx)->layer_config_ranges[range].get();
+    // Every range is listed; one without the extruder key shows the default extruder
+    const ModelConfig &config = object(obj_idx)->layer_config_ranges[range];
     if (!config.has("extruder"))
-        return;
+        DBG_COUNT_LOAD("LAYER_RANGE_EXTRUDER_KEY_MISSING");
 
-    m_objects_model->AddLayersChild(layers_item, range, extruder2str(config.opt_int("extruder")), layer_idx);
+    m_objects_model->AddLayersChild(layers_item, range, extruder2str(config.extruder()), layer_idx);
+}
+
+double ObjectList::layer_range_height(const ModelObject &object, const t_layer_height_range &range)
+{
+    const auto it_range = object.layer_config_ranges.find(range);
+    if (it_range != object.layer_config_ranges.end() && it_range->second.has("layer_height"))
+    {
+        const double height = it_range->second.opt_float("layer_height");
+        if (layer_height_usable(height))
+            return height;
+        // The slicer prints a height it cannot step by at the object's layer height, so the list shows that height
+        DBG_COUNT_LOAD("LAYER_RANGE_HEIGHT_UNUSABLE_SHOWN");
+    }
+    else
+        DBG_COUNT_LOAD("LAYER_RANGE_HEIGHT_KEY_MISSING");
+
+    // The height get_default_layer_config gives a new range: the object's own, else the edited print preset's
+    return object.config.has("layer_height")
+               ? object.config.opt_float("layer_height")
+               : wxGetApp().preset_bundle->prints.get_edited_preset().config.opt_float("layer_height");
 }
 
 bool ObjectList::edit_layer_range(const t_layer_height_range &range, coordf_t layer_height)
 {
+    // Refused while a calibration test is open, before the range is looked up and so made
+    if (wxGetApp().plater()->calibration_refuses("edit_layer_height"))
+        return false;
+
     // Use m_selected_object_id instead of get_selected_obj_idx()
     // because of get_selected_obj_idx() return obj_idx for currently selected item.
     // But edit_layer_range(...) function can be called, when Selection in ObjectList could be changed
@@ -3893,10 +4109,10 @@ bool ObjectList::edit_layer_range(const t_layer_height_range &range, coordf_t la
         return false;
 
     ModelConfig *config = &object(obj_idx)->layer_config_ranges[range];
-    if (fabs(layer_height - config->opt_float("layer_height")) < EPSILON)
+    if (fabs(layer_height - layer_range_height(*object(obj_idx), range)) < EPSILON)
         return false;
 
-    const int extruder_idx = config->opt_int("extruder");
+    const int extruder_idx = config->extruder();
 
     if (layer_height >= get_min_layer_height(extruder_idx) && layer_height <= get_max_layer_height(extruder_idx))
     {
@@ -3911,6 +4127,10 @@ bool ObjectList::edit_layer_range(const t_layer_height_range &range, coordf_t la
 bool ObjectList::edit_layer_range(const t_layer_height_range &range, const t_layer_height_range &new_range,
                                   bool dont_update_ui)
 {
+    // Refused while a calibration test is open
+    if (wxGetApp().plater()->calibration_refuses("edit_layer_range"))
+        return false;
+
     // Use m_selected_object_id instead of get_selected_obj_idx()
     // because of get_selected_obj_idx() return obj_idx for currently selected item.
     // But edit_layer_range(...) function can be called, when Selection in ObjectList could be changed
@@ -4634,6 +4854,10 @@ ModelVolume *ObjectList::get_selected_model_volume()
 
 void ObjectList::change_part_type()
 {
+    // Refused while a calibration test is open, before the dialog
+    if (wxGetApp().plater()->calibration_refuses("part_type"))
+        return;
+
     ModelVolume *volume = get_selected_model_volume();
     if (!volume)
         return;
@@ -4706,6 +4930,9 @@ void ObjectList::change_part_type()
 void ObjectList::last_volume_is_deleted(const int obj_idx)
 {
     if (obj_idx < 0 || size_t(obj_idx) >= m_objects->size() || (*m_objects)[obj_idx]->volumes.size() != 1)
+        return;
+    // The list's own fill raises this too: an object of the open calibration test keeps what its builder wrote
+    if (is_calibration_object((*m_objects)[obj_idx]))
         return;
 
     auto volume = (*m_objects)[obj_idx]->volumes.front();
@@ -4828,6 +5055,10 @@ void ObjectList::update_object_list_by_printer_technology()
 
 void ObjectList::instances_to_separated_object(const int obj_idx, const std::set<int> &inst_idxs)
 {
+    // Refused while a calibration test is open
+    if (wxGetApp().plater()->calibration_refuses("instances_to_object"))
+        return;
+
     if ((*m_objects)[obj_idx]->instances.size() == inst_idxs.size())
     {
         instances_to_separated_objects(obj_idx);
@@ -4861,6 +5092,10 @@ void ObjectList::instances_to_separated_object(const int obj_idx, const std::set
 
 void ObjectList::instances_to_separated_objects(const int obj_idx)
 {
+    // Refused while a calibration test is open
+    if (wxGetApp().plater()->calibration_refuses("instances_to_objects"))
+        return;
+
     const int inst_cnt = (*m_objects)[obj_idx]->instances.size();
 
     std::vector<size_t> object_idxs;
@@ -4895,6 +5130,10 @@ void ObjectList::instances_to_separated_objects(const int obj_idx)
 
 void ObjectList::split_instances()
 {
+    // Refused while a calibration test is open
+    if (wxGetApp().plater()->calibration_refuses("split_instances"))
+        return;
+
     const Selection &selection = scene_selection();
     const int obj_idx = selection.get_object_idx();
     if (obj_idx == -1)
@@ -4916,6 +5155,10 @@ void ObjectList::split_instances()
 
 void ObjectList::rename_item()
 {
+    // Refused while a calibration test is open, before the dialog
+    if (wxGetApp().plater()->calibration_refuses("rename_item"))
+        return;
+
     const wxDataViewItem item = GetSelection();
     auto type = m_objects_model->GetItemType(item);
     if (!item || !(type & (itVolume | itObject)))
@@ -4946,6 +5189,10 @@ void ObjectList::rename_item()
 
 void ObjectList::fix_through_winsdk()
 {
+    // Refused while a calibration test is open: the repair never stores the model
+    if (wxGetApp().plater()->calibration_refuses("repair"))
+        return;
+
     // Do not fix anything when a gizmo is open. There might be issues with updates
     // and what is worse, the snapshot time would refer to the internal stack.
     if (!wxGetApp().plater()->canvas3D()->get_gizmos_manager().check_gizmos_closed_except(GLGizmosManager::Undefined))
@@ -5067,6 +5314,10 @@ void ObjectList::fix_through_winsdk()
 
 void ObjectList::simplify()
 {
+    // Refused while a calibration test is open
+    if (wxGetApp().plater()->calibration_refuses("simplify"))
+        return;
+
     auto plater = wxGetApp().plater();
     GLGizmosManager &gizmos_mgr = plater->canvas3D()->get_gizmos_manager();
 
@@ -5189,19 +5440,26 @@ void ObjectList::OnEditingDone(wxDataViewEvent &event)
 
 void ObjectList::set_extruder_for_selected_items(const int extruder) const
 {
+    // Refused while a calibration test is open
+    if (wxGetApp().plater()->calibration_refuses("set_extruder"))
+        return;
+
     wxDataViewItemArray sels;
     GetSelections(sels);
 
     if (sels.empty())
         return;
 
-    take_snapshot(_L("Change Extruders"));
+    take_extruder_snapshot(_L("Change Extruders"), sels.front());
 
     for (const wxDataViewItem &item : sels)
     {
         ModelConfig &config = get_item_config(item);
 
-        if (config.has("extruder"))
+        // A height range keeps its extruder key, 0 for the default extruder, as the list and the range panel read it
+        if (m_objects_model->GetItemType(item) & itLayer)
+            config.set_key_value("extruder", new ConfigOptionInt(extruder));
+        else if (config.has("extruder"))
         {
             if (extruder == 0)
                 config.erase("extruder");
@@ -5302,6 +5560,10 @@ void ObjectList::update_printable_state(int obj_idx, int instance_idx)
 
 void ObjectList::toggle_printable_state()
 {
+    // Refused while a calibration test is open
+    if (wxGetApp().plater()->calibration_refuses("printable"))
+        return;
+
     wxDataViewItemArray sels;
     GetSelections(sels);
     if (sels.IsEmpty())

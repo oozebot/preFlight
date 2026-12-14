@@ -8,6 +8,7 @@
 #include <boost/nowide/iostream.hpp>
 #include <boost/nowide/fstream.hpp>
 #include <boost/dll/runtime_symbol_info.hpp>
+#include <boost/filesystem/operations.hpp>
 
 #include "luminary/core/Prelude.hpp"
 #include "luminary/config/model/Config.hpp"
@@ -19,6 +20,11 @@
 #include "luminary/platform/concurrency/Thread.hpp"
 #include "luminary/platform/host/BlacklistedLibraryCheck.hpp"
 #include "luminary/platform/paths/Paths.hpp"
+// The crash report, and is_gcode_file for the process kind it records.
+#include "luminary/platform/crash/CrashReport.hpp"
+#include "luminary/platform/files/FileIO.hpp"
+// start_process, which decides the process kind from the start's facts.
+#include "luminary/platform/instance/StartFiles.hpp"
 
 #include "CLI.hpp"
 
@@ -202,6 +208,8 @@ static bool read(Data &data, int argc, const char *const argv[])
         {
             // Just bail out if the configuration value is not understood.
             ConfigSubstitutionContext context(ForwardCompatibilitySubstitutionRule::Disable);
+            // A command line value beyond its range is refused by the validation, not held
+            context.hold_to_range = false;
             // Any scalar value of a type different from Bool and String.
             if (!config->set_deserialize_nothrow(opt_key, value, context, false))
             {
@@ -384,6 +392,42 @@ static bool setup_common()
     return true;
 }
 
+#if defined(PREFLIGHT_CRASH_REPORT)
+// The process kind the crash report records, by the rules run() and init_gui_params() use to choose
+// between the console, the GUI and the G-code viewer.
+static crash::ProcessKind crash_process_kind(Data &cli, [[maybe_unused]] const char *argv0)
+{
+#ifdef PREFLIGHT_GUI
+    StartProcessFacts facts;
+#ifndef _WIN32
+    // The name the executable was started under; argv0 is null when the start has no arguments.
+    facts.viewer_name = !gcodeviewer_start_name(argv0).empty();
+#endif
+    facts.viewer_action = cli.actions_config.has("gcodeviewer");
+    // A single existing G-code file opens the viewer, whatever else the command line holds.
+    boost::system::error_code ec;
+    facts.one_gcode_file = !cli.input_config.has("load") && cli.input_files.size() == 1 &&
+                           is_gcode_file(cli.input_files[0]) && boost::filesystem::exists(cli.input_files[0], ec);
+    // No action starts a window, and so does any OpenGL option.
+    facts.starts_window = cli.empty() || (cli.actions_config.empty() && !cli.transform_config.has("cut")) ||
+                          cli.misc_config.has("opengl-aa") || cli.misc_config.has("opengl-version") ||
+                          cli.misc_config.has("opengl-compatibility") || cli.misc_config.has("opengl-debug");
+    switch (start_process(facts))
+    {
+    case StartProcess::Viewer:
+        return crash::ProcessKind::Viewer;
+    case StartProcess::Window:
+        return crash::ProcessKind::Gui;
+    case StartProcess::Console:
+        break;
+    }
+    return crash::ProcessKind::Console;
+#else
+    return crash::ProcessKind::Console;
+#endif
+}
+#endif // PREFLIGHT_CRASH_REPORT
+
 bool setup(Data &cli, int argc, char **argv)
 {
     if (!setup_common())
@@ -408,6 +452,32 @@ bool setup(Data &cli, int argc, char **argv)
         thread_count = cli.misc_config.opt_int("threads");
 
     set_data_dir(cli.misc_config.has("datadir") ? cli.misc_config.opt_string("datadir") : get_default_datadir());
+
+#if defined(PREFLIGHT_CRASH_REPORT)
+    // Install the crash report as soon as its pending file has a place, and register the main thread,
+    // which was named before the report existed.
+    const crash::ProcessKind crash_kind = crash_process_kind(cli, argc > 0 ? argv[0] : nullptr);
+    crash::install({crash_kind, data_dir(), boost::dll::program_location().parent_path().string(),
+                    cli.misc_config.has("show_crash_report")});
+    crash::set_thread_name("preflight_main");
+#if defined(PREFLIGHT_TEST_HOOKS)
+    // PREFLIGHT_CRASH_TEST=<kind>@static_dtor faults in a static destructor, after the clean exit
+    crash::arm_static_destructor_test_point();
+#endif
+
+    // Reports left by console runs that crashed move into the crash folder; each move prints one
+    // stderr line naming the file, and nothing else is shown.
+    if (crash_kind == crash::ProcessKind::Console)
+        for (const crash::PendingCrash &pending : crash::collect_pending(crash::ProcessKind::Console))
+        {
+            const std::string base = crash::move_pending_to_crash_folder(pending);
+            if (!base.empty())
+                boost::nowide::cerr << "A previous preFlight console run crashed; its report is "
+                                    << (boost::filesystem::path(crash::crash_folder(false)) / (base + ".txt")).string()
+                                    << std::endl;
+            crash::mark_seen(pending);
+        }
+#endif // PREFLIGHT_CRASH_REPORT
 
     // #ifdef PREFLIGHT_GUI
     //     if (cli.misc_config.has("webdev")) {

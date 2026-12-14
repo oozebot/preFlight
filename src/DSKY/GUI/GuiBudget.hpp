@@ -42,6 +42,10 @@ void snapshot(const std::string &tag);
 // A trace line that also carries a measured value (a content height, a duration in ms)
 void measure(const std::string &tag, long long value);
 
+// One trace line for something that happened. It leaves the base of the delta columns where it was, and a tab or a
+// line break in the tag is written as a space.
+void event(const std::string &tag);
+
 // Milliseconds since `started`, on the steady clock every duration in the trace is measured with
 long long ms_since(std::chrono::steady_clock::time_point started);
 
@@ -71,9 +75,10 @@ void content_height(const std::string &tag, int height, bool &overflowing);
 // A dialog that PREFLIGHT_AUTO_DISMISS_DIALOGS (a test hook) closed without showing it (a notice with
 // its default button, a question declined: Cancel, else No): logged with its title and traced as
 // "dialog.notice: <title>" or "dialog.question: <title>". A question (a dialog with Yes, No or
-// Cancel) bumps GUI_QUESTION_DIALOG_AUTO_ANSWERED and logs at error level: the switch never agrees to
-// anything, and an automated run is set up so that it never reaches a question.
-void dialog_dismissed(const std::string &title, bool question);
+// Cancel) bumps GUI_QUESTION_DIALOG_AUTO_ANSWERED and logs at error level: the switch agrees to
+// nothing it was not told to, and an automated run is set up so that it never reaches a question.
+// A question PREFLIGHT_AUTO_DISMISS_YES answered Yes (agreed) logs so at warning level instead.
+void dialog_dismissed(const std::string &title, bool question, bool agreed = false);
 #endif
 
 // The override panel had to build its rows on a click (OVERRIDES_OPENED_BEFORE_PREBUILT): the

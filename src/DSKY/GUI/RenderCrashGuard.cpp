@@ -4,9 +4,12 @@
 ///|/
 #include "RenderCrashGuard.hpp"
 
+#include "GUI.hpp"
 #include "I18N.hpp"
+#include "MsgDialog.hpp"
 #include "format.hpp"
 #include "luminary/core/diagnostics/DebugCounters.hpp"
+#include "luminary/platform/crash/CrashReport.hpp"
 #include "luminary/platform/paths/Paths.hpp"
 #include "luminary/platform/process/Process.hpp"
 #include "luminary/presets/app_config/AppConfig.hpp"
@@ -40,12 +43,7 @@ const char *const KEY_LIGHTING = "canvas_lighting_quality";
 const char *const KEY_SSAA = "canvas_ssaa_scale";
 const char *const KEY_MSAA = "canvas_msaa";
 
-// Each value's GPU cost in order, to tell a lighter setting from a heavier one
-int lighting_weight(const std::string &value)
-{
-    return value == "basic" ? 0 : value == "full" ? 2 : 1;
-}
-
+// The supersampling scale and the MSAA sample count, to tell a heavier value from a lighter one
 double ssaa_weight(const std::string &value)
 {
     char *end = nullptr;
@@ -62,14 +60,11 @@ int msaa_weight(const std::string &value)
     return samples > 0 ? samples : 8;
 }
 
-bool lighter(const std::string &key, const std::string &now, const std::string &before)
-{
-    if (key == KEY_LIGHTING)
-        return lighting_weight(now) < lighting_weight(before);
-    if (key == KEY_SSAA)
-        return ssaa_weight(now) < ssaa_weight(before);
-    return msaa_weight(now) < msaa_weight(before);
-}
+// Each setting's AppConfig key and the Settings member that holds it
+const std::pair<const char *, std::string RenderCrashGuard::Settings::*> SETTING_KEYS[] = {
+    {KEY_LIGHTING, &RenderCrashGuard::Settings::lighting},
+    {KEY_SSAA, &RenderCrashGuard::Settings::ssaa},
+    {KEY_MSAA, &RenderCrashGuard::Settings::msaa}};
 
 RenderCrashGuard::Settings settings_of(const AppConfig &config, const std::string &msaa)
 {
@@ -91,7 +86,7 @@ std::string marker_text(int rung, const RenderCrashGuard::Settings &settings)
     return out.str();
 }
 
-// A marker that cannot be read is still a session that ended while drawing; its rung is 0 and its settings unknown
+// A marker that cannot be read is still a session that ended unproven; its rung is 0 and its settings unknown
 void parse_marker(const std::string &text, int &rung, RenderCrashGuard::Settings &settings)
 {
     std::istringstream in(text);
@@ -115,31 +110,22 @@ void parse_marker(const std::string &text, int &rung, RenderCrashGuard::Settings
     }
 }
 
-// Lowers the render settings in AppConfig to the rung; true when a value changed. Rungs are cumulative, so a rescue
-// whose lowered values never reached the disk is repeated by the next rung.
-bool apply_rung(AppConfig &config, int rung)
+// The settings the rung lowers `settings` to. Rungs are cumulative, so a lowering whose values never reached the disk
+// is repeated by the next rung.
+RenderCrashGuard::Settings lowered_to(RenderCrashGuard::Settings settings, int rung)
 {
-    bool changed = false;
-    auto lower = [&config, &changed](const char *key, const std::string &value)
-    {
-        if (config.get(key) != value)
-        {
-            config.set(key, value);
-            changed = true;
-        }
-    };
-    if (config.get(KEY_LIGHTING) == "full")
-        lower(KEY_LIGHTING, "enhanced");
-    if (ssaa_weight(config.get(KEY_SSAA)) > 1.0)
-        lower(KEY_SSAA, "off");
-    if (msaa_weight(config.get(KEY_MSAA)) > msaa_weight("auto"))
-        lower(KEY_MSAA, "auto");
+    if (settings.lighting == "full")
+        settings.lighting = "enhanced";
+    if (ssaa_weight(settings.ssaa) > 1.0)
+        settings.ssaa = "off";
+    if (msaa_weight(settings.msaa) > msaa_weight("auto"))
+        settings.msaa = "auto";
     if (rung >= 2)
     {
-        lower(KEY_LIGHTING, "basic");
-        lower(KEY_MSAA, "0");
+        settings.lighting = "basic";
+        settings.msaa = "0";
     }
-    return changed;
+    return settings;
 }
 
 std::string setting_label(const std::string &key)
@@ -189,6 +175,74 @@ std::string value_label(const std::string &key, const std::string &value)
     if (value == "16")
         return _u8L("16x");
     return value;
+}
+
+// How a session whose marker was left ended, from its process's crash report
+enum class SessionEnd
+{
+    Drawing,    // a fault while a frame of the 3D view was open
+    NotDrawing, // a fault elsewhere, on the UI thread or a thread preFlight registered
+    Unknown,    // no report (the report switched off, a debugger, a kill, a hang or a power loss), or a fault outside
+                // a frame on a thread preFlight did not register, such as a driver's worker
+};
+
+// Returns the markers' folder. It is outside the cache folder, which a configuration import copies from another
+// installation.
+boost::filesystem::path marker_dir()
+{
+    return boost::filesystem::path(Luminary::data_dir()) / "renderer";
+}
+
+// "editor_" or "gcodeviewer_": each app mode rescues the AppConfig it reads
+std::string marker_prefix(bool editor)
+{
+    return editor ? "editor_" : "gcodeviewer_";
+}
+
+SessionEnd session_end(uint32_t pid, const std::vector<Luminary::crash::PendingCrash> &pending)
+{
+    SessionEnd end = SessionEnd::Unknown;
+    if (pid == 0)
+        return end;
+    bool foreign = false;
+    for (const Luminary::crash::PendingCrash &report : pending)
+    {
+        if (report.pid != pid || !report.has_report)
+            continue;
+        if (report.drawing)
+            return SessionEnd::Drawing;
+        // A driver's thread can fault just after a frame closed, so its report does not rule out drawing
+        if (report.foreign_thread)
+            foreign = true;
+        else
+            end = SessionEnd::NotDrawing;
+    }
+    return foreign ? SessionEnd::Unknown : end;
+}
+
+// The question, asked before any window of the application exists. Lower settings is the Yes button; Keep settings
+// is the No button and the default, which Escape, closing the window and the test hooks' dismissal also answer.
+bool ask_to_lower(bool drawing, const RenderCrashGuard::Settings &before, const RenderCrashGuard::Settings &after)
+{
+    std::string text = drawing
+                           ? _u8L("preFlight crashed while drawing the 3D view. Lower the graphics settings one step?")
+                           : _u8L("preFlight crashed before the 3D view loaded. If this keeps happening, lowering "
+                                  "the graphics settings may help. Lower them one step?");
+    text += "\n";
+    for (const auto &[key, member] : SETTING_KEYS)
+    {
+        if (before.*member == after.*member)
+            continue;
+        // TRN A graphics setting the startup question offers to lower. %1% is the setting, %2% its value now, %3%
+        // the value it would be lowered to.
+        text += "\n" + format(_u8L("%1%: %2% to %3%."), setting_label(key), value_label(key, before.*member),
+                              value_label(key, after.*member));
+    }
+    RichMessageDialog dialog(nullptr, from_u8(text), _L("Graphics settings"),
+                             wxYES_NO | wxNO_DEFAULT | wxICON_QUESTION);
+    dialog.SetYesNoLabels(_L("Lower settings"), _L("Keep settings"));
+    dialog.SetEscapeId(wxID_NO);
+    return dialog.ShowModal() == wxID_YES;
 }
 
 #ifdef _WIN32
@@ -331,21 +385,71 @@ RenderCrashGuard::Settings RenderCrashGuard::current_settings(const AppConfig &c
     return settings_of(config, m_session_msaa);
 }
 
-void RenderCrashGuard::start_session(AppConfig &config, bool editor)
+bool RenderCrashGuard::marker_exists(bool editor, uint32_t pid)
 {
-    // Outside the cache folder, which a configuration import copies from another installation
-    m_dir = boost::filesystem::path(Luminary::data_dir()) / "renderer";
-    m_prefix = editor ? "editor_" : "gcodeviewer_";
-    m_path = m_dir / (m_prefix + std::to_string(Luminary::get_current_pid()) + ".ini");
+    if (pid == 0)
+        return false;
+    boost::system::error_code ec;
+    return boost::filesystem::exists(marker_dir() / (marker_prefix(editor) + std::to_string(pid) + ".ini"), ec);
+}
+
+void RenderCrashGuard::set_paths(bool editor)
+{
+    m_dir = marker_dir();
+    m_prefix = marker_prefix(editor);
+#ifdef __linux__
+    // The process id a crash report names; get_current_pid() is a random instance id there
+    const unsigned pid = unsigned(::getpid());
+#else
+    const unsigned pid = Luminary::get_current_pid();
+#endif
+    m_path = m_dir / (m_prefix + std::to_string(pid) + ".ini");
+}
+
+void RenderCrashGuard::ask_after_crash(AppConfig &config, bool editor)
+{
+    if (m_asked)
+        return;
+    m_asked = true;
+    set_paths(editor);
 
     const std::vector<Marker> dead = take_dead_markers();
-    if (!dead.empty())
+    if (dead.empty())
+        return;
+
+    // Each dead session is matched by its PID with the crash report its process left, which the crash notice shows
+    // later in this launch
+    const std::vector<Luminary::crash::PendingCrash> pending = Luminary::crash::collect_pending(
+        Luminary::crash::ProcessKind::Gui);
+    const Marker *drawing = nullptr;
+    const Marker *unknown = nullptr;
+    for (const Marker &marker : dead)
     {
-        // Instances that ended together leave one marker each; the highest rung carries on
-        const auto crashed = std::max_element(dead.begin(), dead.end(),
-                                              [](const Marker &a, const Marker &b) { return a.rung < b.rung; });
-        rescue(config, *crashed);
+        // Instances that ended together leave one marker each; the highest rung carries on, whatever the answer
+        m_rung = std::max(m_rung, marker.rung);
+        const SessionEnd end = session_end(marker.pid, pending);
+        if (end == SessionEnd::NotDrawing)
+        {
+            // The crash report places the fault outside drawing: nothing about graphics is asked or changed
+            DBG_COUNT_LOAD("RENDER_CRASH_GUARD_NOT_DRAWING");
+            BOOST_LOG_TRIVIAL(warning) << "Render crash guard: the session of process " << marker.pid
+                                       << " ended with unproven render settings " << describe(marker.settings)
+                                       << ", but its crash report places the fault outside drawing";
+            continue;
+        }
+        const Marker *&kept = end == SessionEnd::Drawing ? drawing : unknown;
+        if (kept == nullptr || marker.rung > kept->rung)
+            kept = &marker;
     }
+    if (drawing != nullptr)
+        offer_lower(config, *drawing, true);
+    else if (unknown != nullptr)
+        offer_lower(config, *unknown, false);
+}
+
+void RenderCrashGuard::start_session(AppConfig &config, bool editor)
+{
+    ask_after_crash(config, editor);
 
     m_session_msaa = config.get(KEY_MSAA);
     m_started = true;
@@ -397,53 +501,68 @@ std::vector<RenderCrashGuard::Marker> RenderCrashGuard::take_dead_markers() cons
             BOOST_LOG_TRIVIAL(error) << "Render crash guard: the marker " << path.string()
                                      << " could not be deleted and will be read again at the next launch";
         Marker marker;
+        // <prefix><pid>.ini
+        marker.pid = uint32_t(std::strtoul(path.filename().string().c_str() + m_prefix.size(), nullptr, 10));
         parse_marker(text, marker.rung, marker.settings);
         dead.push_back(marker);
     }
     return dead;
 }
 
-void RenderCrashGuard::rescue(AppConfig &config, const Marker &crashed)
+void RenderCrashGuard::offer_lower(AppConfig &config, const Marker &crashed, bool drawing)
 {
+    const char *const how = drawing ? "while drawing" : "without a crash report that rules out drawing";
     const Settings before = settings_of(config, config.get(KEY_MSAA));
-    // Past the last rung nothing changes
-    const bool past_last_rung = crashed.rung >= MAX_RUNG;
-    int rung = MAX_RUNG;
-    if (!past_last_rung)
+    // Past the last rung nothing is offered
+    Settings after = before;
+    int rung = crashed.rung + 1;
+    if (crashed.rung < MAX_RUNG)
     {
-        rung = crashed.rung + 1;
-        bool changed = apply_rung(config, rung);
+        after = lowered_to(before, rung);
         // A rung that changes nothing would start this session with the settings that just ended one
-        if (!changed && rung < MAX_RUNG && crashed.settings == before)
-            changed = apply_rung(config, ++rung);
-        // On the disk before the canvases are created, in case this session ends the same way
-        if (changed)
-            config.save();
+        if (after == before && rung < MAX_RUNG && crashed.settings == before)
+            after = lowered_to(before, ++rung);
     }
-    m_rung = rung;
-
-    const Settings after = settings_of(config, config.get(KEY_MSAA));
-    // Named: each setting now lighter than the session that ended drew with, or than AppConfig held
-    const std::pair<const char *, std::string Settings::*> keys[] = {{KEY_LIGHTING, &Settings::lighting},
-                                                                     {KEY_SSAA, &Settings::ssaa},
-                                                                     {KEY_MSAA, &Settings::msaa}};
-    if (!past_last_rung)
-        for (const auto &[key, member] : keys)
-            if (lighter(key, after.*member, crashed.settings.*member) || lighter(key, after.*member, before.*member))
-                m_lowered.emplace_back(key, after.*member);
-
-    if (m_lowered.empty())
+    if (after == before)
     {
         // Past the last rung, or already as low as the ladder goes: this session starts as the one that ended
         DBG_COUNT_LOAD("RENDER_CRASH_GUARD_EXHAUSTED");
-        BOOST_LOG_TRIVIAL(error) << "Render crash guard: the previous session ended while drawing with "
+        BOOST_LOG_TRIVIAL(error) << "Render crash guard: the previous session ended " << how << " with "
                                  << describe(crashed.settings) << " at rescue rung " << crashed.rung
-                                 << "; nothing lower is left, render settings stay " << describe(after);
+                                 << "; nothing lower is left, render settings stay " << describe(before);
         return;
     }
-    DBG_COUNT_LOAD("RENDER_CRASH_GUARD_RESCUE");
-    BOOST_LOG_TRIVIAL(warning) << "Render crash guard: the previous session ended while drawing with "
-                               << describe(crashed.settings) << "; rescue rung " << rung << " changed "
+
+    if (drawing)
+    {
+        DBG_COUNT_LOAD("RENDER_CRASH_GUARD_ASK_DRAWING");
+    }
+    else
+    {
+        DBG_COUNT_LOAD("RENDER_CRASH_GUARD_ASK_UNCERTAIN");
+    }
+    if (!ask_to_lower(drawing, before, after))
+    {
+        // The next crash with these settings offers the same rung again
+        DBG_COUNT_LOAD("RENDER_CRASH_GUARD_KEEP");
+        BOOST_LOG_TRIVIAL(warning) << "Render crash guard: the previous session ended " << how << " with "
+                                   << describe(crashed.settings) << "; the user kept " << describe(before);
+        return;
+    }
+
+    DBG_COUNT_LOAD("RENDER_CRASH_GUARD_LOWER");
+    for (const auto &[key, member] : SETTING_KEYS)
+        if (after.*member != before.*member)
+        {
+            config.set(key, after.*member);
+            m_lowered.emplace_back(key, after.*member);
+        }
+    // On the disk before the canvases are created, in case this session ends the same way
+    config.save();
+    m_rung = rung;
+    m_lowered_uncertain = !drawing;
+    BOOST_LOG_TRIVIAL(warning) << "Render crash guard: the previous session ended " << how << " with "
+                               << describe(crashed.settings) << "; the user lowered rescue rung " << rung << ", "
                                << describe(before) << " to " << describe(after);
 }
 
@@ -457,7 +576,7 @@ void RenderCrashGuard::arm(const Settings &settings)
         BOOST_LOG_TRIVIAL(debug) << "Render crash guard: armed for " << describe(settings) << ", rung " << m_rung;
         return;
     }
-    // These settings run unguarded: a crash under them is not rescued at the next launch
+    // These settings run unguarded: a crash under them is not asked about at the next launch
     DBG_COUNT_LOAD("RENDER_CRASH_GUARD_WRITE_FAILED");
     BOOST_LOG_TRIVIAL(error) << "Render crash guard: the marker " << m_path.string() << " could not be written";
 }
@@ -506,7 +625,7 @@ void RenderCrashGuard::delete_marker()
 #endif
     if (!deleted)
     {
-        // The next launch reads the marker as a session that ended while drawing
+        // The next launch reads the marker as a session that ended unproven without a crash report, and asks
         DBG_COUNT_LOAD("RENDER_CRASH_GUARD_DELETE_FAILED");
         BOOST_LOG_TRIVIAL(error) << "Render crash guard: the marker " << m_path.string() << " could not be deleted";
     }
@@ -576,8 +695,12 @@ std::string RenderCrashGuard::rescue_notice() const
 {
     if (m_lowered.empty())
         return {};
-    std::string text = _u8L(
-        "preFlight closed unexpectedly while drawing the 3D view. These render settings were lowered:");
+    // The user chose Lower at startup; without a crash report the end is not named as drawing
+    std::string text = m_lowered_uncertain
+                           ? _u8L("preFlight crashed before the 3D view loaded. These graphics settings were "
+                                  "lowered:")
+                           : _u8L("preFlight crashed while drawing the 3D view. These graphics settings were "
+                                  "lowered:");
     for (const auto &[key, value] : m_lowered)
         text += "\n" + setting_label(key) + ": " + value_label(key, value);
     text += "\n" + format(_u8L("They can be changed back in %1%."), _u8L("Preferences") + " > " + _u8L("Performance"));

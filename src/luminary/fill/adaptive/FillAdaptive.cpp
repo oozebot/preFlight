@@ -1553,9 +1553,9 @@ void Filler::_fill_surface_single(const FillParams &params, unsigned int thickne
 #endif /* ADAPTIVE_CUBIC_INFILL_DEBUG_OUTPUT */
 
     const auto hook_length = coordf_t(
-        std::min<float>(std::numeric_limits<coord_t>::max(), scale_(params.anchor_length)));
+        std::min<float>(float(std::numeric_limits<coord_t>::max()), scale_(params.anchor_length)));
     const auto hook_length_max = coordf_t(
-        std::min<float>(std::numeric_limits<coord_t>::max(), scale_(params.anchor_length_max)));
+        std::min<float>(float(std::numeric_limits<coord_t>::max()), scale_(params.anchor_length_max)));
 
     size_t pre_hooks = all_polylines.size();
     Polylines all_polylines_with_hooks = all_polylines.size() > 1

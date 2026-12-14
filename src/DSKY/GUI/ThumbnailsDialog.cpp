@@ -44,6 +44,20 @@ static void theme_panel(wxWindow *win)
     win->SetForegroundColour(UIColors::PanelForeground());
 }
 
+// Paint the column header band and its labels.
+static void theme_header(wxWindow *win)
+{
+    win->SetBackgroundColour(UIColors::HeaderBackground());
+    win->SetForegroundColour(UIColors::PanelForeground());
+}
+
+// Paint the table body (the rows area, a row's panel and its labels) with the input background.
+static void theme_table(wxWindow *win)
+{
+    win->SetBackgroundColour(UIColors::InputBackground());
+    win->SetForegroundColour(UIColors::PanelForeground());
+}
+
 // Lenient parse of a single "WxH/FORMAT" token. Returns false if width/height are missing or non-numeric.
 // The format part is optional and may be unknown; the caller maps it onto the dropdown.
 static bool parse_entry(const std::string &token, int &width, int &height, std::string &format)
@@ -132,25 +146,26 @@ ThumbnailsDialog::ThumbnailsDialog(wxWindow *parent, const std::string &value)
     theme_panel(hint);
     main_sizer->Add(hint, 0, wxALL, em);
 
-    // Column headers above the table.
+    // Column headers in the widths of the row's controls, on a band that spans the table
+    auto *header = new wxPanel(this, wxID_ANY);
     auto *header_sizer = new wxBoxSizer(wxHORIZONTAL);
     auto add_header = [&](const wxString &text, int width)
     {
-        auto *label = new wxStaticText(this, wxID_ANY, text, wxDefaultPosition, wxSize(width, -1));
-        theme_panel(label);
+        auto *label = new wxStaticText(header, wxID_ANY, text, wxDefaultPosition, wxSize(width, -1));
         header_sizer->Add(label, 0, wxALIGN_CENTER_VERTICAL | wxRIGHT, em / 2);
     };
     add_header(_(L("Width")), 7 * em);
     add_header(wxString(" "), 1 * em);
     add_header(_(L("Height")), 7 * em);
     add_header(_(L("Format")), 9 * em);
-    main_sizer->Add(header_sizer, 0, wxLEFT | wxRIGHT, em);
+    header->SetSizer(header_sizer);
+    main_sizer->Add(header, 0, wxEXPAND | wxLEFT | wxRIGHT, em);
 
     // Custom scrollable panel (themed scrollbar + warm background), not a native wxScrolledWindow.
     m_rows_panel = new ScrollablePanel(this, wxID_ANY);
     m_rows_panel->SetMinSize(wxSize(46 * em, 14 * em));
-    m_rows_panel->SetBackgroundColour(UIColors::PanelBackground());
-    theme_panel(m_rows_panel->GetContentPanel());
+    theme_table(m_rows_panel);
+    theme_table(m_rows_panel->GetContentPanel());
     m_rows_sizer = new wxBoxSizer(wxVERTICAL);
     m_rows_panel->SetSizer(m_rows_sizer); // delegates to the content panel
     main_sizer->Add(m_rows_panel, 1, wxEXPAND | wxLEFT | wxRIGHT, em);
@@ -196,6 +211,19 @@ ThumbnailsDialog::ThumbnailsDialog(wxWindow *parent, const std::string &value)
     this->Bind(wxEVT_CLOSE_WINDOW, [this](wxCloseEvent &) { EndModal(wxID_CANCEL); });
 
     wxGetApp().UpdateDlgDarkUI(this, true); // dark title bar + remove the native size grip
+    // The pass above gives every child the input colour; the text, the header band and the table
+    // body take their own colours back, so the text has no box and the band spans the table
+    theme_panel(hint);
+    theme_header(header);
+    for (wxWindow *child : header->GetChildren())
+        theme_header(child);
+    theme_table(m_rows_panel);
+    theme_table(m_rows_panel->GetContentPanel());
+    for (const auto &row : m_rows)
+    {
+        theme_table(row->panel);
+        theme_table(row->cross);
+    }
     SetSizer(main_sizer);
     main_sizer->SetSizeHints(this);
     this->CenterOnParent();
@@ -208,7 +236,7 @@ void ThumbnailsDialog::add_row(int width, int height, const std::string &format)
     auto row = std::make_unique<Row>();
 
     row->panel = new wxPanel(content, wxID_ANY);
-    theme_panel(row->panel);
+    theme_table(row->panel);
     auto *row_sizer = new wxBoxSizer(wxHORIZONTAL);
 
     row->width = new SpinInput(row->panel, wxEmptyString, "", wxDefaultPosition, wxSize(7 * em, -1),
@@ -216,9 +244,9 @@ void ThumbnailsDialog::add_row(int width, int height, const std::string &format)
                                std::clamp(width, THUMB_MIN, THUMB_MAX));
     row_sizer->Add(row->width, 0, wxALIGN_CENTER_VERTICAL | wxRIGHT, em / 2);
 
-    auto *cross = new wxStaticText(row->panel, wxID_ANY, "x");
-    theme_panel(cross);
-    row_sizer->Add(cross, 0, wxALIGN_CENTER_VERTICAL | wxRIGHT, em / 2);
+    row->cross = new wxStaticText(row->panel, wxID_ANY, "x");
+    theme_table(row->cross);
+    row_sizer->Add(row->cross, 0, wxALIGN_CENTER_VERTICAL | wxRIGHT, em / 2);
 
     row->height = new SpinInput(row->panel, wxEmptyString, "", wxDefaultPosition, wxSize(7 * em, -1),
                                 wxTE_PROCESS_ENTER | wxSP_ARROW_KEYS, THUMB_MIN, THUMB_MAX,
@@ -263,6 +291,10 @@ void ThumbnailsDialog::add_row(int width, int height, const std::string &format)
     row_sizer->Add(remove_btn, 0, wxALIGN_CENTER_VERTICAL);
 
     row->panel->SetSizer(row_sizer);
+    // The dialog-wide dark pass ran before this row existed; its inputs take the input colours here
+    wxGetApp().UpdateDarkUI(row->width);
+    wxGetApp().UpdateDarkUI(row->height);
+    wxGetApp().UpdateDarkUI(row->format);
     m_rows.push_back(std::move(row));
 
     relayout_rows();

@@ -1,0 +1,161 @@
+--- a/src/tbbmalloc_proxy/function_replacement.h
++++ b/src/tbbmalloc_proxy/function_replacement.h
+@@ -42,6 +42,8 @@
+ FRR_TYPE ReplaceFunctionW(const wchar_t *dllName, const char *funcName, FUNCPTR newFunc, const char ** opcodes, FUNCPTR* origFunc=nullptr);
+ 
+ bool IsPrologueKnown(const char* dllName, const char *funcName, const char **opcodes, HMODULE module);
++bool IsPrologueKnownNoLog(const char *funcName, const char **opcodes, HMODULE module);
++void RecordReplacementRefusal(const char *dllName, const char *funcName, const char *reason);
+ FRR_TYPE ProbeFunction(const char* dllName, const char *funcName, HMODULE module);
+ 
+ // Utilities to convert between ADDRESS and LPVOID
+--- a/src/tbbmalloc_proxy/function_replacement.cpp
++++ b/src/tbbmalloc_proxy/function_replacement.cpp
+@@ -446,8 +446,10 @@
+         if ( *codePtr == 0xE9 ){ // JMP relative instruction
+             // For the special case when a system function consists of a single near jump,
+             // instead of moving it somewhere we use the target of the jump as the original function.
+-            unsigned offsetInJmp = *(unsigned*)(codePtr + 1);
+-            *origFunc = (void*)(Ptr2Addrint(inpAddr) + offsetInJmp + SIZE_OF_RELJUMP);
++            // The displacement is a signed 32-bit value: the target may lie below the entry.
++            INT32 offsetInJmp;
++            memcpy(&offsetInJmp, codePtr + 1, sizeof(offsetInJmp));
++            *origFunc = Addrint2Ptr(Ptr2Addrint(inpAddr) + SIZE_OF_RELJUMP + (UINT_PTR)(INT_PTR)offsetInJmp);
+             origFunc = nullptr; // now it must be ignored by InsertTrampoline32/64
+         } else {
+             // find the right opcode pattern
+@@ -568,6 +570,24 @@
+     return CheckOpcodes( opcodes, (void*)inpFunc, /*abortOnError=*/false, &functionInfo) != 0;
+ }
+ 
++// The same test as IsPrologueKnown, without a record in the replacement log
++bool IsPrologueKnownNoLog(const char *funcName, const char **opcodes, HMODULE module)
++{
++    FARPROC inpFunc = GetProcAddress(module, funcName);
++
++    if (!inpFunc)
++        return false;
++
++    return CheckOpcodes( opcodes, (void*)inpFunc, /*abortOnError=*/false, nullptr) != 0;
++}
++
++// Records a refusal of the dry run in the replacement log, with its reason
++void RecordReplacementRefusal(const char *dllName, const char *funcName, const char *reason)
++{
++    FunctionInfo functionInfo = { funcName, dllName };
++    Log::record(functionInfo, reason, /*status*/ false);
++}
++
+ // Dry run of the steps of ReplaceFunction that can fail for reasons other than the opcode
+ // dictionary: the export must exist, its code page must accept the protection change the
+ // trampoline insertion makes, and a location within jump distance must be obtainable and
+--- a/src/tbbmalloc_proxy/proxy.cpp
++++ b/src/tbbmalloc_proxy/proxy.cpp
+@@ -346,6 +346,7 @@
+ #if !__TBB_WIN8UI_SUPPORT
+ 
+ #include <stdio.h>
++#include <string.h>
+ 
+ #include "function_replacement.h"
+ 
+@@ -680,6 +681,75 @@
+     return false;
+ }
+ 
++// A refusal of the dry run: one record in the replacement log and the skip line on stderr
++static bool RefuseReplacement(const unicode_char_t *dllName, const char *funcName, const char *reason)
++{
++    RecordReplacementRefusal(dllName, funcName, reason);
++    fprintf(stderr, "TBBmalloc: skip allocation functions replacement in " WCHAR_SPEC ": %s for function %s\n",
++            dllName, reason, funcName);
++    return false;
++}
++
++// The target of an entry that is a single near jump, with the displacement read as a signed 32-bit
++// value as InsertTrampoline reads it; nullptr when the entry does not start with a near jump.
++static void *RelJumpTarget(void *entry)
++{
++    const unsigned char *code = (const unsigned char *)entry;
++    if (!code || code[0] != 0xE9)
++        return nullptr;
++    INT32 displacement;
++    memcpy(&displacement, code + 1, sizeof(displacement));
++    return (void *)((UINT_PTR)code + SIZE_OF_RELJUMP + (UINT_PTR)(INT_PTR)displacement);
++}
++
++// True when addr lies on a committed, executable page of the module's own image
++static bool IsModuleCode(const void *addr, HMODULE module)
++{
++    MEMORY_BASIC_INFORMATION info;
++    if (VirtualQuery(addr, &info, sizeof(info)) != sizeof(info))
++        return false;
++    const DWORD execute = PAGE_EXECUTE | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY;
++    return info.State == MEM_COMMIT && info.Type == MEM_IMAGE && info.AllocationBase == (PVOID)module &&
++           (info.Protect & execute) != 0;
++}
++
++// When an entry with a kept original is a single near jump, InsertTrampoline keeps the jump's target as
++// the original, so that target must be code of the module itself.
++static bool KeptOriginalTargetIsCode(const unicode_char_t *dllName, HMODULE module, const char *funcName)
++{
++    FARPROC entry = GetProcAddress(module, funcName);
++    void *target = entry ? RelJumpTarget((void *)entry) : nullptr;
++    if (!target || IsModuleCode(target, module))
++        return true;
++    return RefuseReplacement(dllName, funcName, "jump target outside the module's code");
++}
++
++// When _msize is a single near jump, its kept original is the jump's target: a block from the module's
++// own malloc is sized by the entry and by the target, and both answers must be equal and cover the block.
++static bool KeptMsizeAgrees(const unicode_char_t *dllName, HMODULE module)
++{
++    typedef void *(*malloc_func)(size_t);
++    typedef void (*free_func)(void *);
++    typedef size_t (*msize_func)(void *);
++
++    FARPROC entry = GetProcAddress(module, "_msize");
++    void *target = entry ? RelJumpTarget((void *)entry) : nullptr;
++    if (!target)
++        return true;
++
++    malloc_func moduleMalloc = (malloc_func)GetProcAddress(module, "malloc");
++    free_func moduleFree = (free_func)GetProcAddress(module, "free");
++    void *block = moduleMalloc && moduleFree ? moduleMalloc(100) : nullptr;
++    if (!block)
++        return RefuseReplacement(dllName, "_msize", "probe block not allocated");
++    const size_t byEntry = ((msize_func)entry)(block);
++    const size_t byTarget = ((msize_func)target)(block);
++    moduleFree(block);
++    if (byEntry != byTarget || byEntry < 100)
++        return RefuseReplacement(dllName, "_msize", "kept original answers differently");
++    return true;
++}
++
+ // A required function that cannot be replaced after earlier ones in the same module already
+ // were leaves the process with a split allocator, which is why ReplaceFunctionWithStore aborts.
+ // This dry-runs every replacement the module is about to receive (the same functions as
+@@ -714,6 +784,23 @@
+                 return false;
+     }
+ 
++    // Every kept original that is a single near jump must land in the module's own code
++    const char *keptFuncName[] = {"free", "_msize", "_aligned_free", "_aligned_msize", 0};
++    for (int i=0; keptFuncName[i]; i++)
++        if (!KeptOriginalTargetIsCode(dllName, module, keptFuncName[i]))
++            return false;
++    if (strcmp(dllName, "ucrtbase.dll") == 0) {
++        // _o_free and _free_base keep an original only when their prologue is known
++        const char *keptIfKnownFuncName[] = {"_o_free", "_free_base", 0};
++        for (int i=0; keptIfKnownFuncName[i]; i++)
++            if (IsPrologueKnownNoLog(keptIfKnownFuncName[i], known_bytecodes, module) &&
++                !KeptOriginalTargetIsCode(dllName, module, keptIfKnownFuncName[i]))
++                return false;
++    }
++
++    if (!KeptMsizeAgrees(dllName, module))
++        return false;
++
+     return true;
+ }
+ 

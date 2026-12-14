@@ -58,7 +58,6 @@ public:
     boost::filesystem::path get_download_path() const;
 
 private:
-    wxCheckBox *cbox_run;
     wxTextCtrl *txtctrl_path;
     wxString filename;
 };
@@ -164,4 +163,3 @@ public:
 };
 
 } // namespace DSKY
-

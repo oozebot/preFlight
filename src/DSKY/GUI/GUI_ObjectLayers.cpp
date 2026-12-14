@@ -12,16 +12,34 @@
 #include "luminary/model/scene/Model.hpp"
 #include "GLCanvas3D.hpp"
 #include "Plater.hpp"
+#include "GuiTestHooks.hpp" // PREFLIGHT_DOOR_NAME: the names the test hooks reach a range's controls by
 
 #include <boost/algorithm/string.hpp>
+#include <boost/nowide/fstream.hpp>
 
 #include "I18N.hpp"
 
+#include <wx/stattext.h>
 #include <wx/wupdlock.h>
 
 namespace DSKY
 {
 using namespace Luminary;
+
+// Every range row of the grid goes, its controls with it, as update_layers_list clears them; the legend stays
+static void clear_range_rows(wxFlexGridSizer *grid)
+{
+    const int cols = grid->GetEffectiveColsCount();
+    for (int idx = int(grid->GetItemCount()) - 1; idx >= cols; idx--)
+    {
+        wxSizerItem *t = grid->GetItem(idx);
+        if (t->IsSizer())
+            t->GetSizer()->Clear(true);
+        else
+            t->DeleteWindows();
+        grid->Remove(idx);
+    }
+}
 
 ObjectLayers::ObjectLayers(wxWindow *parent) : OG_Settings(parent, true)
 {
@@ -147,11 +165,13 @@ wxSizer *ObjectLayers::create_layer(const t_layer_height_range &range, PlusMinus
 
     // Add control for the "Layer height"
 
-    editor = new LayerRangeEditor(this,
-                                  double_to_string(
-                                      m_object->layer_config_ranges[range].option("layer_height")->getFloat()),
+    editor = new LayerRangeEditor(this, double_to_string(ObjectList::layer_range_height(*m_object, range)),
                                   etLayerHeight, set_focus_data, [range](coordf_t layer_height, bool, bool)
                                   { return wxGetApp().obj_list()->edit_layer_range(range, layer_height); });
+    // Named by the range's position among the object's ranges
+    PREFLIGHT_DOOR_NAME(editor, "door.layers.height." +
+                                    std::to_string(std::distance(m_object->layer_config_ranges.begin(),
+                                                                 m_object->layer_config_ranges.find(range))));
 
     select_editor(editor, is_last_edited_range);
 
@@ -177,6 +197,10 @@ void ObjectLayers::create_layers_list()
         del_btn->SetToolTip(_L("Remove layer range"));
 
         auto add_btn = new PlusMinusButton(m_parent, m_bmp_add, range);
+        // Named by the range's position among the object's ranges
+        PREFLIGHT_DOOR_NAME(add_btn, "door.layers.add." +
+                                         std::to_string(std::distance(m_object->layer_config_ranges.begin(),
+                                                                      m_object->layer_config_ranges.find(range))));
         wxString tooltip = wxGetApp().obj_list()->can_add_new_range_after_current(range);
         add_btn->SetToolTip(tooltip.IsEmpty() ? _L("Add layer range") : tooltip);
         add_btn->Enable(tooltip.IsEmpty());
@@ -246,11 +270,100 @@ void ObjectLayers::update_scene_from_editor_selection() const
 
 void ObjectLayers::UpdateAndShow(const bool show)
 {
-    if (show)
+    // A calibration test's object shows one sentence in the place of its range rows and no control: the test sets
+    // its settings. The legend goes with the rows it heads.
+    ObjectList *list = wxGetApp().obj_list();
+    const wxString calibration = show && list != nullptr
+                                     ? calibration_line_text(list->object(list->get_selected_obj_idx()))
+                                     : wxString();
+    if (!calibration.IsEmpty())
+    {
+        clear_range_rows(m_grid_sizer);
+        auto *sentence = new wxStaticText(m_parent, wxID_ANY, calibration);
+        sentence->SetBackgroundStyle(wxBG_STYLE_PAINT);
+        sentence->SetFont(wxGetApp().normal_font());
+        m_grid_sizer->Add(sentence);
+        // Two cells more keep the grid's rows whole, as update_layers_list reads them
+        m_grid_sizer->AddSpacer(0);
+        m_grid_sizer->AddSpacer(0);
+        m_parent->Layout();
+    }
+    else if (show)
         update_layers_list();
 
     OG_Settings::UpdateAndShow(show);
+
+    if (!calibration.IsEmpty())
+        for (int i = 0; i < m_grid_sizer->GetEffectiveColsCount(); i++)
+            m_grid_sizer->Show(size_t(i), false);
 }
+
+#ifdef PREFLIGHT_TEST_HOOKS
+void ObjectLayers::dump_registry(const std::string &path)
+{
+    // A value or a text may hold tabs and newlines; the dump keeps one row per line
+    const auto escape = [](const std::string &value)
+    {
+        std::string out;
+        out.reserve(value.size());
+        for (char c : value)
+        {
+            if (c == '\t')
+                out += "\\t";
+            else if (c == '\n')
+                out += "\\n";
+            else if (c != '\r')
+                out += c;
+        }
+        return out;
+    };
+    const auto class_name = [](const wxWindow *window)
+    {
+        return into_u8(wxString(window->GetClassInfo()->GetClassName()));
+    };
+    boost::nowide::ofstream out(path);
+    out << "page\tgroup\torder\tkey\twidget\tshown\tenabled\tvalue\tline\tdoc\tfull\ttip\treason\n";
+    if (!IsShown())
+        return;
+    // Below the legend each row of the grid is three cells: the range's two bounds and the sizer of its layer height,
+    // or the line shown in the rows' place and two spacers
+    const int cols = m_grid_sizer->GetEffectiveColsCount();
+    const auto window_at = [this](int idx) -> wxWindow *
+    {
+        wxSizerItem *item = m_grid_sizer->GetItem(size_t(idx));
+        if (item != nullptr && item->IsSizer() && !item->GetSizer()->IsEmpty())
+            item = item->GetSizer()->GetItem(size_t(0));
+        return item != nullptr ? item->GetWindow() : nullptr;
+    };
+    int order = 0;
+    for (int idx = cols; idx + 2 < int(m_grid_sizer->GetItemCount()); idx += cols)
+    {
+        if (!m_grid_sizer->IsShown(size_t(idx)))
+            continue;
+        if (auto *line = dynamic_cast<wxStaticText *>(window_at(idx)))
+        {
+            out << "" << '\t' << "" << '\t' << order++ << '\t' << "" << '\t' << class_name(line) << '\t' << 1 << '\t'
+                << (line->IsEnabled() ? 1 : 0) << '\t' << "" << '\t' << escape(into_u8(line->GetLabel())) << '\t' << ""
+                << '\t' << 1 << '\t' << "" << '\t' << "" << '\n';
+            continue;
+        }
+        auto *min_z = dynamic_cast<LayerRangeEditor *>(window_at(idx));
+        auto *max_z = dynamic_cast<LayerRangeEditor *>(window_at(idx + 1));
+        auto *height = dynamic_cast<LayerRangeEditor *>(window_at(idx + 2));
+        // A row of another make is written with a key of its own, so that a reader of the file sees it
+        if (min_z == nullptr || max_z == nullptr || height == nullptr)
+        {
+            out << "" << '\t' << "" << '\t' << order++ << '\t' << "unknown_row" << '\t' << "none" << '\t' << 1 << '\t'
+                << 0 << '\t' << "" << '\t' << "" << '\t' << "" << '\t' << 0 << '\t' << "" << '\t' << "" << '\n';
+            continue;
+        }
+        out << "" << '\t' << escape(into_u8(min_z->GetValue() + "-" + max_z->GetValue())) << '\t' << order++ << '\t'
+            << "layer_height" << '\t' << class_name(height) << '\t' << 1 << '\t' << (height->IsEnabled() ? 1 : 0)
+            << '\t' << escape(into_u8(height->GetValue())) << '\t' << "" << '\t' << "" << '\t' << 0 << '\t'
+            << escape(into_u8(height->GetToolTipText())) << '\t' << "" << '\n';
+    }
+}
+#endif
 
 void ObjectLayers::msw_rescale()
 {
@@ -482,7 +595,9 @@ coordf_t LayerRangeEditor::get_value()
     else if (!str.ToDouble(&layer_height) || layer_height < 0.0f)
     {
         show_error(m_parent, _L("Invalid numeric input."));
-        assert(m_valid_value.ToDouble(&layer_height));
+        // The last valid text, or 0 when that does not read as a number either
+        if (!m_valid_value.ToDouble(&layer_height))
+            layer_height = 0.0;
     }
 
     return layer_height;

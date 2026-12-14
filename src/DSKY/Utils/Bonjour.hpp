@@ -127,7 +127,7 @@ protected:
 };
 typedef std::shared_ptr<UdpSession> SharedSession;
 // Session for LookupSocket
-class LookupSession : public UdpSession
+class LookupSession final : public UdpSession
 {
 public:
     LookupSession(const LookupSocket *sckt, Bonjour::ReplyFn rfn) : UdpSession(rfn), socket(sckt) {}
@@ -138,7 +138,7 @@ protected:
     const LookupSocket *socket;
 };
 // Session for ResolveSocket
-class ResolveSession : public UdpSession
+class ResolveSession final : public UdpSession
 {
 public:
     ResolveSession(const ResolveSocket *sckt, Bonjour::ReplyFn rfn) : UdpSession(rfn), socket(sckt) {}
@@ -274,4 +274,3 @@ protected:
 };
 
 } // namespace Luminary
-

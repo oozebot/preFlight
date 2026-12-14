@@ -146,8 +146,6 @@ public:
     // (this collection contains only ExtrusionEntityCollection objects)
     [[nodiscard]] const ExtrusionEntityCollection &fills() const { return m_fills; }
 
-    [[nodiscard]] const ExtrusionEntityCollection &interlocking_gap_fills() const { return m_interlocking_gap_fills; }
-
     Flow flow(FlowRole role) const;
     Flow flow(FlowRole role, double layer_height) const;
     Flow bridging_flow(FlowRole role) const;
@@ -253,9 +251,6 @@ private:
     // (this collection contains only ExtrusionEntityCollection objects)
     ExtrusionEntityCollection m_fills;
 
-    // These CANNOT be stored in m_thin_fills or m_fills without causing global corruption.
-    ExtrusionEntityCollection m_interlocking_gap_fills;
-
     int m_num_interlocking_shells = 0;
 
     // collection of expolygons representing the bridged areas (thus not
@@ -276,8 +271,8 @@ struct ExpansionZone
 * Trim "shells" by the expanded bridges.
 */
 Surfaces expand_bridges_detect_orientations(Surfaces &surfaces, std::vector<ExpansionZone> &expansion_zones,
-                                            const float closing_radius, const bool use_air_floating = false,
-                                            const ExPolygons *lower_slices = nullptr, const double dbg_print_z = 0.);
+                                            const float closing_radius, const ExPolygons *lower_slices = nullptr,
+                                            const double dbg_print_z = 0.);
 
 /**
 * Extract bridging surfaces from "surfaces", expand them into "shells" using expansion_params.
@@ -285,6 +280,6 @@ Surfaces expand_bridges_detect_orientations(Surfaces &surfaces, std::vector<Expa
 */
 Surfaces expand_merge_surfaces(Surfaces &surfaces, SurfaceType surface_type,
                                std::vector<ExpansionZone> &expansion_zones, const float closing_radius,
-                               const double bridge_angle = -1);
+                               const double bridge_angle = -1, const double dbg_print_z = 0.);
 
 } // namespace Luminary

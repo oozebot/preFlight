@@ -6,6 +6,8 @@
 #include "OrganicSupport.hpp"
 
 #include "luminary/supports/baobab/BaobabSupport.hpp"
+#include "luminary/supports/baobab/BaobabSpan.hpp"
+#include "luminary/supports/baobab/BaobabHoles.hpp"
 #include "luminary/core/diagnostics/DebugCounters.hpp"
 #include "luminary/core/diagnostics/DebugOutput.hpp"
 
@@ -20,11 +22,15 @@
 #include <atomic>
 #include <cmath>
 #include <limits>
+#include <map>
 #include <optional>
+#include <set>
 #include <unordered_map>
 #include <utility>
 #include <cinttypes>
 #include <cstddef>
+#include <cstdio>
+#include <cstdlib>
 
 #include "luminary/geometry/index/AABBTreeLines.hpp"
 #include "luminary/geometry/clipper/ClipperUtils.hpp"
@@ -854,14 +860,14 @@ static double baobab_sized_reach_mm(const Polygons &region, const Point &tip_pos
     return std::max(std::sqrt(need2), 0.5) + 0.5;
 }
 
-// The redundancy gate of the trunk economy: what would this tip's canopy actually deliver at
-// this reach? Scalar capacity arithmetic cannot answer it - the envelope rides the drifting
-// trunk, so the ramp toward a far target must fit inside a MOVING cone, and only the builder's
-// own construction knows whether it does. This runs that construction: the identical pre-pass
-// envelope walk, then the bottom-up chain of dilate-then-clip against the per-layer envelope
-// disk and tube, on the real chain positions and radii. The interface clip and the bridge
-// corridor are omitted - the first only removes area outside the interface (samples are on
-// it), the second only adds - so the result is the conservative floor of the built canopy.
+// The sweep's estimate of what this tip's canopy delivers at this reach, which decides the trees
+// the trunk economy tries to prune. It is a copy of the builder's construction: the pre-pass
+// envelope walk, then the bottom-up chain of dilate-then-clip against the per-layer envelope disk
+// clipped to the region, the bridge corridor and the tube, on the real chain positions and radii.
+// It differs from the builder in three ways: the chain starts on the layer 0 element where the
+// builder starts on layer 1, rings are not clipped by the model, and the region is the raw contact
+// polygons, holes left open. Whether a pruned state holds is not decided here: the verification
+// after the sweep runs the builder itself on that state.
 // Returns the rim ring: what the canopy holds at the tip layer.
 static ExPolygons baobab_sim_rim(const std::vector<const SupportElement *> &chain, const Polygons &region,
                                  const TreeSupportSettings &config, const double g_nominal, const double growth_budget,
@@ -936,13 +942,17 @@ static ExPolygons baobab_sim_rim(const std::vector<const SupportElement *> &chai
 // The reach falls by the printable allowance each layer while the trunk thickens, so the two meet in
 // reach / (allowance + trunk growth) layers - convergence is guaranteed, even when a hard lean leaves
 // no allowance at all.
+//
+// With emit false the canopy is built as a dry run: rings_out, canopy_bottom and outcome are filled
+// exactly as in the build, and nothing is emitted, logged or counted.
 static size_t baobab_extrude_canopy(const std::vector<std::pair<LayerIndex, Polygons>> &bands,
                                     const std::vector<const SupportElement *> &path, const TreeSupportSettings &config,
                                     const TreeModelVolumes &volumes, const SlicingParameters &slicing_params,
                                     const double taper_rad, const double growth_budget, const double reach_mm,
                                     const LayerIndex tip_extension, LayerIndex &canopy_bottom, BaobabCanopyStats &stats,
                                     BaobabCanopyOutcome &outcome,
-                                    std::vector<std::pair<LayerIndex, Polygons>> &rings_out, indexed_triangle_set &out)
+                                    std::vector<std::pair<LayerIndex, Polygons>> &rings_out, indexed_triangle_set &out,
+                                    const bool emit)
 {
     const size_t tip_idx = path.size() - 1;
     const double g_nominal = unscaled<double>(config.layer_height) * std::tan(taper_rad);
@@ -998,8 +1008,9 @@ static size_t baobab_extrude_canopy(const std::vector<std::pair<LayerIndex, Poly
                    unscaled<double>(path[tip_idx - (reach_at.size() - 1)]->state.result_on_layer))
                       .norm();
 
-    baobab_dbg_wkt(layer_z(slicing_params, config, size_t(path[tip_idx]->state.layer_idx)), "region",
-                   path[tip_idx]->state.layer_idx, path[tip_idx]->state.result_on_layer, union_ex(suffix_clip[0]));
+    if (emit)
+        baobab_dbg_wkt(layer_z(slicing_params, config, size_t(path[tip_idx]->state.layer_idx)), "region",
+                       path[tip_idx]->state.layer_idx, path[tip_idx]->state.result_on_layer, union_ex(suffix_clip[0]));
     size_t depth_converged = reach_at.size() - 1;
     while (depth_converged > 0 && path[tip_idx - depth_converged]->state.layer_idx < 1)
         --depth_converged;
@@ -1067,13 +1078,13 @@ static size_t baobab_extrude_canopy(const std::vector<std::pair<LayerIndex, Poly
             // same area, but only from the ring that overlaps, not from the ring above it.
             Polygons clip_free = union_(clip);
             {
-                const double area_before = area(clip_free);
+                const double area_before = emit ? area(clip_free) : 0.;
                 // The full xy distance, the same clearance the final object trim applies: with
                 // the minimum distance here, the layer touching a model face is trimmed back
                 // further than the ring above it, and that ring's edge oversteps by the
                 // difference.
                 clip_free = diff(clip_free, volumes.getCollision(0, layer, false));
-                if (area(clip_free) < area_before - tiny_area_threshold)
+                if (emit && area(clip_free) < area_before - tiny_area_threshold)
                     DBG_COUNT("BAOBAB_RING_MODEL_CLIPPED");
             }
             chain = intersection_ex(offset_ex(chain, scaled<float>(growth_budget)), clip_free);
@@ -1082,22 +1093,25 @@ static size_t baobab_extrude_canopy(const std::vector<std::pair<LayerIndex, Poly
         }
         if (built > 0 || !region_part.empty())
         {
-            // The rim carries straight up to the topmost layer this branch is sliced at, or that
-            // layer - the one directly under the interface - holds nothing but the pin-sized cap.
-            const double z_top = layer_z(slicing_params, config, size_t(layer + (d == 0 ? tip_extension - 1 : 0)));
-            for (const ExPolygon &ring : chain)
+            if (emit)
             {
-                if (!ring.holes.empty())
+                // The rim carries straight up to the topmost layer this branch is sliced at, or that
+                // layer - the one directly under the interface - holds nothing but the pin-sized cap.
+                const double z_top = layer_z(slicing_params, config, size_t(layer + (d == 0 ? tip_extension - 1 : 0)));
+                for (const ExPolygon &ring : chain)
                 {
-                    stats.ring_holes.fetch_add(ring.holes.size(), std::memory_order_relaxed);
-                    stats.rings_holed.fetch_add(1, std::memory_order_relaxed);
-                    baobab_atomic_min(stats.ring_holed_d_min, d);
-                    baobab_atomic_max(stats.ring_holed_d_max, d);
+                    if (!ring.holes.empty())
+                    {
+                        stats.ring_holes.fetch_add(ring.holes.size(), std::memory_order_relaxed);
+                        stats.rings_holed.fetch_add(1, std::memory_order_relaxed);
+                        baobab_atomic_min(stats.ring_holed_d_min, d);
+                        baobab_atomic_max(stats.ring_holed_d_max, d);
+                    }
+                    baobab_emit_prism(ring, layer_z(slicing_params, config, size_t(layer - 1)), z_top, out);
                 }
-                baobab_emit_prism(ring, layer_z(slicing_params, config, size_t(layer - 1)), z_top, out);
+                baobab_dbg_wkt(layer_z(slicing_params, config, size_t(layer)), "ring", path[tip_idx]->state.layer_idx,
+                               path[tip_idx]->state.result_on_layer, chain);
             }
-            baobab_dbg_wkt(layer_z(slicing_params, config, size_t(layer)), "ring", path[tip_idx]->state.layer_idx,
-                           path[tip_idx]->state.result_on_layer, chain);
             // The canopy-vs-trunk record: every layer this ring occupies, including the carried
             // rim layers, so the fill knows where a canopy exists.
             rings_out.emplace_back(layer, to_polygons(chain));
@@ -1116,6 +1130,74 @@ static size_t baobab_extrude_canopy(const std::vector<std::pair<LayerIndex, Poly
     outcome.truncated = reach_at[depth_converged] >
                         unscaled<double>(support_element_radius(config, *path[tip_idx - depth_converged])) + EPSILON;
     return built;
+}
+
+// The interface bands a canopy with its tip at tip_layer clips to, hole-closed as the interface
+// prints. stats, when given, counts the canopies clipped to the overhang and the holes the bands keep.
+static std::vector<std::pair<LayerIndex, Polygons>> baobab_tip_bands(const LayerIndex tip_layer,
+                                                                     const SupportGeneratorLayersPtr &top_contacts,
+                                                                     const std::vector<Polygons> &baobab_overhangs,
+                                                                     const size_t contact_search,
+                                                                     const double max_hole_area,
+                                                                     BaobabCanopyStats *stats)
+{
+    // The interface is a height field, not a footprint: on a tapering face
+    // the stack descends band by band, and the canopy may cover a point only
+    // while it stays below that point's interface. Collect the stack as
+    // per-layer bands; the builder clips each ring to the bands strictly
+    // above the ring's own layer, so the mouth terraces down under a
+    // tapering face instead of growing into the lower interface bands. The
+    // whole stack still enters the window (roof layers erode against
+    // avoidance as they descend, and neighbouring pads land on different
+    // layers, so no single layer is authoritative).
+    std::vector<std::pair<LayerIndex, Polygons>> bands;
+    for (size_t d = 0; d <= contact_search; ++d)
+        if (const size_t l = size_t(tip_layer) + d;
+            l < top_contacts.size() && top_contacts[l] != nullptr && !top_contacts[l]->polygons.empty())
+            bands.emplace_back(LayerIndex(l), top_contacts[l]->polygons);
+
+    // With interface layers disabled no contact layer exists; the canopy's
+    // authority is then the overhang itself - the area the support holds up.
+    // The scan window is one layer wider: the overhang sits at the object's
+    // layer, one above where a contact layer would.
+    if (bands.empty())
+        for (size_t d = 0; d <= contact_search + 1; ++d)
+            if (const size_t l = size_t(tip_layer) + d; l < baobab_overhangs.size() && !baobab_overhangs[l].empty())
+            {
+                bands.emplace_back(LayerIndex(l), baobab_overhangs[l]);
+                if (stats != nullptr)
+                    stats->regions_from_overhang.fetch_add(1, std::memory_order_relaxed);
+                break;
+            }
+
+    // Same hole-closing as the printed interface, per band.
+    for (auto &band : bands)
+    {
+        ExPolygons closed = baobab_close_interface_holes(band.second, max_hole_area);
+        if (stats != nullptr)
+            for (const ExPolygon &piece : closed)
+                if (!piece.holes.empty())
+                    stats->region_holes.fetch_add(piece.holes.size(), std::memory_order_relaxed);
+        band.second = to_polygons(std::move(closed));
+    }
+    return bands;
+}
+
+// Whether the economy's verification puts a pruned tree back when the state fails. In a build with
+// the test hooks, PREFLIGHT_BAOBAB_VERIFY=0 keeps every prune and only measures and logs the first
+// state. Read once per process.
+static bool baobab_economy_puts_back()
+{
+#ifdef PREFLIGHT_TEST_HOOKS
+    static const bool value = []
+    {
+        const char *raw = std::getenv("PREFLIGHT_BAOBAB_VERIFY");
+        return raw == nullptr || std::atoi(raw) != 0;
+    }();
+    return value;
+#else
+    return true;
+#endif
 }
 
 // Nudges spheres away from an object using per layer AABB trees of lines.
@@ -1607,6 +1689,17 @@ void organic_draw_branches(PrintObject &print_object, TreeModelVolumes &volumes,
                                                 ? 1
                                                 : 2;
     BaobabCanopyStats baobab_canopy_stats;
+    // The rim layers of the regions the trunk economy left a tree pruned in, each with its region's
+    // forest check (empty where the forest was never checked): the rim audit counts a gap only on
+    // these layers, and only outside the forest's own parts.
+    std::map<LayerIndex, BaobabSpanCheck> baobab_audit_scope;
+    // The distances the economy's verification and the rim audit measure a state with: the widest
+    // hole between rims (the cover) and the deepest strip inside the wall band (the depth).
+    const coord_t baobab_bead = config.support_line_width;
+    const BaobabSpanLimits baobab_limits =
+        baobab ? baobab_span_limits(config.settings.support_baobab_trunk_consolidation, baobab_bead,
+                                    interface_placer.support_parameters.baobab_canopy_density_percent)
+               : BaobabSpanLimits{};
     // The canopy clips to the interface as it PRINTS: interface layers get holes below the
     // closing area removed, so the canopy's region drops them too. Larger holes are genuine
     // interface holes and stay, so the canopy still obeys them.
@@ -1640,13 +1733,14 @@ void organic_draw_branches(PrintObject &print_object, TreeModelVolumes &volumes,
                         baobab_down.emplace(&move_bounds[l + 1][size_t(p)], &below);
 
     // Trunk economy. Routing merges tips by proximity, so a mouth is carried by however
-    // many trees drift produced, a forest. A grounded tree is redundant when, in every region
-    // where it holds tips, the surviving trees' canopies can still cover the whole region:
-    // tested at envelope level (nearest-tip distance over the sampled region) and then against
-    // each surviving tip's real chain (capacity net of lean), so removal can never lose
-    // coverage. Smallest trees are tried first and the sweep repeats until nothing more can be
-    // proven redundant; what survives is however many great trees the geometry demands. A
-    // failed proof keeps the tree: the worst case is the unpruned forest.
+    // many trees drift produced, a forest. The sweep proposes the prunes: a grounded tree is a
+    // candidate when, in every region where it holds tips, the surviving trees' simulated
+    // canopies cover the sampled region or lie within the consolidation distance of it. Smallest
+    // trees are tried first and the sweep repeats until no candidate is left. The verification
+    // after it decides: on dry runs of the builder it checks the pruned state against the
+    // interface as it prints (no new hole between rims wider than the cover, no new point inside
+    // the wall band farther than the depth from a rim), and puts pruned trees back one at a time
+    // until the state holds. The worst case is the unpruned forest.
     if (baobab && trees.size() > 1)
     {
         const double g_nominal = unscaled<double>(config.layer_height) * std::tan(baobab_taper);
@@ -1826,12 +1920,14 @@ void organic_draw_branches(PrintObject &print_object, TreeModelVolumes &volumes,
             return true;
         };
 
-        // A tree is redundant when every sample only it serves lies within the rim bridge span
-        // of the remaining rims: the base layer under the interface carries the interface's
-        // whole outline, and that outline spans the gap from the neighbouring rim. A tree that
-        // serves nothing at all is redundant by the same test.
+        // The sweep's trial: a tree is a candidate when every sample only it serves lies within
+        // the consolidation distance of the remaining simulated rims. A tree that serves nothing
+        // at all passes the same test. The trial only proposes prunes; the verification after the
+        // sweep decides whether the built rims of the pruned state hold the interface.
         const double bridge_mm = unscaled<double>(config.settings.support_baobab_trunk_consolidation);
-        size_t bridged_samples = 0;
+        // The sweep's prunes in the order it made them, and the samples each one bridged.
+        std::vector<size_t> prune_order;
+        std::vector<size_t> bridged_of(trees.size(), 0);
         auto prunable = [&](const size_t r, const std::vector<char> &served_now, const std::vector<char> &trial,
                             size_t &bridged) -> bool
         {
@@ -1944,12 +2040,8 @@ void organic_draw_branches(PrintObject &print_object, TreeModelVolumes &volumes,
                 }
                 if (ok)
                 {
-                    DBG_COUNT("BAOBAB_TREE_PRUNED");
-                    if (bridged > 0)
-                    {
-                        DBG_COUNT("BAOBAB_TREE_PRUNED_BRIDGED");
-                        bridged_samples += bridged;
-                    }
+                    prune_order.push_back(candidate);
+                    bridged_of[candidate] = bridged;
                     pruned = std::move(trial);
                     changed = true;
                     break;
@@ -1957,12 +2049,349 @@ void organic_draw_branches(PrintObject &print_object, TreeModelVolumes &volumes,
             }
         }
 
+        // The verification. The sweep's test bounds the distance from a sample of the raw contact
+        // polygons to the nearest simulated rim, not the width of a gap between rims. This checks
+        // what the sweep leaves on the builder's own rims, from dry runs, against the interface as
+        // it prints: no circle wider than the cover between them, and no point inside the wall band
+        // of the interface's contours farther than the depth from a rim. While a region fails, the
+        // most recently pruned tree of that region whose forest canopy stood on the defect is put
+        // back and the check repeats. It only puts trees back, one per pass, so it ends in at most
+        // `pruned` passes.
+        std::vector<char> restored(trees.size(), 0);
+        size_t n_restored = 0;
+        size_t dry_runs = 0;
+        if (!prune_order.empty())
+        {
+            // The hole bound in force is the canopy fill's line gap, not the consolidation distance.
+            if (baobab_limits.cover < config.settings.support_baobab_trunk_consolidation)
+                DBG_COUNT("BAOBAB_COVER_CAPPED");
+            const std::vector<char> none_pruned(trees.size(), 0);
+            const auto mm2 = [](const double a)
+            {
+                return a * SCALING_FACTOR * SCALING_FACTOR;
+            };
+
+            // Per tip layer: the bands and the sizing region, as the builder computes them.
+            std::map<LayerIndex, std::pair<std::vector<std::pair<LayerIndex, Polygons>>, Polygons>> tip_bands;
+            auto bands_of = [&](const LayerIndex layer) -> const auto &
+            {
+                auto it = tip_bands.find(layer);
+                if (it == tip_bands.end())
+                {
+                    std::vector<std::pair<LayerIndex, Polygons>> bands = baobab_tip_bands(layer, top_contacts,
+                                                                                          baobab_overhangs,
+                                                                                          baobab_contact_search,
+                                                                                          baobab_region_max_hole_area,
+                                                                                          nullptr);
+                    Polygons sizing;
+                    for (const auto &band : bands)
+                        polygons_append(sizing, band.second);
+                    it = tip_bands.emplace(layer, std::make_pair(std::move(bands), union_(sizing))).first;
+                }
+                return it->second;
+            };
+
+            // The tips the builder would see with `set` pruned, in the builder's order.
+            auto live_tips = [&etips](const std::vector<char> &set)
+            {
+                std::vector<std::pair<Point, LayerIndex>> live;
+                for (const EconomyTip &t : etips)
+                    if (!set[t.tree])
+                        live.emplace_back(t.chain.back()->state.result_on_layer, t.layer);
+                return live;
+            };
+
+            // A tip's rim with `live` the tips that stand: the builder's ring at the tip layer, from a
+            // dry run at the reach the builder would size, cached per (tip, reach to 0.01 mm).
+            std::map<std::pair<size_t, long>, Polygons> dry_rims;
+            const Polygons no_rim;
+            auto rim_dry = [&](const size_t i,
+                               const std::vector<std::pair<Point, LayerIndex>> &live) -> const Polygons &
+            {
+                const auto &[bands, sizing] = bands_of(etips[i].layer);
+                if (bands.empty())
+                    return no_rim;
+                const double reach = baobab_sized_reach_mm(sizing, etips[i].chain.back()->state.result_on_layer,
+                                                           etips[i].layer, live, LayerIndex(baobab_contact_search + 2));
+                const auto key = std::make_pair(i, long(std::lround(reach * 100.)));
+                auto it = dry_rims.find(key);
+                if (it == dry_rims.end())
+                {
+                    LayerIndex dry_bottom = -1;
+                    BaobabCanopyStats dry_stats;
+                    BaobabCanopyOutcome dry_outcome;
+                    std::vector<std::pair<LayerIndex, Polygons>> dry_rings;
+                    indexed_triangle_set dry_mesh;
+                    baobab_extrude_canopy(bands, etips[i].chain, config, volumes, slicing_params, baobab_taper,
+                                          baobab_growth_budget, reach, baobab_tip_extension, dry_bottom, dry_stats,
+                                          dry_outcome, dry_rings, dry_mesh, false);
+                    ++dry_runs;
+                    throw_on_cancel();
+                    Polygons rim;
+                    for (auto &[ring_layer, ring] : dry_rings)
+                        if (ring_layer == etips[i].layer)
+                        {
+                            rim = std::move(ring);
+                            break;
+                        }
+                    it = dry_rims.emplace(key, std::move(rim)).first;
+                }
+                return it->second;
+            };
+
+            // A region's ceiling: the interface as it prints over each of its tip layers, with the
+            // model's clearance and the earlier passes removed at the rim layer, the layer directly
+            // under the interface.
+            std::vector<std::optional<Polygons>> ceilings(region_floor.size());
+            auto ceiling_of = [&](const size_t r) -> const Polygons &
+            {
+                if (!ceilings[r])
+                {
+                    std::set<LayerIndex> layers;
+                    for (const EconomyTip &t : etips)
+                        if (region_of(t.layer) == r)
+                            layers.insert(t.layer);
+                    Polygons parts;
+                    for (const LayerIndex t : layers)
+                    {
+                        const LayerIndex rim_layer = t + baobab_tip_extension - 1;
+                        Polygons part = diff_clipped(bands_of(t).second, volumes.getCollision(0, rim_layer, true));
+                        if (size_t(rim_layer) < excluded_areas.size() && !excluded_areas[size_t(rim_layer)].empty())
+                            part = diff(part, excluded_areas[size_t(rim_layer)]);
+                        polygons_append(parts, std::move(part));
+                    }
+                    ceilings[r] = union_(parts);
+                }
+                return *ceilings[r];
+            };
+
+            // One region with `set` pruned: its ceiling against the rims of its live tips.
+            auto check_region = [&](const size_t r, const std::vector<char> &set)
+            {
+                const std::vector<std::pair<Point, LayerIndex>> live = live_tips(set);
+                Polygons rims;
+                for (size_t i = 0; i < etips.size(); ++i)
+                    if (!set[etips[i].tree] && region_of(etips[i].layer) == r)
+                        polygons_append(rims, rim_dry(i, live));
+                return baobab_span_check(ceiling_of(r), union_(rims), baobab_limits, baobab_bead);
+            };
+
+            auto tree_root = [&trees](const size_t tree_id) -> Vec2d
+            {
+                for (const Branch &branch : trees[tree_id].branches)
+                    if (branch.has_root && !branch.path.empty())
+                        return unscaled<double>(branch.path.front()->state.result_on_layer);
+                return Vec2d::Zero();
+            };
+            auto tree_tips = [&etips](const size_t tree_id)
+            {
+                size_t n = 0;
+                for (const EconomyTip &t : etips)
+                    n += t.tree == tree_id;
+                return n;
+            };
+            auto tree_in_region = [&](const size_t tree_id, const size_t r)
+            {
+                for (const EconomyTip &t : etips)
+                    if (t.tree == tree_id && region_of(t.layer) == r)
+                        return true;
+                return false;
+            };
+
+            // The unpruned forest's own check per region, made the first time a state there fails.
+            std::vector<std::optional<BaobabSpanCheck>> forest(region_floor.size());
+            const bool puts_back = baobab_economy_puts_back();
+            for (size_t step = 0;; ++step)
+            {
+                const size_t pruned_now = size_t(std::count(pruned.begin(), pruned.end(), char(1)));
+                if (pruned_now == 0)
+                    break;
+                struct RegionVerdict
+                {
+                    size_t r;
+                    BaobabSpanCheck state;
+                    bool forest_checked = false;
+                    BaobabSpanDefect fresh;
+                    double fresh_area = 0.;
+                };
+                std::vector<RegionVerdict> verdicts;
+                size_t worst = std::numeric_limits<size_t>::max();
+                for (size_t r = 0; r < region_floor.size(); ++r)
+                {
+                    bool holds_pruned_tip = false;
+                    for (const EconomyTip &t : etips)
+                        if (pruned[t.tree] && region_of(t.layer) == r)
+                        {
+                            holds_pruned_tip = true;
+                            break;
+                        }
+                    if (!holds_pruned_tip)
+                        continue;
+                    RegionVerdict v;
+                    v.r = r;
+                    v.state = check_region(r, pruned);
+                    if (baobab_span_area(v.state) > Baobab::span_defect_min_area)
+                    {
+                        if (!forest[r])
+                            forest[r] = check_region(r, none_pruned);
+                        v.forest_checked = true;
+                        v.fresh = baobab_span_new_defect(v.state, *forest[r]);
+                        v.fresh_area = baobab_span_area(v.fresh);
+                    }
+                    if (v.fresh_area > Baobab::span_defect_min_area &&
+                        (worst == std::numeric_limits<size_t>::max() || v.fresh_area > verdicts[worst].fresh_area))
+                        worst = verdicts.size();
+                    verdicts.push_back(std::move(v));
+                }
+
+                // The tree to put back: the most recently pruned tree of the failing region whose
+                // forest rims there stood on the defect's reach; when none did, the most recently
+                // pruned tree of the region. Rims of another region prove nothing: regions overlap
+                // in XY.
+                size_t pick = std::numeric_limits<size_t>::max();
+                const char *chosen = "";
+                const bool restore = worst != std::numeric_limits<size_t>::max() && puts_back;
+                if (restore)
+                {
+                    const RegionVerdict &w = verdicts[worst];
+                    const Polygons reach = baobab_span_defect_reach(w.fresh, baobab_limits);
+                    const std::vector<std::pair<Point, LayerIndex>> all_live = live_tips(none_pruned);
+                    size_t last_in_region = std::numeric_limits<size_t>::max();
+                    for (auto it = prune_order.rbegin(); it != prune_order.rend(); ++it)
+                    {
+                        const size_t tree_id = *it;
+                        if (!pruned[tree_id] || !tree_in_region(tree_id, w.r))
+                            continue;
+                        if (last_in_region == std::numeric_limits<size_t>::max())
+                            last_in_region = tree_id;
+                        Polygons forest_rims;
+                        for (size_t i = 0; i < etips.size(); ++i)
+                            if (etips[i].tree == tree_id && region_of(etips[i].layer) == w.r)
+                                polygons_append(forest_rims, rim_dry(i, all_live));
+                        if (baobab_span_stood(reach, union_(forest_rims)))
+                        {
+                            pick = tree_id;
+                            chosen = "overlap";
+                            break;
+                        }
+                    }
+                    if (pick == std::numeric_limits<size_t>::max())
+                    {
+                        pick = last_in_region;
+                        chosen = "last_in_region";
+                        DBG_COUNT("BAOBAB_TREE_RESTORED_NO_OVERLAP");
+                    }
+                }
+
+                if (debug_enabled(DBG_BAOBAB))
+                    for (size_t k = 0; k < verdicts.size(); ++k)
+                    {
+                        const RegionVerdict &v = verdicts[k];
+                        char forest_far[32] = "na";
+                        char forest_void[32] = "na";
+                        if (v.forest_checked)
+                        {
+                            std::snprintf(forest_far, sizeof(forest_far), "%.2f", mm2(area(forest[v.r]->far)));
+                            std::snprintf(forest_void, sizeof(forest_void), "%.2f", mm2(area(forest[v.r]->core)));
+                        }
+                        const char *verdict = "holds";
+                        char tail[160] = "";
+                        if (k == worst)
+                        {
+                            verdict = restore ? "restore" : "kept_by_hook";
+                            if (restore && pick != std::numeric_limits<size_t>::max())
+                            {
+                                const Vec2d root = tree_root(pick);
+                                std::snprintf(tail, sizeof(tail), " reason=%s chosen=%s root=(%.3f,%.3f) tips=%zu",
+                                              area(v.fresh.core) > Baobab::span_defect_min_area ? "void" : "far",
+                                              chosen, root.x(), root.y(), tree_tips(pick));
+                            }
+                        }
+                        else if (v.fresh_area > Baobab::span_defect_min_area)
+                            verdict = "fails";
+                        dbg_log(DBG_BAOBAB, 0., "BAOBAB-ECONOMY-VERIFY",
+                                "step=%zu pruned=%zu region=%zu ceiling=%.1f uncovered=%.1f far=%.2f void=%.2f "
+                                "edge_run=%.1f edge_sum=%.1f forest_far=%s forest_void=%s fresh=%.2f verdict=%s%s",
+                                step, pruned_now, v.r, mm2(area(ceiling_of(v.r))), mm2(area(v.state.uncovered)),
+                                mm2(area(v.state.far)), mm2(area(v.state.core)), unscaled<double>(v.state.edge_run),
+                                unscaled<double>(v.state.edge_sum), forest_far, forest_void, mm2(v.fresh_area), verdict,
+                                tail);
+                    }
+
+                // Every checked region holds, or the test hook keeps the prunes.
+                if (!restore)
+                    break;
+                // Unreachable: every checked region holds a tip of a pruned tree.
+                if (pick == std::numeric_limits<size_t>::max())
+                    break;
+                pruned[pick] = 0;
+                restored[pick] = 1;
+                ++n_restored;
+                DBG_COUNT("BAOBAB_TREE_RESTORED");
+            }
+
+            // Every tree the sweep proposed came back: a consolidation distance above zero removed
+            // nothing on this object. At zero no consolidation was asked for, so nothing is counted.
+            if (config.settings.support_baobab_trunk_consolidation > 0 && n_restored == prune_order.size())
+                DBG_COUNT("BAOBAB_ECONOMY_INERT");
+
+            // The rim audit's scope: the rim layer of every tip layer of a region that still holds a
+            // tip of a pruned tree, with the region's forest check. When the audit runs, a region
+            // whose forest was never checked gets it checked here, so the audit forgives the forest's
+            // own gaps in every scope.
+            for (size_t r = 0; r < region_floor.size(); ++r)
+            {
+                bool holds_pruned_tip = false;
+                for (const EconomyTip &t : etips)
+                    if (pruned[t.tree] && region_of(t.layer) == r)
+                    {
+                        holds_pruned_tip = true;
+                        break;
+                    }
+                if (!holds_pruned_tip)
+                    continue;
+                if (!forest[r] && baobab_rim_audit_enabled())
+                    forest[r] = check_region(r, none_pruned);
+                std::set<LayerIndex> tip_layers;
+                for (const EconomyTip &t : etips)
+                    if (region_of(t.layer) == r)
+                        tip_layers.insert(t.layer);
+                for (const LayerIndex t : tip_layers)
+                    baobab_audit_scope[t + baobab_tip_extension - 1] = forest[r] ? *forest[r] : BaobabSpanCheck{};
+            }
+
+            // The trees that stay pruned, in the sweep's order.
+            for (const size_t tree_id : prune_order)
+            {
+                if (debug_enabled(DBG_BAOBAB))
+                {
+                    const Vec2d root = tree_root(tree_id);
+                    dbg_log(DBG_BAOBAB, 0., "BAOBAB-ECONOMY-TREE", "root=(%.3f,%.3f) tips=%zu bridged=%zu verdict=%s",
+                            root.x(), root.y(), tree_tips(tree_id), bridged_of[tree_id],
+                            restored[tree_id] ? "restored" : "pruned");
+                }
+            }
+        }
+
+        size_t bridged_samples = 0;
+        for (const size_t tree_id : prune_order)
+            if (pruned[tree_id])
+            {
+                DBG_COUNT("BAOBAB_TREE_PRUNED");
+                if (bridged_of[tree_id] > 0)
+                {
+                    DBG_COUNT("BAOBAB_TREE_PRUNED_BRIDGED");
+                    bridged_samples += bridged_of[tree_id];
+                }
+            }
+
         const size_t n_pruned = size_t(std::count(pruned.begin(), pruned.end(), char(1)));
         dbg_log(DBG_BAOBAB, 0., "BAOBAB-ECONOMY",
                 "regions=%zu trees_before=%zu pruned=%zu rejected_chain=%zu trees_after=%zu bridge_mm=%.1f "
-                "bridged_samples=%zu tips=%zu%s",
+                "bridged_samples=%zu tips=%zu restored=%zu dry_runs=%zu cover=%.3f depth=%.3f bound=%s%s",
                 region_floor.size(), trees.size(), n_pruned, rejected_chain, trees.size() - n_pruned, bridge_mm,
-                bridged_samples, etips.size(), economy_skipped ? " SKIPPED_LARGE" : "");
+                bridged_samples, etips.size(), n_restored, dry_runs, unscaled<double>(baobab_limits.cover),
+                unscaled<double>(baobab_limits.depth), baobab_limits.bound, economy_skipped ? " SKIPPED_LARGE" : "");
         if (n_pruned > 0)
         {
             std::vector<Tree> kept;
@@ -2065,6 +2494,8 @@ void organic_draw_branches(PrintObject &print_object, TreeModelVolumes &volumes,
                     // is the baobab mouth, and is why no code here decides how a canopy splits.
                     // Every rejection leaves the stock hemisphere tip: shape is lost, support never is.
                     LayerIndex baobab_canopy_bottom = -1;
+                    // Per canopy layer, the holes of its ring that positive slicing fills, cut back below.
+                    std::vector<std::pair<LayerIndex, Polygons>> baobab_ring_cuts;
                     if (baobab && branch.has_tip)
                     {
                         const LayerIndex tip_layer = branch.path.back()->state.layer_idx;
@@ -2091,55 +2522,10 @@ void organic_draw_branches(PrintObject &print_object, TreeModelVolumes &volumes,
                             canopy_path.insert(canopy_path.begin(), lowest);
                         }
 
-                        // The interface is a height field, not a footprint: on a tapering face
-                        // the stack descends band by band, and the canopy may cover a point only
-                        // while it stays below that point's interface. Collect the stack as
-                        // per-layer bands; the builder clips each ring to the bands strictly
-                        // above the ring's own layer, so the mouth terraces down under a
-                        // tapering face instead of growing into the lower interface bands. The
-                        // whole stack still enters the window (roof layers erode against
-                        // avoidance as they descend, and neighbouring pads land on different
-                        // layers, so no single layer is authoritative).
-                        std::vector<std::pair<LayerIndex, Polygons>> bands;
-                        for (size_t d = 0; d <= baobab_contact_search; ++d)
-                            if (const size_t l = size_t(tip_layer) + d; l < top_contacts.size() &&
-                                                                        top_contacts[l] != nullptr &&
-                                                                        !top_contacts[l]->polygons.empty())
-                                bands.emplace_back(LayerIndex(l), top_contacts[l]->polygons);
-
-                        // With interface layers disabled no contact layer exists; the canopy's
-                        // authority is then the overhang itself - the area the support holds up.
-                        // The scan window is one layer wider: the overhang sits at the object's
-                        // layer, one above where a contact layer would.
-                        if (bands.empty())
-                            for (size_t d = 0; d <= baobab_contact_search + 1; ++d)
-                                if (const size_t l = size_t(tip_layer) + d;
-                                    l < baobab_overhangs.size() && !baobab_overhangs[l].empty())
-                                {
-                                    bands.emplace_back(LayerIndex(l), baobab_overhangs[l]);
-                                    baobab_canopy_stats.regions_from_overhang.fetch_add(1, std::memory_order_relaxed);
-                                    break;
-                                }
-
-                        // Same hole-closing as the printed interface, per band.
-                        for (auto &band : bands)
-                        {
-                            ExPolygons closed = union_ex(band.second);
-                            if (baobab_region_max_hole_area > 0.)
-                                for (ExPolygon &piece : closed)
-                                    piece.holes.erase(std::remove_if(piece.holes.begin(), piece.holes.end(),
-                                                                     [baobab_region_max_hole_area](const Polygon &hole)
-                                                                     {
-                                                                         return std::abs(hole.area()) <
-                                                                                baobab_region_max_hole_area;
-                                                                     }),
-                                                      piece.holes.end());
-                            for (const ExPolygon &piece : closed)
-                                if (!piece.holes.empty())
-                                    baobab_canopy_stats.region_holes.fetch_add(piece.holes.size(),
-                                                                               std::memory_order_relaxed);
-                            band.second = to_polygons(std::move(closed));
-                        }
+                        // The interface stack above the tip, per band, hole-closed as it prints.
+                        std::vector<std::pair<LayerIndex, Polygons>> bands =
+                            baobab_tip_bands(tip_layer, top_contacts, baobab_overhangs, baobab_contact_search,
+                                             baobab_region_max_hole_area, &baobab_canopy_stats);
 
                         // Size this canopy's envelope to its seed's own coverage duty.
                         double canopy_reach = 0.;
@@ -2166,7 +2552,7 @@ void organic_draw_branches(PrintObject &print_object, TreeModelVolumes &volumes,
                         else if (const size_t layers = baobab_extrude_canopy(
                                      bands, canopy_path, config, volumes, slicing_params, baobab_taper,
                                      baobab_growth_budget, canopy_reach, baobab_tip_extension, baobab_canopy_bottom,
-                                     baobab_canopy_stats, canopy_outcome, canopy_rings, partial_mesh);
+                                     baobab_canopy_stats, canopy_outcome, canopy_rings, partial_mesh, true);
                                  layers == 0)
                             baobab_canopy_stats.reject_trunk_outside_region.fetch_add(1, std::memory_order_relaxed);
                         else
@@ -2179,6 +2565,11 @@ void organic_draw_branches(PrintObject &print_object, TreeModelVolumes &volumes,
                                                            deepest, layers, std::memory_order_relaxed))
                                 ;
                         }
+                        // A piece under one bead square is a pinch sliver and is not cut.
+                        for (const auto &[ring_layer, ring_polys] : canopy_rings)
+                            if (Polygons cut = baobab_ring_holes(ring_polys, sqr(double(config.support_line_width)));
+                                !cut.empty())
+                                baobab_ring_cuts.emplace_back(ring_layer, std::move(cut));
                         if (baobab_canopy_footprints != nullptr && !canopy_rings.empty())
                         {
                             std::lock_guard<std::mutex> lock(baobab_footprints_mutex);
@@ -2279,6 +2670,21 @@ void organic_draw_branches(PrintObject &print_object, TreeModelVolumes &volumes,
                                 baobab_atomic_min(baobab_canopy_stats.clip_holed_layer_min, int32_t(layer));
                                 baobab_atomic_max(baobab_canopy_stats.clip_holed_layer_max, int32_t(layer));
                             }
+                        }
+                        // The ring's own holes, filled by positive slicing, are cut back in. Counted once
+                        // per canopy slice that loses area.
+                        if (!baobab_ring_cuts.empty())
+                        {
+                            const double area_uncut = area(slices[i]);
+                            bool cut_here = false;
+                            for (const auto &[ring_layer, cut] : baobab_ring_cuts)
+                                if (ring_layer == layer_begin + i)
+                                {
+                                    slices[i] = diff(slices[i], cut);
+                                    cut_here = true;
+                                }
+                            if (cut_here && area(slices[i]) < area_uncut - tiny_area_threshold)
+                                DBG_COUNT("BAOBAB_RING_HOLE_OPENED");
                         }
                     }
 
@@ -2598,7 +3004,7 @@ void organic_draw_branches(PrintObject &print_object, TreeModelVolumes &volumes,
         tbb::blocked_range<size_t>(0, std::min(move_bounds.size(), slices.size()), 1),
         [&print_object, &config, &slices, &bottom_contacts, &top_contacts, &intermediate_layers, &layer_storage,
          &throw_on_cancel, &excluded_areas, &volumes, route_tips_to_top_contacts, baobab, baobab_rim_outline,
-         &baobab_rim_outlines, baobab_region_max_hole_area,
+         &baobab_rim_outlines, baobab_region_max_hole_area, baobab_limits, baobab_bead, &baobab_audit_scope,
          &baobab_canopy_stats](const tbb::blocked_range<size_t> &range)
         {
             for (size_t layer_idx = range.begin(); layer_idx < range.end(); ++layer_idx)
@@ -2662,16 +3068,8 @@ void organic_draw_branches(PrintObject &print_object, TreeModelVolumes &volumes,
                 {
                     const double base_z = layer_z(print_object.slicing_parameters(), config, layer_idx);
                     // The same hole closing as the printed interface and the canopy regions.
-                    ExPolygons outline = union_ex(baobab_rim_outlines[layer_idx]);
-                    if (baobab_region_max_hole_area > 0.)
-                        for (ExPolygon &piece : outline)
-                            piece.holes.erase(std::remove_if(piece.holes.begin(), piece.holes.end(),
-                                                             [baobab_region_max_hole_area](const Polygon &hole)
-                                                             {
-                                                                 return std::abs(hole.area()) <
-                                                                        baobab_region_max_hole_area;
-                                                             }),
-                                              piece.holes.end());
+                    ExPolygons outline = baobab_close_interface_holes(baobab_rim_outlines[layer_idx],
+                                                                      baobab_region_max_hole_area);
                     const double outline_area = debug_enabled(DBG_BAOBAB) ? area(outline) : 0.;
                     Polygons rim = diff_clipped(to_polygons(std::move(outline)),
                                                 volumes.getCollision(0, LayerIndex(layer_idx), true));
@@ -2681,14 +3079,44 @@ void organic_draw_branches(PrintObject &print_object, TreeModelVolumes &volumes,
                     {
                         DBG_COUNT("BAOBAB_RIM_OUTLINE");
                         const double area_before = debug_enabled(DBG_BAOBAB) ? area(base_layer_polygons) : 0.;
+                        // The audit: what the built base leaves of the interface before the outline
+                        // is added, measured as the economy measures a pruned state (a hole against
+                        // the cover, a point inside the wall band against the depth), on every rim
+                        // layer. It counts only on the rim layers of a region the economy left a tree
+                        // pruned in, and only what lies outside that region's forest's own far part
+                        // and core: there the build disagrees with the verification's dry runs, or the
+                        // test hook kept a defect. A forest's own gap is logged and not counted.
+                        BaobabSpanCheck audit;
+                        const auto scope = baobab_audit_scope.find(LayerIndex(layer_idx));
+                        const bool in_scope = scope != baobab_audit_scope.end();
+                        double fresh_area = 0.;
+                        if (baobab_rim_audit_enabled())
+                        {
+                            audit = baobab_span_check(rim, base_layer_polygons, baobab_limits, baobab_bead);
+                            if (in_scope)
+                            {
+                                const BaobabSpanDefect fresh = baobab_span_new_defect(audit, scope->second);
+                                fresh_area = baobab_span_area(fresh);
+                                if (area(fresh.core) > Baobab::span_defect_min_area)
+                                    DBG_COUNT("BAOBAB_RIM_VOID_OVER_SPAN");
+                                if (area(fresh.far) > Baobab::span_defect_min_area)
+                                    DBG_COUNT("BAOBAB_RIM_FAR_OVER_SPAN");
+                            }
+                        }
                         polygons_append(base_layer_polygons, std::move(rim));
                         base_layer_polygons = union_(base_layer_polygons);
                         if (debug_enabled(DBG_BAOBAB))
                             dbg_log(DBG_BAOBAB, base_z, "BAOBAB-RIM",
-                                    "layer=%zu interface_area=%.1f base_before=%.1f base_after=%.1f", layer_idx,
-                                    outline_area * SCALING_FACTOR * SCALING_FACTOR,
+                                    "layer=%zu interface_area=%.1f base_before=%.1f base_after=%.1f uncovered=%.1f "
+                                    "far=%.2f void=%.2f edge_run=%.1f edge_sum=%.1f scope=%s fresh=%.2f",
+                                    layer_idx, outline_area * SCALING_FACTOR * SCALING_FACTOR,
                                     area_before * SCALING_FACTOR * SCALING_FACTOR,
-                                    area(base_layer_polygons) * SCALING_FACTOR * SCALING_FACTOR);
+                                    area(base_layer_polygons) * SCALING_FACTOR * SCALING_FACTOR,
+                                    area(audit.uncovered) * SCALING_FACTOR * SCALING_FACTOR,
+                                    area(audit.far) * SCALING_FACTOR * SCALING_FACTOR,
+                                    area(audit.core) * SCALING_FACTOR * SCALING_FACTOR,
+                                    unscaled<double>(audit.edge_run), unscaled<double>(audit.edge_sum),
+                                    in_scope ? "pruned" : "forest", fresh_area * SCALING_FACTOR * SCALING_FACTOR);
                     }
                 }
 

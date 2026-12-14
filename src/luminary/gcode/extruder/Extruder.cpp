@@ -17,6 +17,7 @@
 #include "luminary/config/catalog/PrintConfig.hpp"
 #include "luminary/core/Exception.hpp"
 #include "luminary/core/Prelude.hpp"
+#include "luminary/core/diagnostics/DebugCounters.hpp"
 
 namespace Luminary
 {
@@ -40,18 +41,28 @@ std::pair<double, double> Extruder::extrude(double dE)
     m_E += dE;
     m_absolute_E += dE;
     if (dE < 0.)
+    {
         m_retracted -= dE;
+        // A move that retracts, as a wipe's moves do, leaves the extra length to the next retract() call
+        m_moves_retracted = true;
+    }
     return std::make_pair(dE, m_E);
 }
 
 /* This method makes sure the extruder is retracted by the specified amount
    of filament and returns the amount of filament retracted.
-   If the extruder is already retracted by the same or a greater amount, 
-   this method is a no-op.
+   If the extruder is already retracted by the same or a greater amount,
+   nothing more is retracted.
    The restart_extra argument sets the extra length to be used for
-   unretraction. If we're actually performing a retraction, any restart_extra
-   value supplied will overwrite the previous one if any. */
-std::pair<double, double> Extruder::retract(double retract_length, double restart_extra)
+   unretraction when this call retracts filament, or when moves have retracted
+   filament since the extra was last set, as a wipe does before the call that
+   ends its retraction. Otherwise the extra already set stays.
+   A tool change's call (toolchange true) that leaves the tool retracted, with a
+   tool change retraction length above 0, sets its extra even when the tool was
+   retracted already. Later calls keep that extra until the tool moves back, so
+   a tool returning from a tool change moves back with the tool change's extra
+   alone, however far its next travel retracts. */
+std::pair<double, double> Extruder::retract(double retract_length, double restart_extra, bool toolchange)
 {
     assert(!std::isnan(retract_length));
     assert(!std::isnan(restart_extra) && restart_extra >= 0);
@@ -65,8 +76,27 @@ std::pair<double, double> Extruder::retract(double retract_length, double restar
         m_E -= to_retract;
         m_absolute_E -= to_retract;
         m_retracted += to_retract;
-        m_restart_extra = restart_extra;
     }
+    const bool retracted_since_extra = to_retract > 0. || m_moves_retracted;
+    // The configured length decides, not the length asked: before a wipe that is a share of it, and under firmware
+    // retraction it is 1
+    if (toolchange && this->retract_length_toolchange() > 0. && m_retracted > 0.)
+    {
+        // Counts a tool change that replaces a different extra of a retraction it did not add to
+        if (!retracted_since_extra && !m_toolchange_extra && restart_extra != m_restart_extra)
+            DBG_COUNT("RETRACT_TC_EXTRA_NO_MOVE");
+        m_restart_extra = restart_extra;
+        m_toolchange_extra = true;
+    }
+    else if (m_toolchange_extra)
+    {
+        // Counts a later call that retracted, or followed moves that did, and kept a different tool change's extra
+        if (retracted_since_extra && restart_extra != m_restart_extra)
+            DBG_COUNT("RETRACT_TC_EXTRA_OVER_TRAVEL");
+    }
+    else if (retracted_since_extra)
+        m_restart_extra = restart_extra;
+    m_moves_retracted = false;
     return std::make_pair(to_retract, m_E);
 }
 
@@ -78,9 +108,26 @@ double Extruder::retract_to_go(double retract_length) const
 std::pair<double, double> Extruder::unretract()
 {
     auto [dE, emitE] = this->extrude(m_retracted + m_restart_extra);
+    // Under firmware retraction the move back is G11, which carries no length. The extra length is never pushed, so the
+    // filament counted as used gets back only the retraction, quantized as dE is.
+    if (m_config->use_firmware_retraction)
+        m_absolute_E -= dE - GCodeFormatter::quantize_e(m_retracted);
     m_retracted = 0.;
     m_restart_extra = 0.;
+    m_moves_retracted = false;
+    m_toolchange_extra = false;
     return std::make_pair(dE, emitE);
+}
+
+void Extruder::mark_primed()
+{
+    // The filament counted as used is m_absolute_E + m_retracted, so the retraction moves into m_absolute_E. The extra
+    // length was never pushed and is not counted.
+    m_absolute_E += m_retracted;
+    m_retracted = 0.;
+    m_restart_extra = 0.;
+    m_moves_retracted = false;
+    m_toolchange_extra = false;
 }
 
 // Setting the retract state from the script.
@@ -102,6 +149,10 @@ void Extruder::set_retracted(double retracted, double restart_extra)
         m_retracted = 0;
         m_restart_extra = 0;
     }
+    // The script states the whole retraction and its extra: earlier moves leave nothing for the next retract() call
+    // to settle, and a tool change no longer holds the extra
+    m_moves_retracted = false;
+    m_toolchange_extra = false;
 }
 
 // Used filament volume in mm^3.
@@ -144,14 +195,17 @@ double Extruder::retract_before_wipe() const
     return std::min(1., std::max(0., m_config->retract_before_wipe.get_at(m_id) * 0.01));
 }
 
+// A calibration test's length for the layer takes the configuration's place
 double Extruder::retract_length() const
 {
-    return m_config->retract_length.get_at(m_id);
+    return m_retract_length.has_value() ? *m_retract_length : m_config->retract_length.get_at(m_id);
 }
 
+// A calibration test's speed for the layer takes the configuration's place, rounded the same way
 int Extruder::retract_speed() const
 {
-    return int(floor(m_config->retract_speed.get_at(m_id) + 0.5));
+    const double speed = m_retract_speed.has_value() ? *m_retract_speed : m_config->retract_speed.get_at(m_id);
+    return int(floor(speed + 0.5));
 }
 
 int Extruder::deretract_speed() const
@@ -173,6 +227,16 @@ double Extruder::retract_length_toolchange() const
 double Extruder::retract_restart_extra_toolchange() const
 {
     return m_config->retract_restart_extra_toolchange.get_at(m_id);
+}
+
+void Extruder::set_retract_length(std::optional<double> length)
+{
+    m_retract_length = length;
+}
+
+void Extruder::set_retract_speed(std::optional<double> speed)
+{
+    m_retract_speed = speed;
 }
 
 } // namespace Luminary

@@ -1,5 +1,203 @@
 # preFlight Changelog
 
+## v1.5.0
+
+### Preview release of preFlight's calibration suite
+- We need your feedback!
+  - Share what worked and what didn't in GitHub Discussions
+  - Open a bug report if a test doesn't work as expected
+  - Open an enhancement request for calibrations you'd like added
+- The Calibration menu currently has 13 calibration tests:
+  - Speed tower, Temperature tower, VFA tower and Cornering
+  - Pressure advance: Lines, Pattern and Tower
+  - Flow: Extrusion multiplier, Bridge, Top surface and Max volumetric
+  - Retraction: Length and Speed
+- Each test:
+  - Prints with your selected Printer, Filament and Print profiles
+  - Is displayed in Preview along with the new calibration window which explains each test and directly modifies the allowed settings
+  - Locks the build plate, so no other objects can be added
+  - Locks certain settings that would invalidate the test
+  - Tracks the run number at Export along with all test values
+    - It appears in the file name, such as `_run07`, and in the G-code
+  - Allows the input of any band number to calculate its relevant value
+- Some tests require a setting only you can fill in, such as Maximum nozzle temperature for the Temperature tower
+- Some tests print a number on each object, band, line or group. Others print ridges onto the object for easy identification of the bands
+- Tests that change pressure advance, acceleration or cornering do not set them back at the end of the print. Your printer will retain the test's last value until it is reset or set again
+- Cornering prints each band with a different cornering value for your firmware. That is square corner velocity on Klipper, junction deviation or classic jerk on Marlin, and jerk on RepRapFirmware
+- New printer settings
+  - Maximum nozzle temperature (Printer Settings > Extruder). Tests that change the nozzle temperature require it. Slicing also warns when a filament is set hotter. 0 means no maximum
+  - Extruder type (Printer Settings > Extruder), Direct drive or Bowden. Calibration tests use it to choose their default values. It does not change your prints
+- New print setting
+  - Flow ratio (Print Settings > Nozzle > Flow) which multiplies the filament's Extrusion multiplier. The default is 100%
+- Credits:
+  - The Temperature tower is based on the Smart compact temperature calibration tower by gaaZolee (CC BY-SA 4.0)
+  - Object 2 of the Speed tower and the Max volumetric flow test use the Extrusion Test Structure by CNC Kitchen (CC0)
+  - Cornering is inspired by the ringing tower of Klipper by Dmitry Butyugin
+
+### Crash Recovery & Reports
+- If preFlight crashes, your project is saved in its current state as a recovery copy and reopened when preFlight restarts on its own
+  - The recovery copy is saved locally
+  - The latest 3 recovery copies of a project are kept
+  - Calibration tests are not recovered. Open the test again from the Calibration menu
+  - A crash in the user interface or in the memory allocator cannot be recovered in the same way as the slicing engine
+- After the restart, one notice shows the crash ID and the files to email to support@ooze.bot
+  - Each crash has an ID such as 7K3M-Q9TX. Its files are crash-<ID>.txt (the report), crash-<ID>.ini (the settings of the slice) and crash-<ID>.dmp
+  - The .ini keeps only the file name of any setting that contains a path. It leaves out the print host settings, the notes and any post-processing scripts
+  - The .dmp, written on Windows only, is a snapshot of preFlight's threads at the crash. It may contain folder names, such as your username in a path, and pieces of the project or settings that were in use. The notice explains this detail
+- preFlight-console writes the same report when it crashes
+- macOS may also write its own crash report. The notice asks you to send it only to preFlight support. macOS should no longer offer to reopen preFlight's windows after a crash
+- Render settings are no longer lowered on their own after a crash. If drawing may have caused the crash, the next start asks: Lower settings or Keep settings
+- Shutting down or signing out of Windows is not reported as a crash, nor is ending preFlight from outside on Linux and macOS
+
+### Nozzles
+- A printer now carries a list of its nozzles. Each has a diameter, a High flow and Hardened flag, as well as an optional identifier such as "Bondtech"
+  - The installed nozzle is picked per extruder in the Sidebar or under Printer Settings > Extruder > Nozzle. The gear beside it opens Edit nozzles
+  - Existing printers start with the nozzles they already use
+  - Selecting a print profile no longer changes the installed nozzle
+- New Nozzle print settings section
+  - Tuned for nozzle is new. Tick the nozzles the profile is tuned for and a warning appears when a different nozzle is installed
+  - The Extrusion width, Overlap and Flow groups have moved to this section
+- Filaments can carry separate values for high flow nozzles (Filament Settings > Filament): maximum speeds and flow under "High flow print speed override", and pressure advance under "High flow nozzle"
+- A filament marked "Abrasive material" warns when its nozzle is not marked Hardened
+
+### Build Plates
+- A printer now carries a list of build plates, each with a name and Z offset
+  - The installed plate is picked from the new "Build plate" row in the Sidebar or under Printer Settings > General > Size and coordinates. The gear beside it opens Edit build plates
+  - The installed plate's Z offset is added to every Z in the G-code. Custom G-code can use the plate's name as `bed_type`, and `z_offset` gives the total offset
+- The printer-wide Z offset moves into the first build plate when a printer profile is loaded
+  - A project from an earlier version, opened on a printer you already have, uses that printer's build plates instead of the project's Z offset
+- Opening a project or settings file that changes the installed build plate shows a notice naming the new plate, its Z offset and the plate it replaced
+
+### Overhang Perimeters
+- Overhang perimeters have been split into "Overhang perimeters" and "Overhang external perimeters", for speed, acceleration and fan
+  - Speed is in mm/s or a percentage of the speed the perimeter prints at. 0 uses the perimeter's own speed or acceleration
+  - Fan: a new "Overhang external perimeters" row under Manual fan controls and a matching Fan spin-up option (Filament Settings > Cooling). The existing rows now cover inner overhang perimeters
+- Dynamic overhang speeds have separate Perimeters and External perimeters values on each "Speed at N% overhang" line. A warning appears when a curve gets faster as the overhang grows
+- New "Overhang speed curve" graph under Dynamic overhang speeds on the Speed page and in the Sidebar. It draws what will print for both kinds of perimeters
+- Overhanging Serpentine spans now count as external perimeters for seam placement, small perimeter speed, wipe and travel acceleration. Seams on Serpentine prints with overhangs can move
+
+### Cooling
+- Fixed overhang perimeters printing with the bridge infill fan speed instead of their own when dynamic fan speeds or manual fan controls are on (#302)
+  - They now get the speed the profile holds, so a profile with low overhang fan values gets less fan on overhangs than in v1.4.1
+- During the first layers' fan ramp, the dynamic and manual overhang fan speeds are scaled by the ramp instead of being cut to the layer's fan speed (#304)
+- Dynamic fan speeds now rise smoothly between the values you set instead of jumping to the nearest one. Their fields now read "Fan speed at 100% / 75% / 50% / 25% overhang", matching the overhang speed fields
+- New printer setting: Lowest running speed (Printer Settings > Extruder > Cooling fan). Every computed fan speed between 0 and this value is raised to it. 0 stays off
+- The filament's Min and Max fan speed are now labeled "Auto min" and "Auto max"
+- New "Fan speed curve" graph under Dynamic fan speeds on the Cooling page and in the Sidebar
+- Fixed the fan spin-up ramp starting the fan too late on paths of many short moves, and cutting some moves incorrectly
+- An M106 or M107 in a comment, or one that sets another fan, no longer changes the part fan speed
+
+### Print Time Estimates & Acceleration
+- Fixed estimates reading far too long on prints made of many short moves
+- RepRapFirmware: the M204 print and travel accelerations from Machine limits now reach the estimate
+- On Klipper and other firmwares with one acceleration command, travels are now timed at the print acceleration
+- Real-world compensation now defaults to 0%. If you tuned it or left it at the old default of -15%, reset it to 0% and re-tune from there. Projects saved with an earlier version still carry the value they were saved with
+- Machine limits now follow the printer's firmware. Limits left over from another firmware no longer lower your accelerations, as they did when a Marlin printer profile was switched to RepRapFirmware or oozeBot Rapid
+  - Emit to G-code is offered for Marlin only. Other printers set to it are switched to Use for time estimate
+- On Klipper, Marlin (legacy) and other firmwares that use one acceleration for printing and travel, Travel acceleration is no longer used while Default acceleration (Print Settings > Speed > Acceleration) is set to 0. Those prints now use the printer's own acceleration and may take longer. A notice after slicing explains how to turn it back on
+
+### Supports & Bridges
+- Different support types on one object now work together
+  - Where Organic and Baobab supports meet they print as one outline instead of wall loops side by side
+  - Tree supports beside a Snug or Grid block join the block's lines, and the block keeps its pattern
+- Fixed painted Snug and Grid supports passing through solid material and running on to the build plate when automatic supports are off (#300)
+- A bottom bridge's direction is now chosen from its unsupported edges, so narrow bridges no longer get lines running across them. Existing projects may get different bottom bridge directions when sliced again
+- Bridge infill now fills each bridge from wall to wall. Its lines can be 80% to 120% of the Bridge infill width to fit
+- A bridge or top surface that runs all the way around a supported area no longer floods that area with bridge or top fill
+- Fixed the raft printing once for each support type on an object with more than one, and not printing at all when supports are off and the support style is Organic or Baobab
+- Baobab: Trunk consolidation no longer leaves the interface over nothing, and a hole the interface keeps open gets wall loops under its edge
+
+### Seams & Painting
+- New setting: External seam gap. Seam gap distance is now called Internal seam gap (Print Settings > Layers and perimeters > Advanced). The filament override splits the same way
+- A seam gap wider than the nozzle now warns after slicing, with a link to the setting. A value in mm that looks like a slip asks, for example, "Did you mean 5%?"
+- Seam painting has a new Straighten box. Unticked, the default, a brush stroke paints a freehand seam that follows the stroke. Ticked, it paints a straight seam
+  - A straight painted seam is now one best-fit line that follows the stroke across holes, and two separate strokes on one wall give two separate seams
+  - A painted seam within 0.25 mm of a corner sharper than 55 degrees goes in that corner
+- The painting tools' line now follows the model's surface and crosses holes. Hold Ctrl while drawing to snap to 5° steps
+- Fixed Nip/Tuck notches cutting the inner perimeter in the wrong place, and coming out too shallow on perimeters of varying width
+- Fixed seam paint and Staggered inner seams being ignored on an object with settings of its own
+
+### Send to Printer
+- The Send to printer dialog for Duet and oozeBot Rapid printers now shows the printer's folders and files
+  - Pick a folder or click an existing file to reuse its name. Folders can be created, and files and folders deleted, from the right-click menu
+  - To type a path and name as before, turn off "Browse the printer's folders when sending G-code" (Preferences > GUI)
+- The Export G-code button's menu now opens when the pointer hovers it, reducing clicks. Turn this off with "Open the export menu on hover" (Preferences > GUI)
+- New preference: "Send to printer in one click" (Preferences > GUI). The Export G-code button then sends to the printer or runs the export script without opening its menu
+  - Thanks to @DurtymaxNova for the idea and example
+- Fixed uploads to a Duet in SBC mode saving a file whose name contains + or % under a different name
+- Fixed a crash when a Duet's address answered with a web page during a Test or an upload
+
+### Menus, Keyboard & 3D View
+- Escape now closes any open menu or dropdown list, one at a time, and leaves a dialog under it open. Shift+Esc does the same
+- An open menu now owns the keyboard: the arrows move through it, Enter runs the highlighted item and an item's letter runs it. Before, keys went to whatever was behind the menu: with the right-click menu open, Backspace deleted the selected object
+- Windows: fixed Delete doing nothing in the 3D view and the Object list (#303)
+- Windows: Ctrl+A, Esc, Del, Ctrl+Z, Ctrl+Y, Ctrl+C, Ctrl+V and Shift+Tab now act on the scene only while the 3D view or the Object list has the focus. In a text field they edit the text
+- macOS: an open menu no longer takes the keyboard from the main window
+- New camera view picker in the lower left corner of the 3D view. Hover the icon to expand options for Top, Bottom, Left, Right, Front or Rear view or click the main icon for isometric
+  - Click keeps the current zoom
+  - Shift+click fits to the plate
+- View > Show Legend and Ctrl+Shift+L are removed. The legend folds to its title bar instead and stays the way you left it
+- Shift+drag in the Preview selects objects, as in Prepare
+- Fixed a crash when choosing a menu item just after hovering one of the menu's submenus
+- Fixed Shells hiding the toolpaths in the Preview (#318)
+
+### Settings
+- Numbers in the Sidebar and the Overrides panel now use your language's decimal separator, as the Settings tabs do, and accept either a comma or a point
+- Dropdown choices in the Sidebar are now translated
+- A number typed outside a setting's range is now held to its minimum or maximum in the Sidebar and the Overrides panel, as on the Settings tabs
+- Text such as "0..1" or "1.25x" is refused instead of being cut down to its leading number. A number you type is stored as the field shows it
+- Profiles can now be renamed from the Sidebar with the pencil icon beside each one, and the Filament section has a dropdown to choose which extruder it shows
+- Lowering the extruder count, or switching to a printer with fewer extruders, now asks before dropping unsaved filament edits
+- Fixed crashes when saving with "Extruders count" unticked in the unsaved changes dialog, when a Sidebar number field held text, and when closing preFlight with a value typed but not yet stored
+- Fixed typing into a spin box such as Extruders putting the old number back
+- Fixed a canceled printer Delete still deleting the physical printers that used it
+- Fixed edits being lost when the name form for saving a system preset was canceled
+- Fixed the Save icon on a Sidebar extruder row saving the wrong filament, and renaming a filament moving other extruders to another filament
+
+### Importing OrcaSlicer Profiles
+- File > Import > Import OrcaSlicer Bundle now imports values the way OrcaSlicer means them. A profile's own value always wins over its parent's, so a wipe tower or brim turned off no longer comes in turned on
+  - 58 more settings are imported, including pressure advance, which came in as 0 and off. Settings that would print differently from OrcaSlicer are no longer imported
+  - Fixed numbers being misread in languages with a decimal comma, which turned "0.2" into 0
+- A profile name that already exists asks "Profile Already Exists", with Replace, Keep Both and Skip. Characters a file name cannot contain are replaced
+- A profile based on an OrcaSlicer built-in profile is still imported and listed under "Profiles to Check", along with filaments imported with the build plate not heated
+- Start G-code that tests OrcaSlicer's `curr_bed_type` now exports
+
+### Scripting & Console
+- The console can run calibration tests: `--calibration <file>` with an action such as `--export-gcode`, and `--cal-set` to change a test's values
+- The console runs export scripts: `--export-to-script` hands the export script the G-code just written, as Export to Script does in the application. It needs `--allow-scripts`
+- Scripts are now loaded by their path, so a script named like a Python module (random.py, for example) runs as itself, and a file beside an export script can no longer stand in for a standard Python module
+- The `preFlight.py` type stub now declares every setting, 489 instead of 425, with each setting's real list format
+- `gcode.extruder_colors` now holds the print's filament colors when slicing
+- Fixed list-of-enum settings read through `gcode.settings` missing their first value, and the samples `overhang_optimizer.py` and `multi_material_purge.py` failing on multi-extruder projects
+- Fixed preFlight-console crashing on `--merge` without `--dont-arrange`
+
+### Bug Fixes / Other tweaks
+- Fixed the first travel of a print crossing the build plate at twice the Z offset instead of at the first layer's height when the Z offset is above 0
+- Fixed a part or modifier with settings of its own printing no infill, and its own wall settings being dropped or applied to the whole object
+- Fixed objects with a modifier, height range or paint printing a strip of sparse infill, or nothing, in a solid layer over a narrow section
+- Fixed Arachne perimeters printing short of plastic. A test wall plate now takes 19.9% more filament. Athena, the default, is not affected
+- Fixed interlocking perimeters printing faster than Max volumetric flow allows where they meet other perimeters. Thanks to @mwr666 for identifying the issue and the fix
+- Top surface flow reduction now lowers every perimeter of a top surface, not only the outer one, and never lowers a Serpentine path
+- Fixed custom G-code with Windows line endings losing those lines in the exported file. Start G-code could lose its homing and heating
+- Fixed Auto mouse ears missing corners and Brim ear max angle doing nothing (#319)
+- Fixed No to All in the extrusion width question still asking about each width (#324)
+- Fixed the inner brim filling the entire hole when any object on the plate used mouse ears, the default
+- Fixed Ooze prevention leaving a parked tool at its idle temperature for the rest of the print, and switching off the heater of a tool under manual temperature control
+- Fixed the pressure equalizer over-extruding slightly on long prints
+- Fixed Deretraction extra length being lost after a full wipe, Lift height doing nothing under firmware retraction with a Retraction length of 0, and wipes retracting the wrong amount under volumetric E
+- Color changes, pauses and custom G-code items are now written between object labels, so canceling an object no longer drops an M600. Color change G-code now runs from where the printer actually is
+- Klipper: objects with the same name can now be canceled one at a time
+- Parts on a plate now print in the same order on every layer as a closed loop, so a layer no longer ends with a long travel back to the first part
+- Arrange now puts the first object at the center of a build plate with a custom shape, such as one with notched corners, instead of against an edge. Thanks to @SeeingREDTonight for catching this in their fork
+- Fixed a change of Bridge flow ratio after slicing being ignored by the export
+- Values outside a setting's range in a project or profile are now held to the range when it loads, and listed in the substitutions notice, which now offers Accept and Postpone. Accept saves the listed profile files as this version reads them
+- Fixed crashes or hangs when slicing painted objects below the build plate, painted fuzzy skin with a point distance of 0, a layer height of 0, and sequential prints with an extruder no setting names
+- Opening a file from the file manager while preFlight is running now works when its name or path contains a double quote, a tab or a semicolon. On macOS, names with non-ASCII characters no longer arrive garbled
+- Fixed preFlight closing when Add Part or Add Modifier was given a file that can't be loaded
+- Fixed a crash on Linux when using "Use surface" in the Emboss gizmo
+
+
+
 ## v1.4.1 - A maintenance/continuation release for v1.4.0
 
 ### Preview Performance Boost

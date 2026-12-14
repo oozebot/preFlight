@@ -52,7 +52,6 @@ void ScrollablePanel::SetContentSizer(wxSizer *sizer)
 void ScrollablePanel::ScrollToPosition(int position)
 {
     wxSize mySize = GetClientSize();
-    int scrollbarWidth = m_scrollbar->IsShown() ? m_scrollbar->GetSize().x : 0;
     int visibleHeight = mySize.y;
 
     int maxScroll = std::max(0, m_contentHeight - visibleHeight);

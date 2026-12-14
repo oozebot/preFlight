@@ -27,7 +27,8 @@ public:
 
     explicit SpiralVase(const PrintConfig &config) : m_config(config)
     {
-        m_reader.z() = (float) m_config.z_offset;
+        // The printer's Z offset plus the installed bed type's, as the writer emits it
+        m_reader.z() = (float) (m_config.z_offset.value + m_config.bed_type_z_offset.value);
         m_reader.apply_config(m_config);
 
         const double max_nozzle_diameter = *std::max_element(config.nozzle_diameter.values.begin(),

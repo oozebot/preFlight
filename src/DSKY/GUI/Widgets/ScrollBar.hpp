@@ -22,6 +22,13 @@ public:
     // pageSize: amount to scroll on page up/down
     void SetScrollbar(int position, int thumbSize, int range, int pageSize);
 
+    // The window's own scrollbar setter, passed straight to the panel. It has no default argument, so a four-int
+    // call still reaches the setter above.
+    void SetScrollbar(int orient, int pos, int thumbVisible, int range, bool refresh) override
+    {
+        wxPanel::SetScrollbar(orient, pos, thumbVisible, range, refresh);
+    }
+
     int GetThumbPosition() const { return m_position; }
     void SetThumbPosition(int position);
 
@@ -79,4 +86,3 @@ private:
 
     wxDECLARE_EVENT_TABLE();
 };
-

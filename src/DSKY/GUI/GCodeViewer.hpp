@@ -89,7 +89,8 @@ class GCodeViewer
         GLVolumeCollection volumes;
         bool visible{false};
         bool force_visible{false};
-        double progress_height{0.0}; // Current Z height for progressive clipping (0.0 to max_z)
+        // Slicing progress, 0 to 1: the shells are drawn solid up to this share of their height
+        double progress{0.0};
     };
 
     // helper to render center of gravity
@@ -943,9 +944,9 @@ void set_force_shells_visible(bool visible)
     m_shells.force_visible = visible;
 }
 
-void set_shell_progress_height(double height)
+void set_shell_progress(double progress)
 {
-    m_shells.progress_height = height;
+    m_shells.progress = progress;
 }
 
 // Preview clipping plane support

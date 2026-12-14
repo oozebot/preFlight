@@ -25,6 +25,8 @@ protected:
     Button *button_inc{nullptr};
     Button *button_dec{nullptr};
     wxTimer timer;
+    // The number of modal dialogs open when an arrow was pressed
+    int m_modals_at_press{0};
     // Set while messureSize() runs; its SetSize() re-enters through Rescale()
     bool m_measuring{false};
 
@@ -99,6 +101,13 @@ protected:
     void onText(wxCommandEvent &event);
 
     void sendSpinEvent();
+
+    // Counts the modal dialogs open at an arrow's press and starts its repeat timer
+    void start_repeat();
+    // Stops the repeat timer and releases an arrow's mouse capture
+    void end_repeat();
+    // Ends the repeat when a modal dialog opened since the press; returns whether it did
+    bool repeat_ended_by_modal();
 
     DECLARE_EVENT_TABLE()
 };

@@ -277,8 +277,11 @@ public:
     bool is_instance_or_object_selected();
     bool is_selected_object_cut();
     void load_subobject(ModelVolumeType type, bool from_galery = false);
+    // Adds one volume per file that loads; a file that fails is reported and skipped. The undo snapshot named
+    // snapshot_name is taken before the first volume is added, so no snapshot is taken when nothing is added.
     void load_from_files(const wxArrayString &input_files, ModelObject &model_object,
-                         std::vector<ModelVolume *> &added_volumes, ModelVolumeType type, bool from_galery = false);
+                         std::vector<ModelVolume *> &added_volumes, ModelVolumeType type, const wxString &snapshot_name,
+                         bool from_galery = false);
     void load_generic_subobject(const std::string &type_name, const ModelVolumeType type);
     void load_shape_object(const std::string &type_name);
     void load_shape_object_from_gallery();
@@ -367,6 +370,9 @@ public:
     bool edit_layer_range(const t_layer_height_range &range, const t_layer_height_range &new_range,
                           // Don't destroy the panel with the "add layer" or "remove layer" buttons.
                           bool suppress_ui_update = false);
+    // The layer height a height range shows and edits: its own when it holds the key, else the height a
+    // new range of the object gets
+    static double layer_range_height(const ModelObject &object, const t_layer_height_range &range);
 
     void init_objects();
     bool multiple_selection() const;

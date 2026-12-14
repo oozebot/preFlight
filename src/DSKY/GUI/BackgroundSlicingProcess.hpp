@@ -169,6 +169,9 @@ public:
     // Cancel the background processing and reset the print. Returns false if the background processing was not running.
     // Useful when the Model or configuration is being changed drastically.
     bool reset();
+    // The crash recovery's cancel: tells a running slice to stop at its next check and never waits for it, as
+    // the slicing thread may be parked by a fault
+    void cancel_without_waiting();
 
     // Apply config over the print. Returns false, if the new config values caused any of the already
     // processed steps to be invalidated, therefore the task will need to be restarted.

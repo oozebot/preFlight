@@ -7,7 +7,9 @@
 #include "luminary/core/Prelude.hpp"
 #include "luminary/core/Exception.hpp"
 #include "luminary/core/diagnostics/DebugCounters.hpp"
+#include "luminary/calibration/CalibrationCodes.hpp"
 #include "luminary/model/scene/Model.hpp"
+#include "luminary/mesh/paint/TriangleSelector.hpp"
 #include "luminary/core/text/Encoding.hpp"
 #include "luminary/platform/process/Process.hpp"
 #include "luminary/core/Raii.hpp"
@@ -23,7 +25,12 @@
 #include "3mf.hpp"
 #include "ThreeMfAuxParts.hpp"
 
+#include <charconv>
+#include <cmath>
+#include <cstring>
 #include <limits>
+#include <map>
+#include <set>
 #include <stdexcept>
 #include <optional>
 #include <string_view>
@@ -84,6 +91,9 @@ const std::string SLIC3RPE_FDM_SUPPORTS_PAINTING_VERSION = "slic3rpe:FdmSupports
 const std::string SLIC3RPE_SEAM_PAINTING_VERSION = "slic3rpe:SeamPaintingVersion";
 const std::string SLIC3RPE_MM_PAINTING_VERSION = "slic3rpe:MmPaintingVersion";
 
+// Application metadata of a 3MF saved by preFlight starts with this, followed by the version
+const std::string PREFLIGHT_APPLICATION_PREFIX = "preFlight-";
+
 const std::string MODEL_FOLDER = "3D/";
 const std::string MODEL_EXTENSION = ".model";
 const std::string MODEL_FILE = "3D/3dmodel.model"; // << this is the only format of the string which works with CURA
@@ -97,6 +107,8 @@ const std::string LAYER_CONFIG_RANGES_FILE = "Metadata/preFlight_layer_config_ra
 const std::string CUSTOM_GCODE_PER_PRINT_Z_FILE = "Metadata/preFlight_custom_gcode_per_print_z.xml";
 const std::string WIPE_TOWER_INFORMATION_FILE = "Metadata/preFlight_wipe_tower_information.xml";
 const std::string CUT_INFORMATION_FILE = "Metadata/preFlight_cut_information.xml";
+// Its presence alone makes a 3MF a calibration file
+const std::string CALIBRATION_RECIPE_FILE = "Metadata/preFlight_calibration/recipe.json";
 
 static constexpr const char *RELATIONSHIP_TAG = "Relationship";
 
@@ -412,6 +424,13 @@ struct aux_part_rejected : std::runtime_error
 {
     using std::runtime_error::runtime_error;
 };
+
+// A project config read without the composite upgrades, so its keys are the ones the file holds
+class ProjectConfigAsRead : public DynamicPrintConfig
+{
+public:
+    void handle_legacy_composite() override {}
+};
 } // namespace
 
 // Base class with error messages management
@@ -569,12 +588,16 @@ class _3MF_Importer : public _3MF_Base
     unsigned int m_version;
     bool m_check_version;
 
-    // Semantic version of preFlight that generated this 3MF.
+    // Semantic version of preFlight that generated this 3MF, none when another application did or it is unreadable.
     boost::optional<Semver> m_generator_version;
     // Raw Application metadata string (e.g. "preFlight-1.4.0")
     std::string m_generator_application;
     bool m_post_process_stripped{false};
     bool m_scripts_suppressed{false};
+    // Which overhang role upgrades the partial configs take, decided by the project config
+    PrintConfigDef::OverhangRolesGate m_overhang_roles_gate;
+    // Whether the file's project config was read, so the gate above came from it
+    bool m_project_config_read{false};
     unsigned int m_fdm_supports_painting_version = 0;
     unsigned int m_seam_painting_version = 0;
     unsigned int m_mm_painting_version = 0;
@@ -614,6 +637,7 @@ public:
     const std::string &generator_application() const { return m_generator_application; }
     bool post_process_stripped() const { return m_post_process_stripped; }
     bool scripts_suppressed() const { return m_scripts_suppressed; }
+    const PrintConfigDef::OverhangRolesGate &overhang_roles_gate() const { return m_overhang_roles_gate; }
 
 private:
     void _destroy_xml_parser();
@@ -771,6 +795,8 @@ bool _3MF_Importer::load_model_from_file(const std::string &filename, Model &mod
                                          ConfigSubstitutionContext &config_substitutions, bool check_version)
 {
     m_version = 0;
+    m_overhang_roles_gate = PrintConfigDef::overhang_roles_gate(nullptr);
+    m_project_config_read = false;
     m_fdm_supports_painting_version = 0;
     m_seam_painting_version = 0;
     m_mm_painting_version = 0;
@@ -792,7 +818,20 @@ bool _3MF_Importer::load_model_from_file(const std::string &filename, Model &mod
     m_start_part_path = MODEL_FILE; // set default value for invalid .rel file
     clear_errors();
 
-    return _load_model_from_file(filename, model, config, config_substitutions);
+    const bool loaded = _load_model_from_file(filename, model, config, config_substitutions);
+    // preFlight 1.5.0 and later upgrade every object when they load it, so a file one of them wrote with no project
+    // config (the console's --export-3mf) takes none of the rows 1.5.0 has. A row added later needs its own version.
+    if (!m_project_config_read && m_generator_version && *m_generator_version >= Semver(1, 5, 0))
+    {
+        m_overhang_roles_gate.speed = false;
+        m_overhang_roles_gate.accel = false;
+        m_overhang_roles_gate.fan = false;
+        m_overhang_roles_gate.spinup = false;
+        m_overhang_roles_gate.bands = false;
+        m_overhang_roles_gate.seam_gap = false;
+        DBG_COUNT_LOAD("THREEMF_OVERHANG_ROWS_CLOSED_BY_VERSION");
+    }
+    return loaded;
 }
 
 void _3MF_Importer::_destroy_xml_parser()
@@ -1227,9 +1266,9 @@ bool _3MF_Importer::_load_model_from_file(const std::string &filename, Model &mo
         }
     }
 
-    // We support our 3mf contains only configuration without mesh,
+    // A preFlight 3mf may hold only a configuration, whether or not its version is readable;
     // others MUST contain mesh (triangles and vertices).
-    if (!m_generator_version.has_value() && model.objects.empty())
+    if (!is_preflight_application(m_generator_application) && model.objects.empty())
     {
         const std::string msg =
             (boost::format(_u8L("The 3MF file does not contain a valid mesh.\n\n\"%1%\"")) % filename).str();
@@ -1483,8 +1522,15 @@ void _3MF_Importer::_extract_print_config_from_archive(mz_zip_archive &archive, 
             return;
         }
         // The config is stored as ini lines each prefixed with a semicolon. The legacy gcode parser is
-        // used because 3MFs in the field can hold duplicate ini keys, which it tolerates.
-        ConfigBase::load_from_gcode_string_legacy(config, buffer.data(), config_substitutions);
+        // used because 3MFs in the field can hold duplicate ini keys, which it tolerates. It is read
+        // first without the composite upgrades, so the keys the file itself carries decide which
+        // upgrades the objects' partial configs take; the upgrades then run as they do on any load.
+        ProjectConfigAsRead as_read;
+        ConfigBase::load_from_gcode_string_legacy(as_read, buffer.data(), config_substitutions);
+        m_overhang_roles_gate = PrintConfigDef::overhang_roles_gate(&as_read);
+        m_project_config_read = true;
+        PrintConfigDef::handle_legacy_composite(as_read);
+        config.apply(as_read);
 
         // Security: post_process scripts are shell commands - always strip (CVE-2023-47268).
         if (auto *post_process = config.opt<ConfigOptionStrings>("post_process");
@@ -2515,8 +2561,10 @@ bool _3MF_Importer::_handle_end_metadata()
     {
         // Generator application of the 3MF.
         m_generator_application = m_curr_characters;
-        if (boost::starts_with(m_curr_characters, "preFlight-"))
-            m_generator_version = Semver::parse(m_curr_characters.substr(12));
+        m_generator_version = preflight_application_version(m_curr_characters);
+        // A preFlight file whose version cannot be read stays preFlight's own, with no version
+        if (!m_generator_version && is_preflight_application(m_curr_characters))
+            DBG_COUNT_LOAD("THREEMF_GENERATOR_VERSION_UNREADABLE");
     }
     else if (m_curr_metadata_name == SLIC3RPE_FDM_SUPPORTS_PAINTING_VERSION)
     {
@@ -2927,12 +2975,6 @@ bool _3MF_Importer::_generate_volumes(ModelObject &object, const Geometry &geome
                 for (coord_t &tri_id : face)
                     tri_id -= min_id;
         }
-
-        if (m_generator_version && *m_generator_version >= *Semver::parse("2.4.0-alpha1") &&
-            *m_generator_version < *Semver::parse("2.4.0-alpha3"))
-            // Handle older 3MF files where all vertices were saved for each volume.
-            // Remove the vertices, that are not referenced by any face.
-            its_compactify_vertices(its, true);
 
         TriangleMesh triangle_mesh(std::move(its), volume_data.mesh_stats);
 
@@ -4007,7 +4049,7 @@ bool _3MF_Exporter::_add_print_config_file_to_archive(mz_zip_archive &archive, c
         else if (key == "wipe_tower_rotation_angle")
             opt_serialized = float_to_string_decimal_point(model.get_wipe_tower_vector().front().rotation);
         else
-            opt_serialized = config.opt_serialize(key);
+            opt_serialized = config.opt_saved_text(key);
 
         out += "; " + key + " = " + opt_serialized + "\n";
     }
@@ -4313,7 +4355,7 @@ bool _3MF_Exporter::_add_wipe_tower_information_file_to_archive(mz_zip_archive &
         main_tree.put("<xmlattr>.position_y", wipe_tower.position.y());
         main_tree.put("<xmlattr>.rotation_deg", wipe_tower.rotation);
         ++bed_idx;
-        if (bed_idx >= s_multiple_beds.get_number_of_beds())
+        if (bed_idx >= size_t(s_multiple_beds.get_number_of_beds()))
             break;
     }
 
@@ -4338,7 +4380,7 @@ bool _3MF_Exporter::_add_wipe_tower_information_file_to_archive(mz_zip_archive &
 }
 
 // Perform conversions based on the config values available.
-static void handle_legacy_project_loaded(DynamicPrintConfig &config, const boost::optional<Semver> &generator_version)
+static void handle_legacy_project_loaded(DynamicPrintConfig &config)
 {
     if (!config.has("brim_separation"))
     {
@@ -4351,32 +4393,38 @@ static void handle_legacy_project_loaded(DynamicPrintConfig &config, const boost
         }
     }
 
-    // Handle legacy Arachne parameters that depend
-    // on nozzle size . Later we decided to make default values for those parameters computed automatically
-    // until the user changes them.
-    if (generator_version && *generator_version >= *Semver::parse("2.5.0-alpha2") &&
-        *generator_version <= *Semver::parse("2.5.0-alpha3"))
-    {
-        if (auto *opt_wall_transition_length = config.option<ConfigOptionFloatOrPercent>("wall_transition_length",
-                                                                                         false);
-            opt_wall_transition_length && !opt_wall_transition_length->percent &&
-            opt_wall_transition_length->value == 0.4)
-        {
-            opt_wall_transition_length->percent = true;
-            opt_wall_transition_length->value = 100;
-        }
+    PrintConfigDef::handle_legacy_overhang_roles(config);
+}
 
-        if (auto *opt_min_feature_size = config.option<ConfigOptionFloatOrPercent>("min_feature_size", false);
-            opt_min_feature_size && !opt_min_feature_size->percent && opt_min_feature_size->value == 0.1)
-        {
-            opt_min_feature_size->percent = true;
-            opt_min_feature_size->value = 25;
-        }
+// The overhang role upgrade on every partial config of the model (objects, parts, layer ranges),
+// with the rows the project config opened
+static void handle_legacy_overhang_roles_loaded(Model &model, const PrintConfigDef::OverhangRolesGate &gate)
+{
+    for (ModelObject *object : model.objects)
+    {
+        PrintConfigDef::handle_legacy_overhang_roles(object->config, gate);
+        for (ModelVolume *volume : object->volumes)
+            PrintConfigDef::handle_legacy_overhang_roles(volume->config, gate);
+        for (auto &range : object->layer_config_ranges)
+            PrintConfigDef::handle_legacy_overhang_roles(range.second, gate);
     }
 }
 
+bool is_preflight_application(const std::string &application)
+{
+    return boost::starts_with(application, PREFLIGHT_APPLICATION_PREFIX);
+}
+
+boost::optional<Semver> preflight_application_version(const std::string &application)
+{
+    if (!is_preflight_application(application))
+        return boost::none;
+    // An empty or unparseable remainder (no minor number, stray characters) gives no version
+    return Semver::parse(application.substr(PREFLIGHT_APPLICATION_PREFIX.size()));
+}
+
 // Project = either it contains our config OR it is stamped as being produced
-// by preFlight (in which case the version is passed out).
+// by preFlight (in which case the version, when readable, is passed out).
 ProjectFileInfo is_project_3mf(const std::string &filename)
 {
     ProjectFileInfo out;
@@ -4412,7 +4460,8 @@ ProjectFileInfo is_project_3mf(const std::string &filename)
                     if (size_t bytes_read = mz_zip_reader_extract_iter_read(iter, buffer, sizeof(buffer));
                         bytes_read > 0)
                     {
-                        std::string header(buffer);
+                        // A full read leaves no terminator in the buffer; take exactly what was read.
+                        std::string header(buffer, bytes_read);
 
                         // Extract Application metadata value
                         boost::regex app_pattern(R"(^\s*<metadata name="Application">(.*?)</metadata>$)");
@@ -4421,14 +4470,9 @@ ProjectFileInfo is_project_3mf(const std::string &filename)
                         if (app_it != end)
                         {
                             out.generator_application = (*app_it)[1].str();
-
-                            // Check if it's a preFlight file
-                            if (boost::starts_with(out.generator_application, "preFlight-"))
-                            {
-                                Semver semver;
-                                semver.parse(out.generator_application.substr(12));
-                                out.generator_version = semver;
-                            }
+                            out.saved_by_preflight = is_preflight_application(out.generator_application);
+                            if (auto version = preflight_application_version(out.generator_application))
+                                out.generator_version = *version;
                         }
                     }
                 }
@@ -4438,6 +4482,499 @@ ProjectFileInfo is_project_3mf(const std::string &filename)
     return out;
 }
 
+// Reads the archive's directory only, never a part's content
+bool is_calibration_3mf(const std::string &path)
+{
+    try
+    {
+        mz_zip_archive archive;
+        mz_zip_zero_struct(&archive);
+        if (!open_zip_reader(&archive, path))
+            return false;
+        ScopeGuard guard([&archive]() { close_zip_reader(&archive); });
+
+        const mz_uint num_entries = mz_zip_reader_get_num_files(&archive);
+        mz_zip_archive_file_stat stat;
+        for (mz_uint i = 0; i < num_entries; ++i)
+        {
+            if (!mz_zip_reader_file_stat(&archive, i, &stat))
+                continue;
+            // Compared as the importer compares part names
+            std::string name(stat.m_filename);
+            std::replace(name.begin(), name.end(), '\\', '/');
+            if (boost::algorithm::iequals(name, CALIBRATION_RECIPE_FILE))
+                return true;
+        }
+    }
+    catch (...)
+    {
+        // A file that cannot be read is not a calibration; the caller's own reader reports it. The counter's first
+        // use allocates, so a failure there is dropped too: the test never throws.
+        try
+        {
+            DBG_COUNT_LOAD("CAL_FILE_TEST_FAILED");
+        }
+        catch (...)
+        {
+        }
+    }
+    return false;
+}
+
+namespace
+{
+
+// The elements of a calibration file's model part that its mesh reader reads, each by its place in the document.
+// Every other element is passed over with everything in it.
+enum class MeshPartElement
+{
+    Model,
+    Resources,
+    Object,
+    Components,
+    Mesh,
+    Vertices,
+    Vertex,
+    Triangles,
+    Triangle,
+    Other
+};
+
+MeshPartElement mesh_part_element(const std::vector<MeshPartElement> &open, const char *name)
+{
+    using E = MeshPartElement;
+    const auto is = [name](const char *tag)
+    {
+        return ::strcmp(name, tag) == 0;
+    };
+    if (open.empty())
+        return is(MODEL_TAG) ? E::Model : E::Other;
+    switch (open.back())
+    {
+    case E::Model:
+        return is(RESOURCES_TAG) ? E::Resources : E::Other;
+    case E::Resources:
+        return is(OBJECT_TAG) ? E::Object : E::Other;
+    case E::Object:
+        return is(MESH_TAG) ? E::Mesh : is(COMPONENTS_TAG) ? E::Components : E::Other;
+    case E::Mesh:
+        return is(VERTICES_TAG) ? E::Vertices : is(TRIANGLES_TAG) ? E::Triangles : E::Other;
+    case E::Vertices:
+        return is(VERTEX_TAG) ? E::Vertex : E::Other;
+    case E::Triangles:
+        return is(TRIANGLE_TAG) ? E::Triangle : E::Other;
+    default:
+        return E::Other;
+    }
+}
+
+// The attribute that declares the prefix of the seam paint, and the address a project's model part gives that prefix
+constexpr const char *SEAM_PREFIX_DECLARATION = "xmlns:slic3rpe";
+constexpr const char *SEAM_PREFIX_ADDRESS = "http://schemas.slic3r.org/3mf/2017/06";
+
+// One read of the model part
+struct MeshPartReader
+{
+    XML_Parser parser = nullptr;
+    const std::vector<std::string> *names = nullptr;
+    std::vector<MeshPartElement> open;     // the elements open at the parser's place
+    std::optional<CalibrationCause> fault; // the first fault in the order of the document
+    bool unreadable = false;               // a DOCTYPE, a part the parser cannot read, or a failure of the reader
+    std::set<std::string> named;           // the name of every object so far
+    std::map<std::string, indexed_triangle_set> kept;
+    std::map<std::string, std::vector<CalibrationPaintedTriangle>> kept_paint; // beside each mesh kept
+    size_t passed_over = 0;
+    // true where <model> declares the prefix of the seam paint at the address a project's model part gives it
+    bool seam_prefix_declared = false;
+    uint64_t max_paint_bytes = 0;
+    uint64_t paint_bytes = 0; // the seam paint read so far, all objects together
+
+    // The object open at the parser's place
+    std::string object;
+    bool keep = false;         // an object of the type model that a name asks for
+    size_t vertices = 0;       // read in the object
+    size_t mesh_first = 0;     // the object's first vertex of the mesh open
+    size_t triangles = 0;      // read in the object
+    indexed_triangle_set mesh; // the object's, where it is kept
+    // the object's seam paint, where it is kept
+    std::vector<CalibrationPaintedTriangle> paint;
+
+    bool stopped() const { return fault.has_value() || unreadable; }
+};
+
+void refuse_mesh_part(MeshPartReader &reader, const char *code, std::vector<std::string> args = {})
+{
+    reader.fault = CalibrationCause{code, std::move(args)};
+    XML_StopParser(reader.parser, XML_FALSE);
+}
+
+// Refuses the part for its seam paint, named at the object open at the parser's place, or at model.seam outside every
+// object. The object's name is made a token on its own, so that a long name keeps the member's end.
+void refuse_seam_paint(MeshPartReader &reader)
+{
+    const bool in_object = std::find(reader.open.begin(), reader.open.end(), MeshPartElement::Object) !=
+                           reader.open.end();
+    std::string member = in_object ? "model." + calibration_token(reader.object) + ".seam" : std::string("model.seam");
+    refuse_mesh_part(reader, CalibrationCode::recipe_malformed, {"structure", std::move(member)});
+}
+
+// A triangle's seam paint: every attribute named custom_seam, under any prefix or none, is read. Only the project's
+// own spelling under the prefix <model> declares is taken, with a text the paint rule takes, while the part's paint
+// stays within its cap. The paint of an object nobody asked for is tested and not kept.
+void read_seam_paint(MeshPartReader &reader, const char **attributes, unsigned int count, size_t triangle)
+{
+    for (unsigned int a = 0; a + 1 < count; a += 2)
+    {
+        const std::string_view name = attributes[a];
+        if (name != "custom_seam" && !name.ends_with(":custom_seam"))
+            continue;
+        const std::string_view text = attributes[a + 1];
+        // Another prefix or none, and a prefix <model> does not declare at the project's address, are refused because
+        // a reader that resolves prefixes would take other paint than this one. An empty text says nothing.
+        if (name != CUSTOM_SEAM_ATTR || !reader.seam_prefix_declared || text.empty())
+        {
+            refuse_seam_paint(reader);
+            return;
+        }
+        // The cap is tested before the rule reads the text
+        reader.paint_bytes += text.size();
+        if (reader.paint_bytes > reader.max_paint_bytes ||
+            !TriangleSelector::paint_text_valid(text, CAL_PAINT_DEPTH_MOST, TriangleStateType::SEAM_FREEHAND))
+        {
+            refuse_seam_paint(reader);
+            return;
+        }
+        if (reader.keep)
+            reader.paint.push_back(CalibrationPaintedTriangle{int(triangle), std::string(text)});
+    }
+}
+
+// The whole text is one number, finite once read as single precision
+bool read_mesh_coordinate(const char *text, float &value)
+{
+    if (text == nullptr)
+        return false;
+    const char *end = text + ::strlen(text);
+    const fast_float::from_chars_result read = fast_float::from_chars(text, end, value);
+    return read.ec == std::errc() && read.ptr == end && std::isfinite(value);
+}
+
+// The whole text is one whole number that names one of the mesh's `count` vertices
+bool read_mesh_index(const char *text, size_t count, int64_t &value)
+{
+    if (text == nullptr)
+        return false;
+    const char *end = text + ::strlen(text);
+    const std::from_chars_result read = std::from_chars(text, end, value);
+    return read.ec == std::errc() && read.ptr == end && value >= 0 && uint64_t(value) < count;
+}
+
+void start_mesh_part_object(MeshPartReader &reader, const char *name, const char *type)
+{
+    if (name == nullptr || *name == '\0')
+    {
+        refuse_mesh_part(reader, CalibrationCode::model_object_unnamed);
+        return;
+    }
+    if (!reader.named.insert(name).second)
+    {
+        refuse_mesh_part(reader, CalibrationCode::model_object_duplicate, {calibration_token(name)});
+        return;
+    }
+    reader.object = name;
+    // An object of another type is passed over as one nobody asked for
+    const bool model = type == nullptr || ::strcmp(type, "model") == 0;
+    reader.keep = model && std::find(reader.names->begin(), reader.names->end(), reader.object) != reader.names->end();
+    reader.vertices = 0;
+    reader.mesh_first = 0;
+    reader.triangles = 0;
+    reader.mesh = indexed_triangle_set();
+    reader.paint.clear();
+}
+
+void XMLCALL start_mesh_part_element(void *data, const char *name, const char **attributes)
+{
+    MeshPartReader &reader = *static_cast<MeshPartReader *>(data);
+    if (reader.stopped())
+        return;
+    // No exception crosses the parser
+    try
+    {
+        const MeshPartElement element = mesh_part_element(reader.open, name);
+        reader.open.push_back(element);
+        const unsigned int count = (unsigned int) XML_GetSpecifiedAttributeCount(reader.parser);
+        const auto attribute = [attributes, count](const char *key)
+        {
+            return get_attribute_value_charptr(attributes, count, key);
+        };
+        switch (element)
+        {
+        case MeshPartElement::Model:
+        {
+            // The unit is compared as text
+            const char *unit = attribute(UNIT_ATTR);
+            if (unit != nullptr && ::strcmp(unit, "millimeter") != 0)
+                refuse_mesh_part(reader, CalibrationCode::model_unit, {calibration_token(unit)});
+            // The address is compared as text: this parser does not resolve prefixes
+            const char *address = attribute(SEAM_PREFIX_DECLARATION);
+            reader.seam_prefix_declared = address != nullptr && ::strcmp(address, SEAM_PREFIX_ADDRESS) == 0;
+            break;
+        }
+        case MeshPartElement::Object:
+            start_mesh_part_object(reader, attribute(NAME_ATTR), attribute(TYPE_ATTR));
+            break;
+        case MeshPartElement::Components:
+            refuse_mesh_part(reader, CalibrationCode::model_components);
+            break;
+        case MeshPartElement::Mesh:
+            // A triangle's indices count from the first vertex of its own mesh
+            reader.mesh_first = reader.vertices;
+            break;
+        case MeshPartElement::Vertex:
+        {
+            float x = 0.f, y = 0.f, z = 0.f;
+            if (!read_mesh_coordinate(attribute(X_ATTR), x) || !read_mesh_coordinate(attribute(Y_ATTR), y) ||
+                !read_mesh_coordinate(attribute(Z_ATTR), z))
+            {
+                refuse_mesh_part(reader, CalibrationCode::model_coordinate, {calibration_token(reader.object)});
+                break;
+            }
+            ++reader.vertices;
+            if (reader.keep)
+                reader.mesh.vertices.emplace_back(x, y, z);
+            break;
+        }
+        case MeshPartElement::Triangle:
+        {
+            const size_t in_mesh = reader.vertices - reader.mesh_first;
+            int64_t v1 = 0, v2 = 0, v3 = 0;
+            if (!read_mesh_index(attribute(V1_ATTR), in_mesh, v1) ||
+                !read_mesh_index(attribute(V2_ATTR), in_mesh, v2) || !read_mesh_index(attribute(V3_ATTR), in_mesh, v3))
+            {
+                refuse_mesh_part(reader, CalibrationCode::model_triangle_index, {calibration_token(reader.object)});
+                break;
+            }
+            // The triangle's number in its object's mesh
+            const size_t number = reader.triangles++;
+            if (reader.keep)
+            {
+                const int64_t first = int64_t(reader.mesh_first);
+                reader.mesh.indices.emplace_back(first + v1, first + v2, first + v3);
+            }
+            read_seam_paint(reader, attributes, count, number);
+            break;
+        }
+        default:
+            break;
+        }
+        // The prefix of the seam paint is declared on <model> alone, so that a reader that resolves prefixes reads
+        // the paint this one reads
+        if (element != MeshPartElement::Model && !reader.stopped() && attribute(SEAM_PREFIX_DECLARATION) != nullptr)
+            refuse_seam_paint(reader);
+    }
+    catch (...)
+    {
+        reader.unreadable = true;
+        XML_StopParser(reader.parser, XML_FALSE);
+    }
+}
+
+void XMLCALL end_mesh_part_element(void *data, const char *)
+{
+    MeshPartReader &reader = *static_cast<MeshPartReader *>(data);
+    if (reader.stopped() || reader.open.empty())
+        return;
+    const MeshPartElement element = reader.open.back();
+    reader.open.pop_back();
+    if (element != MeshPartElement::Object)
+        return;
+    try
+    {
+        // An object without a triangle is refused at its end
+        if (reader.triangles == 0)
+            refuse_mesh_part(reader, CalibrationCode::model_object_empty, {calibration_token(reader.object)});
+        else if (reader.keep)
+        {
+            reader.kept.emplace(reader.object, std::move(reader.mesh));
+            reader.kept_paint.emplace(reader.object, std::move(reader.paint));
+        }
+        else
+            ++reader.passed_over;
+    }
+    catch (...)
+    {
+        reader.unreadable = true;
+        XML_StopParser(reader.parser, XML_FALSE);
+    }
+}
+
+// The parser's own handler refuses a DOCTYPE where it begins, before any declaration in it is read
+void XMLCALL start_mesh_part_doctype(void *data, const char *, const char *, const char *, int)
+{
+    MeshPartReader &reader = *static_cast<MeshPartReader *>(data);
+    if (reader.stopped())
+        return;
+    reader.unreadable = true;
+    XML_StopParser(reader.parser, XML_FALSE);
+}
+
+struct MeshPartFeed
+{
+    MeshPartReader *reader = nullptr;
+    uint64_t max_bytes = 0;
+    uint64_t arrived = 0;
+    bool too_large = false;
+};
+
+// miniz's callback: the part's bytes go to the parser as they inflate, up to the cap, and the return of 0 stops miniz
+size_t feed_mesh_part(void *opaque, mz_uint64, const void *data, size_t size)
+{
+    MeshPartFeed &feed = *static_cast<MeshPartFeed *>(opaque);
+    MeshPartReader &reader = *feed.reader;
+    // No exception leaves the callback
+    try
+    {
+        // The bytes past the cap are never parsed
+        const uint64_t room = feed.max_bytes - feed.arrived;
+        size_t left = size > room ? size_t(room) : size;
+        feed.arrived += left;
+        const char *bytes = static_cast<const char *>(data);
+        while (left > 0)
+        {
+            const size_t piece = std::min<size_t>(left, size_t(1) << 20);
+            if (XML_Parse(reader.parser, bytes, int(piece), XML_FALSE) != XML_STATUS_OK)
+            {
+                // Unless a fault of the reader stopped it, the parser cannot read the part
+                if (!reader.stopped())
+                    reader.unreadable = true;
+                return 0;
+            }
+            bytes += piece;
+            left -= piece;
+        }
+        if (size > room)
+        {
+            feed.too_large = true;
+            return 0;
+        }
+        return size;
+    }
+    catch (...)
+    {
+        reader.unreadable = true;
+        return 0;
+    }
+}
+
+CalibrationMeshesResult mesh_part_refused(CalibrationCause cause)
+{
+    CalibrationMeshesResult result;
+    result.refused = std::move(cause);
+    return result;
+}
+
+} // namespace
+
+CalibrationMeshesResult load_calibration_meshes(const std::string &path, const std::vector<std::string> &names,
+                                                uint64_t max_bytes, uint64_t max_paint_bytes)
+{
+    try
+    {
+        mz_zip_archive archive;
+        mz_zip_zero_struct(&archive);
+        if (!open_zip_reader(&archive, path))
+            return mesh_part_refused({CalibrationCode::not_a_calibration, {}});
+        ScopeGuard archive_guard([&archive]() { close_zip_reader(&archive); });
+
+        // The first entry the importer's comparison of part names takes for the model part
+        mz_zip_archive_file_stat stat;
+        bool found = false;
+        const mz_uint entries = mz_zip_reader_get_num_files(&archive);
+        for (mz_uint i = 0; i < entries && !found; ++i)
+        {
+            if (!mz_zip_reader_file_stat(&archive, i, &stat))
+                return mesh_part_refused({CalibrationCode::not_a_calibration, {}});
+            // A folder entry carries nothing
+            if (stat.m_is_directory)
+                continue;
+            std::string name(stat.m_filename);
+            std::replace(name.begin(), name.end(), '\\', '/');
+            found = boost::algorithm::iequals(name, MODEL_FILE);
+        }
+        // Without the part no object carries a name
+        if (!found)
+        {
+            if (names.empty())
+                return CalibrationMeshesResult();
+            return mesh_part_refused({CalibrationCode::model_mesh_missing, {calibration_token(names.front())}});
+        }
+        // From the directory, before anything is inflated
+        if (stat.m_uncomp_size > max_bytes)
+            return mesh_part_refused({CalibrationCode::part_too_large,
+                                      {calibration_token(stat.m_filename), std::to_string(max_bytes / 1024)}});
+
+        MeshPartReader reader;
+        reader.names = &names;
+        reader.max_paint_bytes = max_paint_bytes;
+        reader.parser = XML_ParserCreate(nullptr);
+        if (reader.parser == nullptr)
+            return mesh_part_refused({CalibrationCode::not_a_calibration, {}});
+        ScopeGuard parser_guard([&reader]() { XML_ParserFree(reader.parser); });
+        XML_SetUserData(reader.parser, &reader);
+        XML_SetElementHandler(reader.parser, start_mesh_part_element, end_mesh_part_element);
+        XML_SetStartDoctypeDeclHandler(reader.parser, start_mesh_part_doctype);
+
+        MeshPartFeed feed;
+        feed.reader = &reader;
+        feed.max_bytes = max_bytes;
+        const bool inflated = mz_zip_reader_extract_to_callback(&archive, stat.m_file_index, feed_mesh_part, &feed,
+                                                                0) != 0;
+        if (reader.fault)
+            return mesh_part_refused(*reader.fault);
+        if (feed.too_large)
+            return mesh_part_refused({CalibrationCode::part_too_large,
+                                      {calibration_token(stat.m_filename), std::to_string(max_bytes / 1024)}});
+        if (reader.unreadable || !inflated)
+            return mesh_part_refused({CalibrationCode::not_a_calibration, {}});
+        // The end of the part
+        if (XML_Parse(reader.parser, "", 0, XML_TRUE) != XML_STATUS_OK || reader.stopped())
+        {
+            if (reader.fault)
+                return mesh_part_refused(*reader.fault);
+            return mesh_part_refused({CalibrationCode::not_a_calibration, {}});
+        }
+
+        // Behind every object: each name asked for is an object's
+        for (const std::string &name : names)
+            if (reader.kept.find(name) == reader.kept.end())
+                return mesh_part_refused({CalibrationCode::model_mesh_missing, {calibration_token(name)}});
+
+        CalibrationMeshesResult result;
+        result.objects_passed_over = reader.passed_over;
+        for (size_t i = 0; i < names.size(); ++i)
+        {
+            indexed_triangle_set &mesh = reader.kept.at(names[i]);
+            std::vector<CalibrationPaintedTriangle> &paint = reader.kept_paint.at(names[i]);
+            // A name asked for again takes a copy
+            if (std::find(names.begin() + i + 1, names.end(), names[i]) == names.end())
+            {
+                result.meshes.push_back(std::move(mesh));
+                result.seam_paint.push_back(std::move(paint));
+            }
+            else
+            {
+                result.meshes.push_back(mesh);
+                result.seam_paint.push_back(paint);
+            }
+        }
+        return result;
+    }
+    catch (...)
+    {
+        return mesh_part_refused({CalibrationCode::not_a_calibration, {}});
+    }
+}
+
 bool load_3mf(const char *path, DynamicPrintConfig &config, ConfigSubstitutionContext &config_substitutions,
               Model *model, bool check_version, boost::optional<Semver> &generator_version,
               std::string *generator_application, bool *scripts_suppressed, bool *post_process_stripped)
@@ -4445,12 +4982,23 @@ bool load_3mf(const char *path, DynamicPrintConfig &config, ConfigSubstitutionCo
     if (path == nullptr || model == nullptr)
         return false;
 
+    // A calibration file opens only through its own reader: refused before any part is read, so the model and the
+    // configuration take nothing from it
+    if (is_calibration_3mf(path))
+    {
+        DBG_COUNT_LOAD("CAL_PLAIN_INPUT_REFUSED");
+        // The sentence of its code, translated here
+        throw Luminary::RuntimeError(
+            calibration_reason_text(CalibrationCause{CalibrationCode::calibration_as_plain_input, {}}));
+    }
+
     // All import should use "C" locales for number formatting.
     CNumericLocalesSetter locales_setter;
     _3MF_Importer importer;
     bool res = importer.load_model_from_file(path, *model, config, config_substitutions, check_version);
     importer.log_errors();
-    handle_legacy_project_loaded(config, importer.generator_version());
+    handle_legacy_project_loaded(config);
+    handle_legacy_overhang_roles_loaded(*model, importer.overhang_roles_gate());
     generator_version = importer.generator_version();
     if (generator_application)
         *generator_application = importer.generator_application();
@@ -4470,6 +5018,22 @@ bool store_3mf(const char *path, Model *model, const DynamicPrintConfig *config,
 
     if (path == nullptr || model == nullptr)
         return false;
+
+    // A model that carries a calibration is never saved as a project. Refused before the exporter opens the target,
+    // which truncates it and removes it on any later failure, so a file already at the path keeps its bytes.
+    if (model->calibration())
+    {
+        DBG_COUNT_LOAD("CAL_LOCK_REFUSED");
+        return false;
+    }
+
+    // A calibration file at the path is never overwritten by a project, whoever gave the path. Refused before the
+    // exporter opens the target, so the file keeps its bytes; the caller that took the path from the user names it.
+    if (is_calibration_3mf(path))
+    {
+        DBG_COUNT_LOAD("CAL_TARGET_REFUSED");
+        return false;
+    }
 
     _3MF_Exporter exporter;
     bool res = exporter.save_model_to_file(path, *model, config, fullpath_sources, thumbnail_data, zip64);

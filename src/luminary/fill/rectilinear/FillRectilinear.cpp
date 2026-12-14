@@ -21,6 +21,8 @@
 #include <utility>
 #include <vector>
 #include <cstdlib>
+#include <functional>
+#include <optional>
 
 #include "luminary/geometry/clipper/ClipperUtils.hpp"
 #include "luminary/geometry/contours/ExPolygon.hpp"
@@ -29,6 +31,7 @@
 #include "luminary/toolpath/ordering/ShortestPath.hpp"
 #include "FillRectilinear.hpp"
 #include "luminary/fill/contract/FillBase.hpp"
+#include "luminary/fill/contract/BridgeStrandFit.hpp"
 // The modulo index helpers, and debug_out_path for the INFILL_DEBUG_OUTPUT and PREFLIGHT_DEBUG
 // blocks.
 #include "luminary/core/containers/Indices.hpp"
@@ -3671,6 +3674,413 @@ BoundingBox FillRectilinear::extended_object_bounding_box() const
     return out.scaled(sqrt(2.));
 }
 
+// A stretch of a vertical line is its part between two crossings of the outer contour, where the line lies inside
+// the region. A stretch prints whole when the inner contour crosses it, and prints nothing when it does not.
+struct BridgeLineStretches
+{
+    // The total length of the line's stretches, and of the ones that print, in scaled coordinates.
+    int64_t inside{0};
+    int64_t printed{0};
+    // True when at least one stretch prints.
+    bool prints{false};
+    // The number of stretches, and of those that print nothing.
+    size_t stretches{0};
+    size_t dark{0};
+};
+
+// Adds up the stretches of one line.
+static BridgeLineStretches bridge_line_stretches(const SegmentedIntersectionLine &vline)
+{
+    BridgeLineStretches out;
+    const std::vector<SegmentIntersection> &crossings = vline.intersections;
+    for (size_t i = 0; i < crossings.size();)
+    {
+        if (crossings[i].type != SegmentIntersection::OUTER_LOW)
+        {
+            ++i;
+            continue;
+        }
+        bool has_inner = false;
+        size_t j = i + 1;
+        for (; j < crossings.size() && !crossings[j].is_outer(); ++j)
+            has_inner = has_inner || crossings[j].is_inner();
+        if (j == crossings.size())
+            break;
+        // When a second low crossing comes before a high one, the stretch starts again from it.
+        if (crossings[j].type != SegmentIntersection::OUTER_HIGH)
+        {
+            i = j;
+            continue;
+        }
+        const int64_t length = int64_t(crossings[j].pos()) - int64_t(crossings[i].pos());
+        out.inside += length;
+        ++out.stretches;
+        if (has_inner)
+        {
+            out.printed += length;
+            out.prints = true;
+        }
+        else
+            ++out.dark;
+        i = j + 1;
+    }
+    return out;
+}
+
+// The lines laid on a bridge surface, and how many of them print.
+struct BridgeLineCensus
+{
+    // The number of lines laid, and of those with at least one stretch that prints.
+    size_t laid{0};
+    size_t printed{0};
+    // How many of the first and the last line lie inside the region for at least three strand widths and print
+    // under nine tenths of that length. A surface with a single line counts it once.
+    size_t edge_miss{0};
+    // The number of lines with no stretch, and of stretches that print nothing.
+    size_t without_stretch{0};
+    size_t dark_stretches{0};
+};
+
+// Counts how many of a bridge surface's lines print, from the lines as sliced.
+static BridgeLineCensus bridge_line_census(const std::vector<SegmentedIntersectionLine> &segs, coord_t strand_width)
+{
+    BridgeLineCensus census;
+    census.laid = segs.size();
+    for (size_t i = 0; i < segs.size(); ++i)
+    {
+        const BridgeLineStretches stretches = bridge_line_stretches(segs[i]);
+        if (stretches.prints)
+            ++census.printed;
+        if (stretches.stretches == 0)
+            ++census.without_stretch;
+        census.dark_stretches += stretches.dark;
+        if ((i == 0 || i + 1 == segs.size()) && stretches.inside >= 3 * int64_t(strand_width) &&
+            10 * stretches.printed < 9 * stretches.inside)
+            ++census.edge_miss;
+    }
+    return census;
+}
+
+// Counts the outer lines of a bridge surface that print under nine tenths of their length, on the lines it lays.
+static void count_bridge_edge_miss(const BridgeLineCensus &census)
+{
+    if (census.edge_miss > 0)
+        DBG_COUNT_ADD("BRIDGE_EDGE_MISS", census.edge_miss);
+}
+
+// Three of the four integers a bridge's strands are fitted from, in scaled coordinates. The fourth is the region's
+// reach into its walls.
+struct BridgeFitInputs
+{
+    // The region's extent across the strands: the width of its box in the strands' frame.
+    coord_t region{0};
+    // The bridging flow's width.
+    coord_t strand_width{0};
+    // The pitch as set, before it is stretched to fit the region.
+    coord_t strand_pitch{0};
+};
+
+// Forms the fit's inputs for a bridge surface, so that its debug line and its fit read the same integers. The strand
+// width is rounded to the nearest nanometre, because the flow's width is a float that can lie just under its value.
+// The pitch is taken as the filler forms it.
+static BridgeFitInputs bridge_fit_inputs(const ExPolygonWithOffset &poly_with_offset, coordf_t strand_width,
+                                         coord_t set_pitch)
+{
+    BridgeFitInputs inputs;
+    inputs.region = poly_with_offset.bounding_box_src().size().x();
+    inputs.strand_width = coord_t(std::llround(strand_width / SCALING_FACTOR));
+    inputs.strand_pitch = set_pitch;
+    return inputs;
+}
+
+// The region's area over the area of its box in the strands' frame: 1 for a rectangle along its strands.
+static double bridge_box_fill(const ExPolygonWithOffset &poly_with_offset)
+{
+    const BoundingBox box = poly_with_offset.bounding_box_src();
+    const double box_area = double(box.size().x()) * double(box.size().y());
+    return box_area > 0. ? std::abs(poly_with_offset.polygons_src.area()) / box_area : 0.;
+}
+
+// Writes the BRIDGE_LINES line of a bridge surface. It has the fit's inputs in mm, the number of lines laid and of
+// those that print, the region's area over the area of its box in the strands' frame, and the fit's inputs again as
+// integers.
+static void log_bridge_lines(coordf_t z, const ExPolygonWithOffset &poly_with_offset, const BridgeFitInputs &inputs,
+                             size_t laid, size_t printed)
+{
+    if (!Luminary::debug_enabled(Luminary::DBG_FILL))
+        return;
+    dbg_log(Luminary::DBG_FILL, z, "FILL",
+            "BRIDGE_LINES region=%.4f strand=%.4f pitch=%.4f laid=%zu printed=%zu box_fill=%.4f region_nm=%lld "
+            "strand_nm=%lld pitch_nm=%lld",
+            unscaled<double>(inputs.region), unscaled<double>(inputs.strand_width),
+            unscaled<double>(inputs.strand_pitch), laid, printed, bridge_box_fill(poly_with_offset),
+            static_cast<long long>(inputs.region), static_cast<long long>(inputs.strand_width),
+            static_cast<long long>(inputs.strand_pitch));
+}
+
+// Why a bridge surface keeps today's layout: the fit refused it as narrower than one strand or as degenerate, or the
+// fitted lines failed the shape test.
+enum class BridgeRefusal
+{
+    narrow,
+    degenerate,
+    shape
+};
+
+// The token a BRIDGE_FIT_REJECT line gives for a refusal.
+static const char *bridge_refusal_token(BridgeRefusal refusal)
+{
+    switch (refusal)
+    {
+    case BridgeRefusal::narrow:
+        return "narrow";
+    case BridgeRefusal::degenerate:
+        return "degenerate";
+    case BridgeRefusal::shape:
+        return "shape";
+    }
+    return "unknown";
+}
+
+// The token a BRIDGE_FIT line gives for the rule that chose the count.
+static const char *bridge_pick_token(BridgeFitPick pick)
+{
+    switch (pick)
+    {
+    case BridgeFitPick::exact:
+        return "exact";
+    case BridgeFitPick::nearest:
+        return "nearest";
+    case BridgeFitPick::step_down:
+        return "step_down";
+    case BridgeFitPick::slack:
+        return "slack";
+    case BridgeFitPick::expanded:
+        return "expanded";
+    case BridgeFitPick::capped:
+        return "capped";
+    case BridgeFitPick::spread:
+        return "spread";
+    }
+    return "unknown";
+}
+
+// True on the two picks that scale the strands' flow with their width.
+static bool bridge_pick_scales_flow(BridgeFitPick pick)
+{
+    return pick == BridgeFitPick::expanded || pick == BridgeFitPick::capped;
+}
+
+// Counts a refused bridge surface by its reason and writes its BRIDGE_FIT_REJECT line.
+static void refuse_bridge_fit(coordf_t z, BridgeRefusal refusal, const BridgeFitInputs &inputs)
+{
+    switch (refusal)
+    {
+    case BridgeRefusal::narrow:
+        DBG_COUNT("BRIDGE_FIT_NARROW");
+        break;
+    case BridgeRefusal::degenerate:
+        DBG_COUNT("BRIDGE_FIT_DEGENERATE");
+        break;
+    case BridgeRefusal::shape:
+        DBG_COUNT("BRIDGE_FIT_SHAPE");
+        break;
+    }
+    dbg_log(Luminary::DBG_FILL, z, "FILL",
+            "BRIDGE_FIT_REJECT reason=%s region=%.4f strand=%.4f pitch=%.4f region_nm=%lld strand_nm=%lld "
+            "pitch_nm=%lld",
+            bridge_refusal_token(refusal), unscaled<double>(inputs.region), unscaled<double>(inputs.strand_width),
+            unscaled<double>(inputs.strand_pitch), static_cast<long long>(inputs.region),
+            static_cast<long long>(inputs.strand_width), static_cast<long long>(inputs.strand_pitch));
+}
+
+// The region's reach into its walls, in the strands' frame. The core is what the walls' bodies leave of the region,
+// and on each side across the strands the reach is how far the region's box passes the core's box; the smaller side
+// is returned. A side with no wall behind all of it has no reach. Where the walls cover the whole region the reach
+// cannot be read: unread is set and 0 returned.
+static coord_t bridge_wall_reach(const ExPolygon &region, float angle, const BoundingBox &region_box,
+                                 const std::function<Polygons(const BoundingBox &)> &walls_near, bool &unread)
+{
+    unread = false;
+    if (!walls_near)
+        return 0;
+    const Polygons walls = walls_near(get_extents(region));
+    if (walls.empty())
+        return 0;
+    ExPolygons core = diff_ex(region, walls);
+    if (core.empty())
+    {
+        unread = true;
+        return 0;
+    }
+    // Rotated as the filler rotates the region, so the two boxes are in the same frame.
+    if (angle != 0.f)
+        for (ExPolygon &piece : core)
+            piece.contour.rotate(angle);
+    BoundingBox core_box;
+    for (const ExPolygon &piece : core)
+        core_box.merge(get_extents(piece.contour));
+    if (!core_box.defined)
+    {
+        unread = true;
+        return 0;
+    }
+    const coord_t low = core_box.min.x() - region_box.min.x();
+    const coord_t high = region_box.max.x() - core_box.max.x();
+    return std::max(coord_t(0), std::min(low, high));
+}
+
+// A bridge surface's fit, with its contours and lines laid and tested before any line of it is printed.
+struct BridgeFitAttempt
+{
+    BridgeStrandFit fit;
+    // Set where the surface keeps today's layout.
+    std::optional<BridgeRefusal> refusal;
+    // The region's reach into its walls. It is measured where the fit without it scales a flow, and with the fill's
+    // debug text on, on every fitted surface.
+    coord_t reach{0};
+    // The reach the fit was given: the measured one where the fit without it scales a flow, and 0 elsewhere.
+    coord_t reach_given{0};
+    // True where the fit without a reach scales a flow and the reach could not be read.
+    bool reach_unread{false};
+    // The fitted contours, the first line's position and the lines laid on them.
+    std::optional<ExPolygonWithOffset> contours;
+    coord_t x0{0};
+    std::vector<SegmentedIntersectionLine> segs;
+    BridgeLineCensus census;
+};
+
+// Fits a bridge surface's strands to its region and lays them on the fitted contours: the fit with no reach, then,
+// where that fit scales a flow, the reach and the fit again with it; the contours from the fitted width, with the inner
+// one inset by BRIDGE_INNER_INSET of it; exactly count lines centred in the region's box; and the shape test. The
+// surface is refused where the fit refuses it, where no line has a stretch that prints, and, on a pick that scales the
+// flow, where a line has no stretch or a stretch prints nothing.
+static BridgeFitAttempt attempt_bridge_fit(const ExPolygon &region, float angle, const BoundingBox &region_box,
+                                           const BridgeFitInputs &inputs, coordf_t overlap, float outer_inset,
+                                           const std::function<Polygons(const BoundingBox &)> &walls_near)
+{
+    BridgeFitAttempt attempt;
+    attempt.fit = fit_bridge_strands(inputs.region, inputs.strand_width, inputs.strand_pitch, 0);
+    if (attempt.fit.reject != BridgeFitReject::none)
+    {
+        attempt.refusal = attempt.fit.reject == BridgeFitReject::narrow ? BridgeRefusal::narrow
+                                                                        : BridgeRefusal::degenerate;
+        return attempt;
+    }
+    const bool scaled_without_reach = bridge_pick_scales_flow(attempt.fit.pick);
+    if (scaled_without_reach || Luminary::debug_enabled(Luminary::DBG_FILL))
+    {
+        bool unread = false;
+        attempt.reach = bridge_wall_reach(region, angle, region_box, walls_near, unread);
+        if (scaled_without_reach)
+        {
+            attempt.reach_unread = unread;
+            attempt.reach_given = attempt.reach;
+            attempt.fit = fit_bridge_strands(inputs.region, inputs.strand_width, inputs.strand_pitch,
+                                             attempt.reach_given);
+            if (attempt.fit.reject != BridgeFitReject::none)
+            {
+                attempt.refusal = attempt.fit.reject == BridgeFitReject::narrow ? BridgeRefusal::narrow
+                                                                                : BridgeRefusal::degenerate;
+                return attempt;
+            }
+        }
+    }
+    const BridgeStrandFit &fit = attempt.fit;
+    if (fit.count < 1 || fit.width <= 0 || fit.pitch <= 0)
+    {
+        attempt.refusal = BridgeRefusal::degenerate;
+        return attempt;
+    }
+
+    // The outer contour is inset by the same share of the strand's width as today's, the inner one by
+    // BRIDGE_INNER_INSET of it.
+    const double width = unscaled<double>(fit.width);
+    const float outer_offset = float(overlap - double(outer_inset) * width);
+    const float inner_offset = float(overlap - double(BRIDGE_INNER_INSET) * width);
+    attempt.contours.emplace(region, angle, coord_t(float(scale_(outer_offset))), coord_t(float(scale_(inner_offset))));
+
+    // Exactly count lines at the fitted pitch, centred in the region's box.
+    const coord_t box_center = (region_box.min.x() + region_box.max.x()) / 2;
+    attempt.x0 = box_center - (coord_t(fit.count) - 1) * fit.pitch / 2;
+    attempt.segs = slice_region_by_vertical_lines(*attempt.contours, size_t(fit.count), attempt.x0, fit.pitch);
+    attempt.census = bridge_line_census(attempt.segs, inputs.strand_width);
+
+    bool shape_ok = attempt.census.printed > 0;
+    if (shape_ok && bridge_pick_scales_flow(fit.pick))
+        shape_ok = attempt.census.without_stretch == 0 && attempt.census.dark_stretches == 0;
+    if (!shape_ok)
+        attempt.refusal = BridgeRefusal::shape;
+    return attempt;
+}
+
+// Writes the BRIDGE_FIT line of a bridge surface that kept its fit. short_of_edge is how far an outer strand's edge
+// stops short of the region's edge, in mm.
+static void log_bridge_fit(coordf_t z, const ExPolygonWithOffset &poly_with_offset, const BridgeFitInputs &inputs,
+                           const BridgeFitAttempt &attempt, double short_of_edge, double flow_factor,
+                           size_t legacy_count)
+{
+    if (!Luminary::debug_enabled(Luminary::DBG_FILL))
+        return;
+    const BridgeStrandFit &fit = attempt.fit;
+    dbg_log(Luminary::DBG_FILL, z, "FILL",
+            "BRIDGE_FIT region=%.4f strand=%.4f pitch=%.4f reach=%.4f count=%lld width=%.4f fit_pitch=%.4f short=%.4f "
+            "pick=%s flow=%.6f printed=%zu legacy_count=%zu box_fill=%.4f region_nm=%lld strand_nm=%lld "
+            "pitch_nm=%lld reach_nm=%lld",
+            unscaled<double>(inputs.region), unscaled<double>(inputs.strand_width),
+            unscaled<double>(inputs.strand_pitch), unscaled<double>(attempt.reach), static_cast<long long>(fit.count),
+            unscaled<double>(fit.width), unscaled<double>(fit.pitch), short_of_edge, bridge_pick_token(fit.pick),
+            flow_factor, attempt.census.printed, legacy_count, bridge_box_fill(poly_with_offset),
+            static_cast<long long>(inputs.region), static_cast<long long>(inputs.strand_width),
+            static_cast<long long>(inputs.strand_pitch), static_cast<long long>(attempt.reach));
+}
+
+// On a fitted bridge, simplifies each link between two strands' ends to the G-code resolution and keeps the ends. A
+// strand's end is a point on one of the laid lines, and a link is the run of contour points between two of them. An
+// outer strand can end on a bevelled corner of the inner contour, whose far vertex then lies within the resolution of
+// the strand. The export simplifies the whole path at that resolution and can keep the vertex and drop the strand's
+// end, which draws the strand slanted. Returns the number of links that lost a point.
+static size_t simplify_bridge_links(Polylines &polylines, size_t first,
+                                    const std::vector<SegmentedIntersectionLine> &segs, double tolerance)
+{
+    const auto on_a_line = [&segs](const Point &point)
+    {
+        const auto it = std::lower_bound(segs.begin(), segs.end(), point.x(),
+                                         [](const SegmentedIntersectionLine &line, coord_t x) { return line.pos < x; });
+        return it != segs.end() && it->pos == point.x();
+    };
+    size_t simplified = 0;
+    for (size_t i = first; i < polylines.size(); ++i)
+    {
+        const Points &points = polylines[i].points;
+        if (points.size() < 3)
+            continue;
+        Points kept;
+        kept.reserve(points.size());
+        kept.push_back(points.front());
+        size_t end_prev = 0;
+        for (size_t j = 1; j < points.size(); ++j)
+        {
+            // The contour points are gathered up to the next strand's end, or to the polyline's last point.
+            if (j + 1 < points.size() && !on_a_line(points[j]))
+                continue;
+            if (j > end_prev + 1)
+            {
+                const Points link = douglas_peucker(Points(points.begin() + end_prev, points.begin() + j + 1),
+                                                    tolerance);
+                if (link.size() < j - end_prev + 1)
+                    ++simplified;
+                kept.insert(kept.end(), link.begin() + 1, link.end());
+            }
+            else
+                kept.push_back(points[j]);
+            end_prev = j;
+        }
+        polylines[i].points = std::move(kept);
+    }
+    return simplified;
+}
+
 bool FillRectilinear::fill_surface_by_lines(const Surface *surface, const FillParams &params, float angleBase,
                                             float pattern_shift, Polylines &polylines_out)
 {
@@ -3688,6 +4098,9 @@ bool FillRectilinear::fill_surface_by_lines(const Surface *surface, const FillPa
 
     assert(params.density > 0.0001f && params.density <= 1.f);
     coord_t line_spacing = coord_t(scale_(this->spacing) / params.density);
+    // The pitch as set, before it is stretched to fit the region. A bridge's strand fit reads it.
+    const coord_t set_line_spacing = line_spacing;
+    const bool is_bridge_surface = this->bridge_strand_width > 0.;
 
     // On the polygons of poly_with_offset, the infill lines will be connected.
     float outer_offset = this->overlap - (0.5f - INFILL_OVERLAP_OVER_SPACING) * this->bounding_width;
@@ -3697,7 +4110,14 @@ bool FillRectilinear::fill_surface_by_lines(const Surface *surface, const FillPa
 
     if (poly_with_offset.n_contours_inner() == 0)
     {
-        // Not a single infill line fits.
+        // Not a single infill line fits. A bridge is refused as narrower than one strand before it is fitted.
+        if (is_bridge_surface)
+        {
+            const BridgeFitInputs inputs = bridge_fit_inputs(poly_with_offset, this->bridge_strand_width,
+                                                             set_line_spacing);
+            refuse_bridge_fit(this->z, BridgeRefusal::narrow, inputs);
+            log_bridge_lines(this->z, poly_with_offset, inputs, 0, 0);
+        }
         return true;
     }
 
@@ -3720,7 +4140,6 @@ bool FillRectilinear::fill_surface_by_lines(const Surface *surface, const FillPa
     // scan direction (X in the rotated system) so that scan lines passing tangent
     // to a hole don't overlap the innermost perimeter by more than 50%. Uses the
     // post-adjustment line_spacing so the stretch matches the actual bead width.
-    bool holes_stretched = false;
     if (!surface->expolygon.holes.empty() && params.full_infill() && this->perimeter_width > 0 &&
         surface->surface_type == stInternalSolid)
     {
@@ -3764,7 +4183,6 @@ bool FillRectilinear::fill_surface_by_lines(const Surface *surface, const FillPa
             {
                 poly_with_offset = std::move(stretched_offset);
                 bounding_box_src = poly_with_offset.bounding_box_src();
-                holes_stretched = true;
             }
             else
             {
@@ -3839,8 +4257,73 @@ bool FillRectilinear::fill_surface_by_lines(const Surface *surface, const FillPa
     iRun++;
 #endif /* PREFLIGHT_DEBUG */
 
-    std::vector<SegmentedIntersectionLine> segs = slice_region_by_vertical_lines(poly_with_offset, n_vlines, x0,
-                                                                                 line_spacing);
+    std::vector<SegmentedIntersectionLine> segs;
+    // A bridge surface that keeps its fit is laid on the fitted contours, at the fitted pitch, with exactly the fitted
+    // count of lines. A refused one, and every other surface, is laid as computed above.
+    bool bridge_fit_kept = false;
+    BridgeFitInputs bridge_inputs;
+    if (is_bridge_surface)
+    {
+        bridge_inputs = bridge_fit_inputs(poly_with_offset, this->bridge_strand_width, set_line_spacing);
+        BridgeFitAttempt attempt = attempt_bridge_fit(surface->expolygon, -rotate_vector.first, bounding_box_src,
+                                                      bridge_inputs, this->overlap, 0.5f - INFILL_OVERLAP_OVER_SPACING,
+                                                      this->bridge_walls_near);
+        if (attempt.refusal)
+            refuse_bridge_fit(this->z, *attempt.refusal, bridge_inputs);
+        else
+        {
+            const BridgeStrandFit &fit = attempt.fit;
+            const bool scales_flow = bridge_pick_scales_flow(fit.pick);
+            // The strands stop short of the region's edges on purpose on a capped or slack pick, and on an expanded
+            // one that was given slack.
+            const coord_t slack = coord_t(BRIDGE_FIT_WALL_SLACK_PERCENT) * attempt.reach_given / 100;
+            const bool stops_short = fit.pick == BridgeFitPick::capped || fit.pick == BridgeFitPick::slack ||
+                                     (fit.pick == BridgeFitPick::expanded && slack > 0);
+            const coord_t left_over = bridge_inputs.region - (fit.width + (coord_t(fit.count) - 1) * fit.pitch);
+            const double flow_factor = scales_flow ? double(fit.width) / double(bridge_inputs.strand_width) : 1.;
+            const size_t legacy_count = n_vlines;
+
+            this->bridge_fitted_width = unscaled<double>(fit.width);
+            this->bridge_flow_factor = flow_factor;
+            this->bridge_fit_short = stops_short;
+            poly_with_offset = std::move(*attempt.contours);
+            line_spacing = fit.pitch;
+            this->spacing = unscaled<double>(fit.pitch);
+            n_vlines = size_t(fit.count);
+            x0 = attempt.x0;
+            segs = std::move(attempt.segs);
+            bridge_fit_kept = true;
+
+            DBG_COUNT("BRIDGE_FIT_SURFACES");
+            switch (fit.pick)
+            {
+            case BridgeFitPick::step_down:
+                DBG_COUNT("BRIDGE_FIT_STEP_DOWN");
+                break;
+            case BridgeFitPick::slack:
+                DBG_COUNT("BRIDGE_FIT_SLACK");
+                break;
+            case BridgeFitPick::expanded:
+                DBG_COUNT("BRIDGE_FIT_EXPANDED");
+                break;
+            case BridgeFitPick::capped:
+                DBG_COUNT("BRIDGE_FIT_CAPPED");
+                break;
+            case BridgeFitPick::spread:
+                DBG_COUNT("BRIDGE_FIT_SPREAD");
+                break;
+            default:
+                break;
+            }
+            if (attempt.reach_unread)
+                DBG_COUNT("BRIDGE_FIT_REACH_UNREAD");
+            count_bridge_edge_miss(attempt.census);
+            log_bridge_fit(this->z, poly_with_offset, bridge_inputs, attempt,
+                           stops_short ? unscaled<double>(left_over) / 2. : 0., flow_factor, legacy_count);
+        }
+    }
+    if (!bridge_fit_kept)
+        segs = slice_region_by_vertical_lines(poly_with_offset, n_vlines, x0, line_spacing);
 
     if (Luminary::debug_enabled(Luminary::DBG_FILL))
     {
@@ -3854,6 +4337,15 @@ bool FillRectilinear::fill_surface_by_lines(const Surface *surface, const FillPa
                 n_vlines, n_segs_with_isect, int(line_spacing), params.density,
                 unscaled<double>(bounding_box_src.min.x()), unscaled<double>(bounding_box_src.min.y()),
                 unscaled<double>(bounding_box_src.max.x()), unscaled<double>(bounding_box_src.max.y()));
+    }
+
+    // On a refused bridge, counts the outer lines that print under nine tenths of their length, and writes its
+    // BRIDGE_LINES line. The lines are read as sliced, before phony crossings are inserted where a contour is pinched.
+    if (is_bridge_surface && !bridge_fit_kept)
+    {
+        const BridgeLineCensus census = bridge_line_census(segs, bridge_inputs.strand_width);
+        count_bridge_edge_miss(census);
+        log_bridge_lines(this->z, poly_with_offset, bridge_inputs, census.laid, census.printed);
     }
 
     // Connect by horizontal / vertical links, classify the links based on link_max_length as too long.
@@ -4023,6 +4515,19 @@ bool FillRectilinear::fill_surface_by_lines(const Surface *surface, const FillPa
                 pre_clip_count, pre_clip_length, post_clip_count, post_clip_length, pre_clip_length - post_clip_length);
     }
 
+    // The shape test refuses a fit before any of its lines prints nothing, so a fitted bridge that printed no line
+    // is a defect to look at.
+    if (bridge_fit_kept && polylines_out.size() == n_polylines_out_initial)
+        DBG_COUNT("BRIDGE_FIT_EMPTY");
+
+    // On a fitted bridge, the links between strands are simplified to the G-code resolution here, with the strands'
+    // ends kept, so the export cannot move a strand's end onto a link's vertex.
+    if (bridge_fit_kept && params.resolution > 0.)
+        if (const size_t simplified = simplify_bridge_links(polylines_out, n_polylines_out_initial, segs,
+                                                            scale_(params.resolution));
+            simplified > 0)
+            DBG_COUNT_ADD("BRIDGE_LINK_SIMPLIFIED", simplified);
+
 #ifdef PREFLIGHT_DEBUG
     {
         {
@@ -4145,9 +4650,9 @@ bool FillRectilinear::fill_surface_by_multilines(const Surface *surface, FillPar
                         fill_lines);
         dbg_log(Luminary::DBG_FILL, this->z, "FILL",
                 "MULTILINE sweep_angle=%.4f raw_lines=%zu spacing=%.4f density=%.6f "
-                "line_spacing=%d refpt=(%d,%d)",
+                "line_spacing=%d refpt=(%lld,%lld)",
                 double(angle), fill_lines.size() - before, this->spacing, params.density, int(line_spacing),
-                rotate_vector.second.x(), rotate_vector.second.y());
+                (long long) rotate_vector.second.x(), (long long) rotate_vector.second.y());
     }
 
     size_t total_raw = fill_lines.size();

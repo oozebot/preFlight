@@ -17,21 +17,6 @@
 #include "luminary/geometry/primitives/Point.hpp"
 #include "SeamPerimeters.hpp"
 #include "SeamChoice.hpp"
-
-namespace SeamGlobalParams
-{
-// Global storage for seam parameter set by UI
-inline float s_painting_radius = 0.05f;
-
-inline void setSeamDetectionRadius(float radius)
-{
-    s_painting_radius = radius;
-}
-inline float getSeamDetectionRadius()
-{
-    return s_painting_radius;
-}
-} // namespace SeamGlobalParams
 #include "luminary/gcode/seams/model_queries/ModelVisibility.hpp"
 
 namespace Luminary::Seams
@@ -52,7 +37,6 @@ struct Params
     double concave_visibility_modifier{};
     Perimeters::PerimeterParams perimeter;
     Luminary::ModelInfo::Visibility::Params visibility;
-    bool staggered_inner_seams{};
 };
 
 std::ostream &operator<<(std::ostream &os, const Params &params);
@@ -60,7 +44,7 @@ std::ostream &operator<<(std::ostream &os, const Params &params);
 class Placer
 {
 public:
-    static Params get_params(const DynamicPrintConfig &config);
+    static Params get_params();
 
     void init(SpanOfConstPtrs<PrintObject> objects, const Params &params,
               const std::function<void(void)> &throw_if_canceled);

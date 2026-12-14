@@ -36,6 +36,7 @@ set(LUMINARY_SOURCES
     core/containers/StaticMap.hpp
     core/diagnostics/DebugCounters.hpp
     core/diagnostics/DebugOutput.hpp
+    core/diagnostics/DebugOutput.cpp
     core/diagnostics/PerfTiming.hpp
     core/diagnostics/Timer.hpp
     core/diagnostics/Timer.cpp
@@ -56,12 +57,22 @@ set(LUMINARY_SOURCES
     platform/concurrency/Thread.hpp
     platform/concurrency/Thread.cpp
     platform/concurrency/WorkerPolicy.hpp
+    platform/crash/CrashReport.hpp
+    platform/crash/CrashCore.hpp
+    platform/crash/CrashState.hpp
+    platform/crash/CrashOs.hpp
+    platform/crash/CrashInternal.hpp
+    platform/crash/CrashFilesInternal.hpp
     platform/files/FileIO.hpp
     platform/files/FileIO.cpp
     platform/host/BlacklistedLibraryCheck.hpp
     platform/host/BlacklistedLibraryCheck.cpp
     platform/host/Platform.hpp
     platform/host/Platform.cpp
+    platform/instance/InstanceMessage.hpp
+    platform/instance/InstanceMessage.cpp
+    platform/instance/StartFiles.hpp
+    platform/instance/StartFiles.cpp
     platform/paths/Paths.hpp
     platform/paths/Paths.cpp
     platform/process/Memory.hpp
@@ -77,6 +88,11 @@ set(LUMINARY_SOURCES
     # io
     io/png/PNGReadWrite.hpp
     io/png/PNGReadWrite.cpp
+    io/printhost/DuetFileList.hpp
+    io/printhost/DuetFileList.cpp
+    io/printhost/PrintHostDeleteTree.hpp
+    io/printhost/PrintHostDeleteTree.cpp
+    io/printhost/PrintHostDirEntry.hpp
     io/zip/miniz_extension.hpp
     io/zip/miniz_extension.cpp
 
@@ -166,12 +182,21 @@ set(LUMINARY_SOURCES
     config/model/clonable_ptr.hpp
     config/catalog/PrintConfig.hpp
     config/catalog/PrintConfig.cpp
+    config/catalog/MachineLimits.hpp
     config/thumbnails/Thumbnails.hpp
     config/thumbnails/Thumbnails.cpp
     config/thumbnails/ThumbnailData.hpp
     config/thumbnails/ThumbnailData.cpp
     # The four thumbnail files are listed here rather than under gcode: PrintConfig.cpp and
     # Preset.cpp include Thumbnails.hpp, so listing them under gcode would make a cycle.
+    config/bed_types/BedTypes.hpp
+    config/bed_types/BedTypes.cpp
+    config/nozzles/Nozzles.hpp
+    config/nozzles/Nozzles.cpp
+    config/nozzles/TunedNozzles.hpp
+    config/nozzles/TunedNozzles.cpp
+    config/filament_overrides/HighFlowOverrides.hpp
+    config/filament_overrides/HighFlowOverrides.cpp
 
     # colour
     colour/rgb/Color.hpp
@@ -204,6 +229,10 @@ set(LUMINARY_SOURCES
     toolpath/arc_welder/ArcWelder.hpp
     toolpath/arc_welder/ArcWelder.cpp
     toolpath/diagnostics/DebugFingerprint.hpp
+    toolpath/drawn/DrawnPatterns.hpp
+    toolpath/drawn/DrawnPatterns.cpp
+    toolpath/drawn/DrawnMesh.hpp
+    toolpath/drawn/DrawnMesh.cpp
 
     # model
     model/custom_gcode/CustomGCode.hpp
@@ -237,10 +266,14 @@ set(LUMINARY_SOURCES
     # presets
     presets/preset/Preset.hpp
     presets/preset/Preset.cpp
+    presets/preset/ProfileIntake.hpp
+    presets/preset/ProfileIntake.cpp
     presets/bundle/PresetBundle.hpp
     presets/bundle/PresetBundle.cpp
     presets/app_config/AppConfig.hpp
     presets/app_config/AppConfig.cpp
+    presets/release_notes/ReleaseNotes.hpp
+    presets/release_notes/ReleaseNotes.cpp
     presets/orca/OrcaConfigImporter.hpp
     presets/orca/OrcaConfigImporter.cpp
     presets/orca/OrcaKeyMapping.hpp
@@ -378,6 +411,7 @@ set(LUMINARY_SOURCES
     walls/fuzzy_skin/ExtrusionLineSplits.hpp
     walls/fuzzy_skin/FuzzySkin.hpp
     walls/fuzzy_skin/FuzzySkin.cpp
+    walls/fuzzy_skin/FuzzySkinValues.hpp
     walls/fuzzy_skin/NoiseGenerator.hpp
     walls/perimeter/PerimeterGenerator.hpp
     walls/perimeter/PerimeterGenerator.cpp
@@ -389,7 +423,7 @@ set(LUMINARY_SOURCES
     walls/segmentation/LineSegmentation.cpp
     walls/serpentine/Serpentine.hpp
     walls/serpentine/Serpentine.cpp
-    # The whole module, 91 files: both wall generators, the perimeter driver that chooses between
+    # The whole module, 92 files: both wall generators, the perimeter driver that chooses between
     # them, and the three features built on that driver. The two engines are laid out under
     # identical subdirectory names so they can be diffed directory by directory, each whole and with
     # its own types.
@@ -397,7 +431,9 @@ set(LUMINARY_SOURCES
     # fill
     fill/contract/FillBase.hpp
     fill/contract/FillBase.cpp
+    fill/contract/BridgeStrandFit.hpp fill/contract/BridgeStrandFit.cpp
     fill/orchestration/Fill.cpp
+    fill/orchestration/FillIslandMatch.hpp
     fill/rectilinear/FillRectilinear.hpp
     fill/rectilinear/FillRectilinear.cpp
     fill/adaptive/FillAdaptive.hpp
@@ -440,8 +476,6 @@ set(LUMINARY_SOURCES
     arrange/sequential/seq_preprocess.cpp
     arrange/sequential/seq_sequential.hpp
     arrange/sequential/seq_sequential.cpp
-    arrange/sequential/seq_utilities.hpp
-    arrange/sequential/seq_utilities.cpp
     arrange/helper/ArrangeHelper.hpp
     arrange/helper/ArrangeHelper.cpp
     arrange/helper/MinAreaBoundingBox.hpp
@@ -491,12 +525,10 @@ set(LUMINARY_SOURCES
     arrange/scene/SceneBuilder.hpp
     arrange/scene/SceneBuilder.cpp
     arrange/scene/SegmentedRectangleBed.hpp
-    arrange/scene/SimpleArrangeItem.hpp
-    arrange/scene/SimpleArrangeItem.cpp
     arrange/scene/TrafoOnlyArrangeItem.hpp
     arrange/Arrange.hpp
     arrange/ArrangeImpl.hpp
-    # The whole module, 63 files in five placements: the sequential-print SMT solver over Z3
+    # The whole module, 59 files in five placements: the sequential-print SMT solver over Z3
     # (sequential), the six engine-side files the rest of the module shares (helper), the
     # no-fit-polygon packer (packing), the model-facing half that turns a Model into an arrangement
     # (scene), and the two front-door headers at the module root, which are the only two a consumer
@@ -535,14 +567,22 @@ set(LUMINARY_SOURCES
     supports/model/SupportParameters.cpp
     supports/backend/SupportCommon.hpp
     supports/backend/SupportCommon.cpp
+    supports/backend/SupportYield.hpp
+    supports/backend/SupportYield.cpp
     supports/classic/SupportMaterial.hpp
     supports/classic/SupportMaterial.cpp
     supports/baobab/BaobabSupport.hpp
     supports/baobab/BaobabSupport.cpp
+    supports/baobab/BaobabSpan.hpp
+    supports/baobab/BaobabSpan.cpp
+    supports/baobab/BaobabHoles.hpp
+    supports/baobab/BaobabHoles.cpp
     supports/tree/TreeSupportCommon.hpp
     supports/tree/TreeSupportCommon.cpp
     supports/tree/TreeModelVolumes.hpp
     supports/tree/TreeModelVolumes.cpp
+    supports/tree/TreeBaseMerge.hpp
+    supports/tree/TreeBaseMerge.cpp
     supports/tree/TreeOpenings.hpp
     supports/tree/TreeOpenings.cpp
     supports/tree/TreeSupport.hpp
@@ -563,6 +603,8 @@ set(LUMINARY_SOURCES
     gcode/emit/GCode.cpp
     gcode/emit/LabelObjects.hpp
     gcode/emit/LabelObjects.cpp
+    gcode/emit/OverhangRoles.hpp
+    gcode/emit/SpeedLimits.hpp
     gcode/emit/PrintExtents.hpp
     gcode/emit/PrintExtents.cpp
     gcode/emit/order/ExtrusionOrder.hpp
@@ -614,6 +656,7 @@ set(LUMINARY_SOURCES
     gcode/seams/model_queries/SeamPainting.hpp
     gcode/seams/model_queries/SeamPainting.cpp
     gcode/interpret/GCodeObject.hpp
+    gcode/interpret/PostProcessLine.hpp
     gcode/interpret/GCodeProcessor.hpp
     gcode/interpret/GCodeProcessor.cpp
     gcode/interpret/GCodeReader.hpp
@@ -634,9 +677,9 @@ set(LUMINARY_SOURCES
     # answer visibility and painting; interpret reads a G-code file back into records and is what
     # the preview and the time estimate are built on; tools orders the extruders of a layer and
     # wipe_tower prints the purge block between tool changes; extruder is the per-extruder state the
-    # writer keeps; postprocess runs the user's scripts over the finished file. Eight of these
-    # headers are named from outside the module, by Print.cpp, PrintObject.cpp, the two format
-    # readers, ConflictChecker, src/CLI and src/DSKY; the other twenty-six are named only from
+    # writer keeps; postprocess runs the user's scripts over the finished file. Nine of these
+    # headers are named from outside the module, by Print.cpp, the two format readers,
+    # ConflictChecker, src/CLI and src/DSKY; the other twenty-seven are named only from
     # inside it.
     # gcode/tools/ToolOrdering.cpp and gcode/wipe_tower/WipeTower.cpp are listed here while their
     # headers sit under layer.
@@ -654,6 +697,8 @@ set(LUMINARY_SOURCES
     pipeline/slice/PrintObjectSlice.cpp
     pipeline/validation/ConflictChecker.hpp
     pipeline/validation/ConflictChecker.cpp
+    pipeline/validation/SeamGapWarning.hpp
+    pipeline/validation/SeamGapWarning.cpp
     # The step machine that drives every other module. print is Print::process and the skirt, wipe
     # tower and validation rules around it; object is the eight step runners and the object-side
     # invalidation table; apply is the config diff that decides what a re-slice has to redo; slice is
@@ -664,7 +709,7 @@ set(LUMINARY_SOURCES
     # pipeline/layer/Layer.cpp, pipeline/object/PrintObject.cpp, pipeline/print/Print.cpp and
     # pipeline/region/LayerRegion.cpp define members that layer/model/Layer.hpp,
     # layer/print/Print.hpp and layer/region/LayerRegion.hpp declare, so the declaration and the
-    # definition are in the same archive.
+    # definition are in the same library.
 
     # format
     format/amf/AMF.hpp
@@ -690,6 +735,63 @@ set(LUMINARY_SOURCES
     # outline reader the emboss shape builder consumes; amf is the legacy XML project format. What
     # decides what this module does is the file extension and not a configuration option.
 
+    # calibration
+    calibration/Calibration.hpp
+    calibration/Calibration.cpp
+    calibration/CalibrationCause.hpp
+    calibration/CalibrationCodes.hpp
+    calibration/CalibrationCodes.cpp
+    calibration/CalibrationExpr.hpp
+    calibration/CalibrationExpr.cpp
+    calibration/CalibrationJson.hpp
+    calibration/CalibrationRecipe.hpp
+    calibration/CalibrationRecipe.cpp
+    calibration/CalibrationReader.cpp
+    calibration/CalibrationSupported.cpp
+    calibration/CalibrationResolver.cpp
+    calibration/CalibrationBands.cpp
+    calibration/CalibrationLayout.cpp
+    calibration/CalibrationOutline.hpp
+    calibration/CalibrationOutline.cpp
+    calibration/CalibrationReach.hpp
+    calibration/CalibrationReach.cpp
+    calibration/CalibrationFlow.hpp
+    calibration/CalibrationFlow.cpp
+    calibration/CalibrationRidges.hpp
+    calibration/CalibrationRidges.cpp
+    calibration/CalibrationSeamLine.hpp
+    calibration/CalibrationSeamLine.cpp
+    calibration/CalibrationBuilder.cpp
+    calibration/CalibrationCheck.cpp
+    calibration/CalibrationRealised.cpp
+    calibration/CalibrationSchedule.hpp
+    calibration/CalibrationSchedule.cpp
+    calibration/CalibrationState.hpp
+    calibration/CalibrationState.cpp
+    calibration/CalibrationRetraction.cpp
+    calibration/CalibrationDrawn.hpp
+    calibration/CalibrationDrawn.cpp
+    calibration/CalibrationPlate.hpp
+    calibration/CalibrationPlate.cpp
+    calibration/CalibrationRows.hpp
+    calibration/CalibrationRows.cpp
+    calibration/CalibrationRuns.hpp
+    calibration/CalibrationRuns.cpp
+    calibration/CalibrationWindowModel.hpp
+    calibration/CalibrationWindowModel.cpp
+    calibration/CalibrationMenu.cpp
+    # The calibration tests: a test read from its file, its recipe's expressions, the resolver that
+    # turns the recipe and the presets into bands, the builder that makes the test's objects, and the
+    # checks the print runs on the test before slicing and on the G-code after it. CalibrationPlate is
+    # what the application's plate of a test needs and the unit layer can test: the values typed into
+    # its window, the settings it takes over, its notice and the seal of its objects. CalibrationOutline
+    # is a body's outline and its tidy, CalibrationReach the size at which a body's walls reach their
+    # speed, CalibrationFlow the wall a flow test prints for each flow, and CalibrationRidges the ridges
+    # cut from a body's mesh. CalibrationRows is the window's
+    # rows; CalibrationRuns the record of a run, its list, its number and Restore;
+    # CalibrationWindowModel what the window does with an event and where it stands, and
+    # CalibrationMenu the Calibration menu's entries and what files that arrive together are.
+
     # geometry/voronoi/VoronoiUtilsCgal.{hpp,cpp} and geometry/intersections/IntersectionPoints.{hpp,cpp}
     # are deliberately absent: luminary_cgal compiles those two pairs under CGAL's own options and
     # names each .cpp in its own source list below. The firewall still checks them, because it globs
@@ -703,6 +805,42 @@ if (APPLE)
     list(APPEND LUMINARY_SOURCES
         platform/paths/MacUtils.mm
     )
+endif ()
+
+# The crash report compiles only with PREFLIGHT_CRASH_REPORT (every entry point is an inline no-op
+# otherwise), so its translation units are appended here rather than in the shared source block: the
+# core, the same on every platform, then each platform's backend under its own platform test. A
+# backend file also carries its own platform guard, so listing it elsewhere would compile to nothing.
+if (PREFLIGHT_CRASH_REPORT)
+    list(APPEND LUMINARY_SOURCES
+        platform/crash/CrashCore.cpp
+        platform/crash/CrashFormat.cpp
+        platform/crash/CrashFiles.cpp
+        platform/crash/CrashPending.cpp
+    )
+    if (WIN32)
+        list(APPEND LUMINARY_SOURCES
+            platform/crash/CrashReportWin.cpp
+            platform/crash/CrashCaptureWin.cpp
+            platform/crash/CrashOsWin.cpp
+        )
+    elseif (CMAKE_SYSTEM_NAME STREQUAL "Linux")
+        list(APPEND LUMINARY_SOURCES
+            platform/crash/CrashInternalLinux.hpp
+            platform/crash/CrashReportLinux.cpp
+            platform/crash/CrashTestHooksLinux.cpp
+            platform/crash/CrashCaptureLinux.cpp
+            platform/crash/CrashOsLinux.cpp
+        )
+    elseif (APPLE)
+        list(APPEND LUMINARY_SOURCES
+            platform/crash/CrashInternalMac.hpp
+            platform/crash/CrashReportMac.cpp
+            platform/crash/CrashTestHooksMac.cpp
+            platform/crash/CrashCaptureMac.cpp
+            platform/crash/CrashOsMac.cpp
+        )
+    endif ()
 endif ()
 
 # The Python pre-processor is an optional feature and its binding translation unit only compiles
@@ -731,7 +869,22 @@ if (PREFLIGHT_PYTHON_PREPROCESSOR)
         PREFLIGHT_PYTHON_VERSION_TAG="${Python3_VERSION_MAJOR}.${Python3_VERSION_MINOR}")
 endif ()
 
-add_library(luminary STATIC ${LUMINARY_SOURCES})
+# A COFF archive cannot be larger than 4 GB, and under /GL the engine's objects are larger than that.
+# Under the Microsoft toolchain the engine is therefore an object library, and its objects go to the
+# linker one by one. A target that links luminary directly takes every engine object, which only an
+# image that contains the engine should do. A target that only compiles against the engine links
+# luminary_api instead, which carries the same include directories, definitions and libraries
+# without the objects. Elsewhere archives have no such limit, so luminary stays a static library and
+# luminary_api is another name for it. The root CMakeLists.txt fails the configure when any other
+# target links luminary.
+if (MSVC)
+    add_library(luminary OBJECT ${LUMINARY_SOURCES})
+    add_library(luminary_api INTERFACE)
+    target_link_libraries(luminary_api INTERFACE luminary)
+else ()
+    add_library(luminary STATIC ${LUMINARY_SOURCES})
+    add_library(luminary_api ALIAS luminary)
+endif ()
 # src/ so every consumer spells an engine header luminary/<module>/<file>, and the binary directory
 # so the generated PreFlightVersion.h is reachable by bare name from both trees.
 target_include_directories(luminary PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/.. ${CMAKE_CURRENT_BINARY_DIR})
@@ -829,8 +982,12 @@ target_link_libraries(luminary PRIVATE z3::libz3 libnest2d)
 target_link_libraries(luminary PRIVATE agg)
 # What gcode's own files need. fastfloat supplies the include directory for the bare fast_float.h
 # that gcode/filters/CoolingBuffer.cpp, gcode/filters/PressureEqualizer.cpp and
-# gcode/interpret/GCodeReader.cpp name for fast_float::from_chars; PRIVATE because no header
-# names it.
+# gcode/interpret/GCodeReader.cpp name for fast_float::from_chars, config/bed_types/BedTypes.cpp
+# for the Z offset of a bed type record, config/nozzles/Nozzles.cpp for the diameter of a nozzle
+# record, calibration/CalibrationExpr.cpp for a number written in a recipe's expression,
+# calibration/CalibrationRealised.cpp for a number read back from the G-code and
+# calibration/CalibrationSchedule.cpp for the value a line of G-code sets; PRIVATE because no
+# header names it.
 target_link_libraries(luminary PRIVATE fastfloat)
 # What format's own files need. expat is the XML parser format/threemf/3mf.cpp and format/amf/AMF.cpp
 # drive directly; PRIVATE because no header names an expat type. The INTERFACE target is
@@ -868,20 +1025,33 @@ if (PREFLIGHT_PYTHON_PREPROCESSOR)
         list(APPEND _pp_enum_args --enum-header "${_hdr}")
     endforeach()
     set(_pp_script "${CMAKE_SOURCE_DIR}/build_stubs.py")
-    set(_pp_output "${CMAKE_SOURCE_DIR}/resources/preprocessor/preFlight.py")
-    set(_pp_output2 "${CMAKE_SOURCE_DIR}/resources/preprocessor/samples/preFlight.py")
+    # One stub, written beside every place a script author works: the preprocessing and the export
+    # folders and their samples.
+    set(_pp_out_dirs
+        "${CMAKE_SOURCE_DIR}/resources/preprocessor"
+        "${CMAKE_SOURCE_DIR}/resources/preprocessor/samples"
+        "${CMAKE_SOURCE_DIR}/resources/export"
+        "${CMAKE_SOURCE_DIR}/resources/export/samples")
+    set(_pp_outputs "")
+    set(_pp_out_args "")
+    foreach(_dir IN LISTS _pp_out_dirs)
+        list(APPEND _pp_outputs "${_dir}/preFlight.py")
+        list(APPEND _pp_out_args --out "${_dir}")
+    endforeach()
     add_custom_command(
-        OUTPUT "${_pp_output}" "${_pp_output2}"
+        OUTPUT ${_pp_outputs}
         COMMAND ${Python3_EXECUTABLE} "${_pp_script}"
                 --config "${_pp_config}"
                 --bindings "${_pp_bindings}"
                 ${_pp_enum_args}
-                --out "${CMAKE_SOURCE_DIR}/resources/preprocessor"
-                --out "${CMAKE_SOURCE_DIR}/resources/preprocessor/samples"
+                ${_pp_out_args}
+                --version "${PREFLIGHT_VERSION}"
+        # version.inc is a dependency so a version bump regenerates the stub header.
         DEPENDS "${_pp_config}" "${_pp_bindings}" ${_pp_enum_headers} "${_pp_script}"
+                "${CMAKE_SOURCE_DIR}/version.inc"
         COMMENT "Generating preFlight.py type stubs from the binding source"
     )
-    add_custom_target(generate_settings_stubs DEPENDS "${_pp_output}" "${_pp_output2}")
+    add_custom_target(generate_settings_stubs DEPENDS ${_pp_outputs})
     add_dependencies(luminary generate_settings_stubs)
 endif ()
 # Psapi is the process-information library platform/process/Process.cpp and
@@ -889,6 +1059,13 @@ endif ()
 # because src/DSKY/GUI/SysInfoDialog.cpp calls it as well and takes it through this interface.
 if (WIN32)
     target_link_libraries(luminary PUBLIC Psapi.lib)
+    # The crash report's file side: Advapi32 for the recovery folder's access list (SetEntriesInAcl,
+    # SetNamedSecurityInfo), wevtapi for the Application Error event reader (EvtQuery), Bcrypt for the
+    # crash ID's random seed (BCryptGenRandom) and Wtsapi32 for the session's logon time that a session
+    # marker is measured against (WTSQuerySessionInformationW). dbghelp and dbgcore are loaded from
+    # System32 at crash time, so they are not linked. PUBLIC because the final executables resolve these
+    # symbols through this interface.
+    target_link_libraries(luminary PUBLIC Advapi32.lib wevtapi.lib Bcrypt.lib Wtsapi32.lib)
 endif ()
 # Neither is named by an include line anywhere in src/: zlib is what miniz and libpng compress
 # through, and the dynamic loader library is what a platform call needs where it is not in libc.
@@ -964,7 +1141,7 @@ if (MSVC AND "${CMAKE_SIZEOF_VOID_P}" STREQUAL "4") # 32 bit MSVC workaround
     target_compile_definitions(luminary_cgal PRIVATE CGAL_DO_NOT_USE_MPZF)
 endif ()
 
-# The six sources above are called from luminary and nothing else calls them, so the engine archive
+# The six sources above are called from luminary and nothing else calls them, so the engine
 # carries this one; the include-directory property above is what keeps it from being a cycle.
 target_link_libraries(luminary PRIVATE luminary_cgal)
 
@@ -984,7 +1161,7 @@ set(_luminary_third_party
     "clipper2" "Eigen" "unsupported" "tbb" "oneapi" "boost" "catch2"
     "admesh" "cereal" "CGAL" "tcbspan" "ankerl" "agg" "igl" "LibBGCode" "libqhullcpp" "libqhull_r"
     "nanosvg" "libnest2d" "pybind11" "nlohmann" "step"
-    "sys" "mach" "pthread" "IOKit" "Foundation"
+    "sys" "mach" "mach-o" "pthread" "IOKit" "Foundation"
 )
 set(_luminary_denied "DSKY" "CLI" "viewer" "wx" "imgui" "GL" "glad")
 get_filename_component(_src_root "${CMAKE_CURRENT_SOURCE_DIR}/.." ABSOLUTE)

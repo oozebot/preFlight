@@ -27,4 +27,9 @@ DynamicConfig parse_custom_parameters_to_dynamic_config(const std::string &cp_pr
                                                         const std::vector<std::string> &cp_filaments);
 
 std::string merge_json(const std::string &bottom_json, const std::string &top_json);
+
+// The prefix the parser puts before every key of a custom parameters option ("custom_parameters_filament" gives
+// "custom_parameter_filament", so the key "my_key" is read as "custom_parameter_filament_my_key"); empty for any other
+// option key
+std::string custom_parameter_prefix(const std::string &opt_key);
 } // namespace Luminary

@@ -16,6 +16,7 @@
 ///|/
 #pragma once
 
+#include <cstdint>
 #include <memory>
 #include <vector>
 #include <boost/filesystem/path.hpp>
@@ -46,12 +47,29 @@ enum class ConversionType : int;
 
 using ModelInstancePtrs = std::vector<ModelInstance *>;
 
+// The calibration test's types the plate's functions take and return
+struct CalibrationCause;
+struct CalibrationCommitted;
+struct CalibrationFieldState;
+struct CalibrationNoticeLine;
+struct CalibrationRect;
+struct CalibrationRow;
+struct CalibrationRowLink;
+struct CalibrationTestRead;
+struct CalibrationWindowEvent;
+
 namespace UndoRedo
 {
 class Stack;
 enum class SnapshotType : unsigned char;
 struct Snapshot;
 } // namespace UndoRedo
+
+// The crash report's user-action ids, named by Plater::CrashActionNote
+namespace crash
+{
+enum class Action : uint16_t;
+} // namespace crash
 } // namespace Luminary
 
 namespace DSKY
@@ -138,6 +156,14 @@ public:
     void notify_extruders_capped(const std::string &source, size_t original_count);
     // Names the printer presets loaded with more than MAX_EXTRUDERS extruders since the last call
     void notify_capped_printer_presets();
+    // Takes what the last load did to the installed build plate. When the file installed another plate, the breadcrumb
+    // that says so is shown, in place of the one shown before.
+    void notify_bed_type_installed_by_file();
+    // Closes that breadcrumb once the selected printer, its installed build plate or that plate's Z offset is no longer
+    // what the breadcrumb says. The sidebar calls it wherever it refreshes the Build plate row.
+    void close_stale_bed_type_notice();
+    // The selected printer preset was renamed: the breadcrumb keeps naming it
+    void rename_printer_of_bed_type_notice(const std::string &old_name, const std::string &new_name);
     // Every assignment to an extruder above `count` goes to default, silently: the objects', parts'
     // and layer ranges' (no undo snapshot; an undo or redo resets them again) and the print
     // settings' role extruders
@@ -199,9 +225,6 @@ public:
 
     bool are_view3D_labels_shown() const;
     void show_view3D_labels(bool show);
-
-    bool is_legend_shown() const;
-    void show_legend(bool show);
 
     bool is_sidebar_collapsed() const;
     void collapse_sidebar(bool show);
@@ -271,6 +294,146 @@ public:
     void connect_gcode_all();
     void printables_to_connect_gcode(const std::string &url);
     std::string get_upload_filename();
+
+    // ---- the plate of a calibration test -----------------------------------------------------
+
+    // True while the model carries a calibration.
+    bool is_calibration_open() const;
+
+    enum class CalibrationOpen
+    {
+        Opened,
+        Refused,
+        Cancelled
+    };
+    // The window's values, committed. False, with nothing changed, when they equal the committed
+    // ones or no calibration is open. While calibration_can_rebuild is false the commit is held
+    // and counted (CAL_COMMIT_HELD), the latest one kept, and it runs at the first update at
+    // which the predicate is true.
+    bool commit_calibration(const Luminary::CalibrationCommitted &committed);
+
+    // The field in edit and its text as typed, kept until it is committed or cleared.
+    void set_calibration_pending_edit(const std::string &id, const std::string &text);
+    void clear_calibration_pending_edit();
+    // Commits the pending edit, if there is one, through calibration_with_typed and
+    // commit_calibration, and clears it. True when a commit ran or was held.
+    bool commit_calibration_edit();
+
+    // No drag of the 3D view is in progress, no mouse button is held on it, no arrange is running
+    // and no undo snapshot is being suppressed.
+    bool calibration_can_rebuild() const;
+
+    // The gate of the exits. True when no calibration is open; otherwise true only for a
+    // finished slice of the test as it now stands.
+    bool calibration_output_gate();
+
+    // The lock. True while a calibration is open: the caller then changes nothing and returns.
+    // Shows the one line, as one notification that a second refusal does not stack, raises
+    // CAL_LOCK_REFUSED and keeps site, a literal that names the caller, as the reason.
+    bool calibration_refuses(const char *site);
+
+    // The path test of a writer that takes its target from the user. True when the target is a
+    // calibration file: the caller then writes nothing and returns. Shows the sentence of
+    // target_is_calibration_file with the path and raises CAL_TARGET_REFUSED.
+    bool refuses_calibration_target(const boost::filesystem::path &target);
+
+    // What the six surfaces merge: the field states of the open test; nothing when none is.
+    std::vector<Luminary::CalibrationFieldState> calibration_field_states() const;
+
+    // Why the open test cannot slice, as of the last update; nothing while it can.
+    std::vector<Luminary::CalibrationNoticeLine> calibration_notice() const;
+
+    // The open test's title in the interface language; empty when none is open.
+    std::string calibration_title() const;
+
+    // Whether the scene's print is sequential: the print preset's value, and with a calibration
+    // open the value its print has.
+    bool scene_complete_objects() const;
+
+#ifdef PREFLIGHT_TEST_HOOKS
+    // The test hook's open of a calibration file by its path, read against the release's table. While
+    // calibration_can_rebuild is false or a fault is being recovered it answers Refused with the plate
+    // unchanged and *refused left with no code. The file is read first: a file the reader refuses
+    // changes nothing, and *refused then contains its cause. Then the open project ends as it ends for
+    // File > Open, through its own prompts; it returns Cancelled when the user cancels one. Then the plate is
+    // reset, the test is built from the file's recipe with nothing committed and the print is
+    // updated, all before the call returns. A test that cannot be built still opens, with its causes
+    // and an empty plate. It asks nothing of its own and shows nothing: no question about units, parts
+    // or versions.
+    CalibrationOpen open_calibration(const boost::filesystem::path &path,
+                                     Luminary::CalibrationCause *refused = nullptr);
+    // The plate's state for the calibration test hook, as the fields of one JSON line.
+    std::string calibration_probe() const;
+    // The centre lines of the drawn pattern that the 3D view and the Preview's shells show for the test's first
+    // object, as the fields of one JSON line.
+    std::string calibration_shown_lines() const;
+    // Makes calibration_can_rebuild behave as if the 3D view were being dragged.
+    void set_calibration_test_drag(bool dragging);
+    // Changes a test's object, the plate or the open test's recipe without going through the lock, for the rows
+    // that break the seal and the row that reaches a guard.
+    bool calibration_test_breach(const std::string &what);
+#endif
+
+    // ---- the calibration window, the way in and the runs -------------------------------------
+
+    // Opens the test of the release's table with this id and the object of that number in the test's submenu, 1 for a
+    // test with no submenu, read from the file of that row in the folder the menu reads. This is the only way to open a
+    // calibration test, and the Calibration menu uses it. The file must be that row's test and number at one of the
+    // row's versions. The open project ends through its own prompts, and the call returns Cancelled when the user
+    // cancels one; then the plate is reset, the test is built and its window is shown. While calibration_can_rebuild is
+    // false the open waits: nothing is read or asked, the latest test and its number are kept, the answer is Refused,
+    // and the open runs when the predicate is true and no modal dialog is shown. A waiting open is dropped when the
+    // project ends another way. A file that is missing or that the reader refuses opens nothing, asks nothing and is
+    // reported in one box that names the row's file, counted as CAL_OPEN_TEST_FAILED. An id no row has, a number no row
+    // of that id has and a row with no file name answer Refused and are counted as CAL_OPEN_NOT_LISTED.
+    CalibrationOpen open_calibration_test(const std::string &id, int object);
+
+    // Returns the interface language in the form a test's translations are keyed by, a catalog folder's code, or an
+    // empty string for English.
+    std::string calibration_language() const;
+    // The folder the Calibration menu reads its tests' files from.
+    boost::filesystem::path calibration_menu_folder() const;
+
+    // Draws the calibration window on the canvas that is shown. Called once a frame by both canvases.
+    void render_calibration_window();
+
+    // A number that changes whenever the rows of the window must be built again: at both ends of an update
+    // with a calibration open, when a commit is held and when it is taken, and when the test's run list,
+    // what Restore left out or what was entered into a run's field changes.
+    uint64_t calibration_rows_count() const;
+    // The rows of the open test's window as they now stand; none when no calibration is open.
+    std::vector<Luminary::CalibrationRow> calibration_rows() const;
+
+    // The committed values with one field back at its default, committed.
+    bool commit_calibration_default(const std::string &id);
+    // The committed values with one option picked, committed: id "extruder" takes the tool, counted from 1.
+    bool commit_calibration_choice(const std::string &id, const std::string &option);
+    // A run's values held to the open test's recipe and committed as one commit; what was left out is kept
+    // for the rows. False when the test has no run of that number.
+    bool restore_calibration_run(uint64_t number);
+    // The run taken off the test's list. False where the list could not be written: one notification says so,
+    // and CAL_RUN_DELETE_FAILED rises.
+    bool delete_calibration_run(uint64_t number);
+    // The text entered into the field of the run of that number, kept for the window's rows until a test is opened
+    // or the test ends, and never written to a file. An empty text takes the run's entry away. Nothing is kept
+    // while no calibration is open.
+    void set_calibration_measured(uint64_t run, const std::string &text);
+    // The jump to the field of a setting the window names: the tab, its page and the field, with the Filament
+    // tab moved to the link's extruder first. A link with no row or no page does nothing. One whose page holds
+    // no field of the key lands on the page and focuses nothing. Each raises CAL_LINK_NO_TARGET.
+    void jump_to_calibration_link(const Luminary::CalibrationRowLink &link);
+
+#ifdef PREFLIGHT_TEST_HOOKS
+    // The window for the calibration test hook, as the fields of one JSON line.
+    std::string calibration_window_probe() const;
+    // One event of the window, as its renderer sends it.
+    void calibration_window_test_event(const Luminary::CalibrationWindowEvent &event);
+    // The window moved as a drag of its title bar leaves it, and the keyboard put into a field.
+    void calibration_window_test_move(float left, float top);
+    void calibration_window_test_focus(const std::string &row_id);
+    // The text field of a Number row or of a Run row as the window's last frame drew it; false where it drew none.
+    bool calibration_window_field_rect(const std::string &row_id, Luminary::CalibrationRect &rect) const;
+#endif
 
     void take_snapshot(const std::string &snapshot_name);
     void take_snapshot(const wxString &snapshot_name);
@@ -463,6 +626,40 @@ public:
 
     bool inside_snapshot_capture();
 
+    // The crash report's breadcrumb for a workflow action, noted when constructed by the outermost of nested
+    // ones; the snapshots taken while one lives are not noted again as other edits. With `note` false it only
+    // keeps those snapshots from being noted. UI thread only.
+    class CrashActionNote
+    {
+    public:
+        explicit CrashActionNote(Luminary::crash::Action action, bool note = true);
+        ~CrashActionNote();
+        CrashActionNote(const CrashActionNote &) = delete;
+        CrashActionNote &operator=(const CrashActionNote &) = delete;
+    };
+
+    // What a recovery copy holds: the restarted instance compares the objects, instances and volumes it loaded
+    // with those written; the triangles are information only, as loading a 3MF may repair a mesh
+    struct RecoveryCounts
+    {
+        uint64_t objects{0};
+        uint64_t instances{0};
+        uint64_t volumes{0};
+        uint64_t triangles{0};
+    };
+    // Crash recovery in the process that faulted: a running slice is told to stop, never waited for
+    void cancel_slicing_without_waiting();
+    // Crash recovery in the process that faulted: the project written to `path` by store_3mf with the full
+    // configuration, without a thumbnail, a dialog, a rename of the open project or a recent-projects entry.
+    // The counts are the model's. False with a reason that names no path or object on failure.
+    bool write_recovery_copy(const std::string &path, std::string &reason, RecoveryCounts &counts);
+    // The restarted instance: a recovery copy loaded under its own name, marked modified and kept out of the
+    // recent projects. Its first save is a Save As that suggests `original` (empty for a project never saved).
+    // The counts are those of the model loaded.
+    bool load_recovery_copy(const wxString &copy, const wxString &original, RecoveryCounts &counts);
+    // The open project is a recovery copy that no Save As has replaced yet
+    bool is_recovery_copy_open() const;
+
     void toggle_render_statistic_dialog();
     bool is_render_statistic_dialog_visible() const;
 
@@ -489,6 +686,25 @@ private:
 
     void export_gcode_to_path(const fs_path &output_path, const std::function<void(bool)> &export_callback);
     void reslice_until_step_inner(int step, const ModelObject &object, bool postpone_error_messages);
+
+    // Where an open of a calibration file was held because the plate could not be rebuilt
+    struct CalibrationOpenHold
+    {
+        const char *clause = nullptr; // the clause that held it; null: it was not held
+        bool after_questions = false; // the open project's questions had been answered before it
+    };
+    // How an open reads its file. It returns the reader's answer, or absent when there is no file.
+    using CalibrationReading = std::function<Luminary::CalibrationTestRead()>;
+    // The open of open_calibration_test, and of the test hook's open by a path. reading runs after the plate's test and
+    // before the open project's questions; a file it returns as absent or refused changes nothing, and *failed then
+    // contains what it returned. project_end_asked: the caller has asked the open project's questions, and they are not
+    // asked again. With hold given, an open the plate holds is reported there and the caller counts its own wait; a
+    // fault is counted here whoever calls.
+    CalibrationOpen run_calibration_open(const CalibrationReading &reading, Luminary::CalibrationTestRead *failed,
+                                         bool project_end_asked, CalibrationOpenHold *hold);
+    // Runs the open of open_calibration_test. An open that waits runs it again with the same object, passing whether it
+    // asked the open project's questions.
+    CalibrationOpen open_calibration_row(const std::string &id, int object, bool project_end_asked);
 
     struct priv;
     std::unique_ptr<priv> p;

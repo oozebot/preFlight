@@ -105,6 +105,13 @@ public:
     void sys_color_changed();
     void msw_rescale();
 
+#ifdef PREFLIGHT_TEST_HOOKS
+    // Registry dump of what the open panel holds, in the columns of Tab::dump_registry: one row for each override
+    // row of the panel, of every category, with its key and whether it is shown, and one row with no key for a line
+    // of text shown in the rows' place. A closed panel gives the header alone.
+    void dump_registry(const std::string &path);
+#endif
+
     // For the test hooks only (GuiTestHooks).
     // Runs `done` once the rows exist: now when they do, else at the end of the next prebuild
     void on_prebuilt(std::function<void()> done);
@@ -113,6 +120,12 @@ public:
     // The categories the bar shows for the open item, and a selection made as a click on the bar does
     int category_count() const { return int(m_bar_pages.size()); }
     void select_category(int index);
+#ifdef PREFLIGHT_TEST_HOOKS
+    // Ticks the row of key as a click on its box does, puts text into its field and commits it as a focus
+    // loss does. False when the open panel has no such row, when the open item's scope hides it, when a toggle
+    // rule disables its box or when its control is no text field.
+    bool set_override_for_test(const std::string &key, const std::string &text);
+#endif
 
 private:
     struct Group;
@@ -204,6 +217,8 @@ private:
     wxStaticText *m_title{nullptr};
     wxButton *m_reset_all{nullptr};
     ScalableButton *m_close{nullptr};
+    // The line a calibration test's object shows in the place of the category bar, the rows and Reset all
+    wxStaticText *m_calibration_line{nullptr};
     CategoryBar *m_categories{nullptr};
     ScrollablePanel *m_scroll{nullptr};
     std::vector<std::unique_ptr<Page>> m_pages;
@@ -273,9 +288,14 @@ private:
     void on_value_changed(Row &row);
     void on_reset_all();
     void commit(const wxString &snapshot, const std::string &changed_key, const std::function<void()> &write);
-    void apply_consistency(const std::string &changed_key);
+    // previous_value: the changed key's effective value before the edit, which a rejected edit is put back to
+    void apply_consistency(const std::string &changed_key, const ConfigOption *previous_value = nullptr);
     void remove_override(ModelConfig &config, const std::string &key);
     void write_extruder(ModelConfig &config, int extruder);
 };
+
+// The line a calibration test's object shows in the place of its override rows and of its layer range rows:
+// "Set by the test: <title>" for an object of the open test, else empty
+wxString calibration_line_text(const ModelObject *object);
 
 } // namespace DSKY

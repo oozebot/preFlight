@@ -108,8 +108,14 @@ public:
     void reset_selection();
     void set_selectable_range(const t_layer_height_range &range) { m_selectable_range = range; }
 
+#ifdef PREFLIGHT_TEST_HOOKS
+    // Registry dump of what the panel shows, in the columns of ObjectSettings::dump_registry: one row for each range
+    // row that is shown, keyed layer_height with the range in the group column, and one row with no key for a line
+    // of text shown in their place. A panel that is not shown gives the header alone.
+    void dump_registry(const std::string &path);
+#endif
+
     friend class LayerRangeEditor;
 };
 
 } // namespace DSKY
-

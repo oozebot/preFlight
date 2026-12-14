@@ -6,15 +6,18 @@
 ///|/
 #pragma once
 
+#include <atomic>
 #include <memory>
 #include <set>
 #include <string>
 #include <functional>
+#include <vector>
 #include <boost/filesystem/path.hpp>
 
 #include <wx/string.h>
 
 #include <luminary/core/enum_bitmask.hpp>
+#include <luminary/io/printhost/PrintHostDirEntry.hpp>
 #include "Http.hpp"
 
 class wxArrayString;
@@ -44,6 +47,15 @@ struct PrintHostUpload
     PrintHostPostUploadAction post_action{PrintHostPostUploadAction::None};
 
     std::string data_json;
+};
+
+// Result of a folder-browsing call on a print host.
+enum class PrintHostBrowseResult
+{
+    Ok,         // listed; or created, or the folder already existed
+    NotFound,   // the folder does not exist on the host
+    Failed,     // the request failed or was cancelled; error says why
+    Unsupported // the host does not browse
 };
 
 class PrintHost
@@ -98,11 +110,72 @@ public:
     // or the check failed (network error, unsupported host); the upload proceeds either way.
     virtual bool file_exists(const boost::filesystem::path &upload_path, wxString &error) const { return false; }
 
+    // Folder browsing for the upload dialog. `dir` is relative to the host's upload root (the Duet's
+    // 0:/gcodes), uses forward slashes and has no leading or trailing slash; the empty string is the
+    // root. `storage` names the host's storage; empty means the host's default root. `cancel` may be
+    // null; when it is set, the call stops before its next request and returns Failed. `error` is set
+    // whenever the result is not Ok: a translated sentence, optionally followed by a line of
+    // technical detail.
+    virtual bool supports_folder_browsing() const { return false; }
+    virtual PrintHostBrowseResult list_directory(const std::string & /*storage*/, const std::string & /*dir*/,
+                                                 std::vector<PrintHostDirEntry> & /*entries*/, wxString & /*error*/,
+                                                 const std::atomic<bool> * /*cancel*/) const
+    {
+        return PrintHostBrowseResult::Unsupported;
+    }
+    // Creates one folder (its parents are created by the host where it does so). An already existing
+    // folder is Ok.
+    virtual PrintHostBrowseResult make_directory(const std::string & /*storage*/, const std::string & /*dir*/,
+                                                 wxString & /*error*/, const std::atomic<bool> * /*cancel*/) const
+    {
+        return PrintHostBrowseResult::Unsupported;
+    }
+
+    // Deletes one file, or one folder that holds nothing; a folder with contents is Failed. dir is
+    // relative to the upload root, forward slashes, no leading or trailing slash, never empty.
+    virtual PrintHostBrowseResult delete_entry(const std::string & /*storage*/, const std::string & /*path*/,
+                                               bool /*is_directory*/, wxString & /*error*/,
+                                               const std::atomic<bool> * /*cancel*/) const
+    {
+        return PrintHostBrowseResult::Unsupported;
+    }
+
+    // The file the printer is printing, relative to the upload root; empty when it prints nothing
+    // under that root.
+    virtual PrintHostBrowseResult job_file(const std::string & /*storage*/, std::string & /*path*/,
+                                           wxString & /*error*/, const std::atomic<bool> * /*cancel*/) const
+    {
+        return PrintHostBrowseResult::Unsupported;
+    }
+    // Whether the host's file system ignores the case of names, so a path that job_file returned is
+    // compared with a listed entry ignoring ASCII case. Read after a job_file call that returned Ok.
+    virtual bool names_ignore_case() const { return false; }
+
+    // One browse session for the calls between begin and end (a walk); without it every call opens
+    // its own. end is safe without begin and after a failure.
+    virtual void begin_browse_session() const {}
+    virtual void end_browse_session() const {}
+
     static PrintHost *get_print_host(DynamicPrintConfig *config);
 
 protected:
     virtual wxString format_error(const std::string &body, const std::string &error, unsigned status) const;
 };
+
+namespace PrintHostIO
+{
+struct DeleteTreeSummary;
+}
+
+// Deletes dir and everything in it through the host's list_directory and delete_entry, files before
+// subfolders and each folder after its contents; refuses the root; checks the printing file and the
+// path rule before each folder; stops at the first failure or on cancel; one browse session for the
+// whole walk; a thrown exception is caught as a stop with its text as the reason. summary reports
+// what was deleted and, on a stop, where.
+PrintHostBrowseResult print_host_delete_tree(const PrintHost &host, const std::string &storage, const std::string &dir,
+                                             wxString &error, const std::atomic<bool> *cancel,
+                                             const std::function<bool(const std::string &, size_t)> &progress,
+                                             Luminary::PrintHostIO::DeleteTreeSummary &summary);
 
 struct PrintHostJob
 {

@@ -1,3 +1,7 @@
+#/|/ Copyright (c) preFlight 2025+ oozeBot, LLC
+#/|/
+#/|/ Released under AGPLv3 or higher
+#/|/
 """Adaptive Pressure Advance - speed, flow, and corner-aware PA tuning.
 
 Sample script - ALL values below are illustrative. You MUST calibrate

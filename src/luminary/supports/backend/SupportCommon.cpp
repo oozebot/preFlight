@@ -11,8 +11,11 @@
 #include <initializer_list>
 #include <algorithm>
 #include <atomic>
+#include <functional>
 #include <limits>
 #include <memory>
+#include <mutex>
+#include <numeric>
 #include <unordered_map>
 #include <cstdlib>
 
@@ -27,6 +30,7 @@
 #include "luminary/geometry/transform/Geometry.hpp"
 #include "luminary/geometry/primitives/Point.hpp"
 #include "SupportCommon.hpp"
+#include "luminary/supports/backend/SupportYield.hpp"
 #include "luminary/supports/model/SupportLayer.hpp"
 #include "luminary/supports/model/SupportParameters.hpp"
 #include "luminary/geometry/primitives/BoundingBox.hpp"
@@ -43,6 +47,7 @@
 #include "luminary/toolpath/ordering/ShortestPath.hpp"
 #include "luminary/model/slicing/Slicing.hpp"
 #include "luminary/core/diagnostics/DebugOutput.hpp"
+#include "luminary/geometry/diagnostics/DebugGeom.hpp"
 #include "luminary/supports/baobab/BaobabSupport.hpp"
 #include "luminary/geometry/surface/Surface.hpp"
 #include "luminary/core/containers/Indices.hpp"
@@ -1267,9 +1272,11 @@ static inline void tree_supports_generate_paths(ExtrusionEntitiesPtr &dst, const
 // Emit `wall_count` concentric loops inset from an outline, each opened at the vertex nearest the
 // seam direction so the seam never stacks into a weak vertical column. Unlike the stock organic
 // double wall this is unconditional: a wide concave mouth must not lose its second wall because an
-// offset probe split the island.
+// offset probe split the island. An inner loop's stretch with no room for two sides is drawn as one
+// line on its centre.
 static void baobab_emit_walls(ExtrusionEntitiesPtr &dst, const Polygons &outer, int wall_count, float seam_angle,
-                              const Point &centroid, const Flow &flow, const SupportParameters &support_params)
+                              const Point &centroid, const Flow &flow, const SupportParameters &support_params,
+                              const double print_z, const size_t object_idx)
 {
     const double spacing = flow.scaled_spacing();
     const double clip_length = spacing * 0.15;
@@ -1277,15 +1284,20 @@ static void baobab_emit_walls(ExtrusionEntitiesPtr &dst, const Polygons &outer, 
     const Vec2d seam_dir(cos(double(seam_angle)), sin(double(seam_angle)));
     for (int wall = 0; wall < wall_count; ++wall)
     {
-        const float inset = float(0.5 * flow.scaled_width() + wall * spacing);
-        for (Polygon &loop : offset(outer, -inset))
+        BaobabWallPaths paths = baobab_wall_paths(outer, wall, flow.scaled_width(), flow.scaled_spacing());
+        const size_t loops_from = polylines.size();
+        size_t loops_short = 0;
+        for (Polygon &loop : paths.loops)
         {
             if (loop.size() < 3)
                 continue;
             // A tapering island's last rings shrink below anything printable; a loop shorter than a
             // few extrusion widths would deposit a floating dot.
             if (loop.length() < coord_t(6. * flow.scaled_width()))
+            {
+                loops_short += paths.changed ? 1 : 0;
                 continue;
+            }
             size_t seam_idx = 0;
             double best = -std::numeric_limits<double>::max();
             for (size_t i = 0; i < loop.points.size(); ++i)
@@ -1309,6 +1321,43 @@ static void baobab_emit_walls(ExtrusionEntitiesPtr &dst, const Polygons &outer, 
             if (pl.size() >= 2)
                 polylines.emplace_back(std::move(pl));
         }
+        if (!paths.changed && paths.axis_empty == 0 && paths.no_line == 0)
+            continue;
+        // A counter is registered on its first count over 0, so a project with no such island gains no row.
+        if (!paths.lines.empty())
+            DBG_COUNT_ADD("BAOBAB_WALL_LINE", paths.lines.size());
+        if (paths.lines_short > 0)
+            DBG_COUNT_ADD("BAOBAB_WALL_LINE_SHORT", paths.lines_short);
+        if (paths.lines_shared > 0)
+            DBG_COUNT_ADD("BAOBAB_WALL_LINE_SHARED", paths.lines_shared);
+        if (paths.lines_trimmed > 0)
+            DBG_COUNT_ADD("BAOBAB_WALL_LINE_TRIMMED", paths.lines_trimmed);
+        if (loops_short > 0)
+            DBG_COUNT_ADD("BAOBAB_WALL_LOOP_SHORT", loops_short);
+        if (paths.axis_empty > 0)
+            DBG_COUNT_ADD("BAOBAB_WALL_AXIS_EMPTY", paths.axis_empty);
+        if (paths.no_line > 0)
+            DBG_COUNT_ADD("BAOBAB_WALL_NO_LINE", paths.no_line);
+        if (debug_enabled(DBG_BAOBAB))
+        {
+            double line_mm = 0.;
+            for (const Polyline &line : paths.lines)
+                line_mm += unscaled<double>(line.length());
+            dbg_log(DBG_BAOBAB, print_z, "BAOBAB-WALL",
+                    "wall=%d cut=%zu lines=%zu line_mm=%.3f short=%zu shared=%zu trimmed=%zu loop_short=%zu "
+                    "axis_empty=%zu no_line=%zu loops=%zu at=(%.2f,%.2f)",
+                    wall, paths.cut, paths.lines.size(), line_mm, paths.lines_short, paths.lines_shared,
+                    paths.lines_trimmed, loops_short, paths.axis_empty, paths.no_line, polylines.size() - loops_from,
+                    unscaled<double>(centroid.x()), unscaled<double>(centroid.y()));
+        }
+        if (dbg_geom_active(DBG_BAOBAB, print_z))
+            dbg_geom(DBG_BAOBAB, print_z, "wall_line", paths.lines,
+                     "obj=" + std::to_string(object_idx) + " wall=" + std::to_string(wall));
+        // The centre lines go after the wall's loops, between beads already printed, chained by nearest
+        // end from where the last loop ended.
+        const Point *last = polylines.empty() ? nullptr : &polylines.back().points.back();
+        for (Polyline &line : chain_polylines(std::move(paths.lines), last))
+            polylines.emplace_back(std::move(line));
     }
     extrusion_entities_append_paths(dst, std::move(polylines), {ExtrusionRole::SupportMaterial, flow}, false);
 }
@@ -1319,7 +1368,7 @@ static void baobab_emit_walls(ExtrusionEntitiesPtr &dst, const Polygons &outer, 
 // always lands on walls that are already printed.
 static void baobab_generate_paths(ExtrusionEntitiesPtr &dst, const Polygons &polygons, const Flow &flow,
                                   const SupportParameters &support_params, size_t support_layer_id,
-                                  const Polylines &fill)
+                                  const Polylines &fill, const double print_z, const size_t object_idx)
 {
     // Rotate the seam by a golden angle per layer: deterministic, and it never stacks.
     const auto seam_angle = float(double(support_layer_id) * 2.399963229728653);
@@ -1330,7 +1379,7 @@ static void baobab_generate_paths(ExtrusionEntitiesPtr &dst, const Polygons &pol
         auto unit = std::make_unique<ExtrusionEntityCollection>();
         unit->no_sort = true;
         baobab_emit_walls(unit->entities, island_polys, walls, seam_angle, island.contour.centroid(), flow,
-                          support_params);
+                          support_params, print_z, object_idx);
         if (!fill.empty())
             if (Polylines island_fill = intersection_pl(fill, island_polys); !island_fill.empty())
                 extrusion_entities_append_paths(unit->entities, chain_polylines(std::move(island_fill)),
@@ -1340,12 +1389,13 @@ static void baobab_generate_paths(ExtrusionEntitiesPtr &dst, const Polygons &pol
     }
 }
 
+// `filled`, when given, receives the regions the paths are drawn in: the polygons closed and smoothed.
 static inline void fill_expolygons_with_sheath_generate_paths(ExtrusionEntitiesPtr &dst, const Polygons &polygons,
                                                               Fill *filler, const float density,
                                                               const ExtrusionRole role, const Flow &flow,
                                                               const bool with_sheath, const bool no_sort,
                                                               const bool prefer_clockwise_movements, const double dbg_z,
-                                                              const bool dbg_wkt)
+                                                              const bool dbg_wkt, ExPolygons *filled = nullptr)
 {
     if (polygons.empty())
         return;
@@ -1362,6 +1412,8 @@ static inline void fill_expolygons_with_sheath_generate_paths(ExtrusionEntitiesP
     {
         ExPolygons closed = closing_ex(polygons, float(SCALED_EPSILON));
         closed = smooth_outward(std::move(closed), coord_t(flow.scaled_spacing()));
+        if (filled != nullptr)
+            append(*filled, closed);
         if (debug_enabled(DBG_SUPPORT))
         {
             double area_mm2 = 0.;
@@ -1387,6 +1439,8 @@ static inline void fill_expolygons_with_sheath_generate_paths(ExtrusionEntitiesP
     ExPolygons closed_expolys = closing_ex(polygons, float(SCALED_EPSILON),
                                            float(SCALED_EPSILON + 0.5 * flow.scaled_width()));
     closed_expolys = smooth_outward(std::move(closed_expolys), coord_t(spacing));
+    if (filled != nullptr)
+        append(*filled, closed_expolys);
     if (debug_enabled(DBG_SUPPORT))
     {
         double area_mm2 = 0.;
@@ -1577,14 +1631,12 @@ void LoopInterfaceProcessor::generate(SupportGeneratorLayerExtruded &top_contact
 
     // Grid size and bit shifts for quick and exact to/from grid coordinates manipulation.
     coord_t circle_grid_resolution = 1;
-    coord_t circle_grid_powerof2 = 0;
     {
         // epsilon to account for rounding errors
         coord_t circle_grid_resolution_non_powerof2 = coord_t(2. * circle_distance + 3.);
         while (circle_grid_resolution < circle_grid_resolution_non_powerof2)
         {
             circle_grid_resolution <<= 1;
-            ++circle_grid_powerof2;
         }
     }
 
@@ -2110,6 +2162,853 @@ static void modulate_extrusion_by_overlapping_layers(
                                         {extrusion_role, fragment.flow});
 }
 
+void clip_extrusion_entities(ExtrusionEntitiesPtr &entities, const ExPolygons &clip_regions)
+{
+    if (clip_regions.empty())
+        return;
+
+    // Forward declaration for recursion
+    std::function<void(ExtrusionEntitiesPtr &)> clip_recursive;
+    clip_recursive = [&clip_regions, &clip_recursive](ExtrusionEntitiesPtr &entities)
+    {
+        ExtrusionEntitiesPtr new_entities;
+        new_entities.reserve(entities.size());
+
+        for (ExtrusionEntity *entity : entities)
+        {
+            if (ExtrusionPath *path = dynamic_cast<ExtrusionPath *>(entity))
+            {
+                // Clip this path - subtract_expolygons returns parts OUTSIDE the clip region
+                ExtrusionEntityCollection clipped;
+                path->subtract_expolygons(clip_regions, &clipped);
+
+                if (!clipped.empty())
+                {
+                    for (ExtrusionEntity *clipped_entity : clipped.entities)
+                    {
+                        new_entities.push_back(clipped_entity);
+                    }
+                    clipped.entities.clear();
+                }
+                delete path;
+            }
+            else if (ExtrusionMultiPath *multipath = dynamic_cast<ExtrusionMultiPath *>(entity))
+            {
+                ExtrusionPaths clipped_paths;
+                for (ExtrusionPath &subpath : multipath->paths)
+                {
+                    ExtrusionEntityCollection clipped;
+                    subpath.subtract_expolygons(clip_regions, &clipped);
+                    for (ExtrusionEntity *clipped_entity : clipped.entities)
+                    {
+                        if (ExtrusionPath *clipped_path = dynamic_cast<ExtrusionPath *>(clipped_entity))
+                        {
+                            clipped_paths.push_back(std::move(*clipped_path));
+                            delete clipped_path;
+                        }
+                        else
+                        {
+                            new_entities.push_back(clipped_entity);
+                        }
+                    }
+                    clipped.entities.clear();
+                }
+                if (!clipped_paths.empty())
+                {
+                    new_entities.push_back(new ExtrusionMultiPath(std::move(clipped_paths)));
+                }
+                delete multipath;
+            }
+            else if (ExtrusionEntityCollection *collection = dynamic_cast<ExtrusionEntityCollection *>(entity))
+            {
+                clip_recursive(collection->entities);
+                if (!collection->empty())
+                {
+                    new_entities.push_back(collection);
+                }
+                else
+                {
+                    delete collection;
+                }
+            }
+            else if (ExtrusionLoop *loop = dynamic_cast<ExtrusionLoop *>(entity))
+            {
+                ExtrusionPaths clipped_paths;
+                for (ExtrusionPath &subpath : loop->paths)
+                {
+                    ExtrusionEntityCollection clipped;
+                    subpath.subtract_expolygons(clip_regions, &clipped);
+                    for (ExtrusionEntity *clipped_entity : clipped.entities)
+                    {
+                        if (ExtrusionPath *clipped_path = dynamic_cast<ExtrusionPath *>(clipped_entity))
+                        {
+                            clipped_paths.push_back(std::move(*clipped_path));
+                            delete clipped_path;
+                        }
+                        else
+                        {
+                            new_entities.push_back(clipped_entity);
+                        }
+                    }
+                    clipped.entities.clear();
+                }
+                if (!clipped_paths.empty())
+                {
+                    if (clipped_paths.size() == 1)
+                    {
+                        new_entities.push_back(new ExtrusionPath(std::move(clipped_paths.front())));
+                    }
+                    else
+                    {
+                        new_entities.push_back(new ExtrusionMultiPath(std::move(clipped_paths)));
+                    }
+                }
+                delete loop;
+            }
+            else
+            {
+                new_entities.push_back(entity);
+            }
+        }
+
+        entities = std::move(new_entities);
+    };
+
+    clip_recursive(entities);
+}
+
+void weld_extrusion_entities(ExtrusionEntitiesPtr &entities, const ExPolygons &region, const Polylines &lines,
+                             const ExPolygons &guard, const coord_t reach, BlockWeldTotals &totals,
+                             std::vector<WeldPiece> *loop_pieces)
+{
+    if (region.empty() && guard.empty())
+        return;
+
+    const BoundingBox region_bbox = get_extents(region);
+    const BoundingBox guard_bbox = get_extents(guard);
+
+    // Counts a path of another role that has more than its width inside the guard.
+    auto count_in_guard = [&guard, &guard_bbox, &totals](const ExtrusionPath &path)
+    {
+        if (guard.empty() || path.polyline.size() < 2 || !guard_bbox.overlap(get_extents(path.polyline)))
+            return;
+        double inside = 0.;
+        for (const Polyline &pl : intersection_pl(path.polyline, guard))
+            inside += pl.length();
+        if (inside > scaled<double>(double(path.width())))
+            ++totals.interface_in_block;
+    };
+
+    // Welds one base path. Returns false when the path stands as it is: the weld does not touch
+    // it, or it removes nothing of it (a path that only runs through a part of the region that
+    // holds no line). Otherwise `kept` holds the polylines that stay of it, in the order and
+    // direction of the path; none when the path is removed.
+    // `whole_entity` tells that the path is an entity of its own and not a sub-path. Such a path
+    // may be a wall loop: one opened by a seam gap, its ends closer than its width, or one that
+    // starts with an anchor hook. An anchored loop the weld removes something of is welded once
+    // more from the first vertex of its loop on, which is a loop opened by a seam gap, and that
+    // result is the one used and counted: what is kept of it are arcs with no hook. `cut_loop` is
+    // set when `kept` holds the pieces of a wall loop. A cut path that is not a wall loop is
+    // counted.
+    auto weld_base_path = [&region, &region_bbox, &lines, reach,
+                           &totals](const ExtrusionPath &path, const bool whole_entity, Polylines &kept, bool &cut_loop)
+    {
+        kept.clear();
+        cut_loop = false;
+        // A path whose bounding box misses the region's does not enter it.
+        if (region.empty() || path.polyline.size() < 2 || !region_bbox.overlap(get_extents(path.polyline)))
+            return false;
+        // The shortest piece worth printing is as long as the path is wide, and a path whose ends
+        // are closer than that is a loop opened at its seam.
+        const coord_t min_length = scaled<coord_t>(double(path.width()));
+        BlockWeld weld = weld_path_to_block(path.polyline, region, lines, reach, min_length);
+        // The path comes back whole, point for point.
+        const bool whole = !weld.dropped && weld.slivers == 0 && weld.kept.size() == 1 &&
+                           weld.kept.front() == path.polyline;
+        if (whole)
+        {
+            // Nothing of the path is removed: its entity stays, an anchor hook included. It is not
+            // a cut path; only `through` counts it, by the runs it kept whole.
+            totals.through += weld.through;
+            return false;
+        }
+
+        bool loop = false;
+        if (whole_entity)
+        {
+            // The anchor hook is 6 spacings long.
+            const size_t loop_start = anchored_loop_start(path.polyline, min_length, 7 * min_length);
+            if (loop_start != 0 && loop_start + 1 < path.polyline.size())
+            {
+                loop = true;
+                Polyline loop_only;
+                loop_only.points.assign(path.polyline.points.begin() + std::ptrdiff_t(loop_start),
+                                        path.polyline.points.end());
+                weld = weld_path_to_block(loop_only, region, lines, reach, min_length);
+            }
+            else
+            {
+                loop = (path.polyline.points.back() - path.polyline.points.front()).cast<double>().norm() <
+                       double(min_length);
+            }
+        }
+
+        totals.cut_ends += weld.cut_ends;
+        totals.joined += weld.joined;
+        totals.through += weld.through;
+        totals.no_line += weld.no_line;
+        totals.slivers += weld.slivers;
+        totals.length_before_mm += unscaled<double>(path.polyline.length());
+        if (weld.dropped)
+        {
+            ++totals.paths_dropped;
+        }
+        else
+        {
+            ++totals.paths_cut;
+            if (!loop)
+                ++totals.open_cut;
+        }
+        cut_loop = loop;
+        for (Polyline &pl : weld.kept)
+        {
+            // A piece without two points cannot be extruded; it counts as a sliver.
+            if (!pl.is_valid())
+            {
+                ++totals.slivers;
+                continue;
+            }
+            totals.length_after_mm += unscaled<double>(pl.length());
+            kept.emplace_back(std::move(pl));
+        }
+        return true;
+    };
+
+    // Welds the sub-paths of a multi-path or a loop one by one, so a joint between two sub-paths
+    // is an end of each. Returns false when every sub-path stands as it is. Otherwise `pieces`
+    // holds what stays, in order: the sub-paths left alone and the kept pieces of the others.
+    auto weld_sub_paths = [&count_in_guard, &weld_base_path](const ExtrusionPaths &paths, ExtrusionPaths &pieces)
+    {
+        pieces.clear();
+        bool changed = false;
+        bool cut_loop = false;
+        Polylines kept;
+        for (size_t i = 0; i < paths.size(); ++i)
+        {
+            const ExtrusionPath &sub = paths[i];
+            const bool base = sub.role() == ExtrusionRole::SupportMaterial;
+            if (!base)
+                count_in_guard(sub);
+            if (base && weld_base_path(sub, false, kept, cut_loop))
+            {
+                if (!changed)
+                {
+                    // The sub-paths before this one stand as they are.
+                    pieces.assign(paths.begin(), paths.begin() + std::ptrdiff_t(i));
+                    changed = true;
+                }
+                for (Polyline &pl : kept)
+                    pieces.emplace_back(std::move(pl), sub.attributes());
+            }
+            else if (changed)
+                pieces.emplace_back(sub);
+        }
+        return changed;
+    };
+
+    // Appends what stays of a welded multi-path or loop. Consecutive pieces where one starts at the
+    // end of the other go together into one multi-path; every other piece is a path of its own.
+    auto append_runs = [](ExtrusionEntitiesPtr &dst, ExtrusionPaths &pieces)
+    {
+        for (size_t begin = 0; begin < pieces.size();)
+        {
+            if (pieces[begin].empty())
+            {
+                ++begin;
+                continue;
+            }
+            size_t end = begin + 1;
+            while (end < pieces.size() && !pieces[end].empty() &&
+                   pieces[end - 1].last_point() == pieces[end].first_point())
+                ++end;
+            if (end - begin == 1)
+                dst.push_back(new ExtrusionPath(std::move(pieces[begin])));
+            else
+            {
+                ExtrusionMultiPath *run = new ExtrusionMultiPath();
+                run->paths.assign(std::make_move_iterator(pieces.begin() + std::ptrdiff_t(begin)),
+                                  std::make_move_iterator(pieces.begin() + std::ptrdiff_t(end)));
+                dst.push_back(run);
+            }
+            begin = end;
+        }
+    };
+
+    // Forward declaration for recursion
+    std::function<void(ExtrusionEntitiesPtr &)> weld_recursive;
+    weld_recursive = [&count_in_guard, &weld_base_path, &weld_sub_paths, &append_runs, &weld_recursive,
+                      loop_pieces](ExtrusionEntitiesPtr &nested)
+    {
+        ExtrusionEntitiesPtr new_entities;
+        new_entities.reserve(nested.size());
+        Polylines kept;
+        ExtrusionPaths pieces;
+        bool cut_loop = false;
+
+        for (ExtrusionEntity *entity : nested)
+        {
+            if (ExtrusionPath *path = dynamic_cast<ExtrusionPath *>(entity))
+            {
+                if (path->role() != ExtrusionRole::SupportMaterial)
+                {
+                    count_in_guard(*path);
+                    new_entities.push_back(path);
+                }
+                else if (weld_base_path(*path, true, kept, cut_loop))
+                {
+                    for (Polyline &pl : kept)
+                    {
+                        // A copy of the source path, so its type, attributes and direction stand.
+                        ExtrusionPath *piece = static_cast<ExtrusionPath *>(path->clone());
+                        piece->polyline = std::move(pl);
+                        new_entities.push_back(piece);
+                        // The piece of a cut wall loop is reported with the list it sits in:
+                        // `nested`, which takes these entities over below. That list is a member
+                        // of the layer or of a collection, and a collection is deleted here only
+                        // when it holds nothing, so the address holds as long as the piece does.
+                        if (cut_loop && loop_pieces != nullptr)
+                            loop_pieces->push_back({&nested, piece});
+                    }
+                    delete path;
+                }
+                else
+                {
+                    new_entities.push_back(path);
+                }
+            }
+            else if (ExtrusionMultiPath *multipath = dynamic_cast<ExtrusionMultiPath *>(entity))
+            {
+                if (weld_sub_paths(multipath->paths, pieces))
+                {
+                    append_runs(new_entities, pieces);
+                    delete multipath;
+                }
+                else
+                {
+                    new_entities.push_back(multipath);
+                }
+            }
+            else if (ExtrusionEntityCollection *collection = dynamic_cast<ExtrusionEntityCollection *>(entity))
+            {
+                weld_recursive(collection->entities);
+                if (!collection->empty())
+                {
+                    new_entities.push_back(collection);
+                }
+                else
+                {
+                    delete collection;
+                }
+            }
+            else if (ExtrusionLoop *loop = dynamic_cast<ExtrusionLoop *>(entity))
+            {
+                // What stays of a cut loop is open, so it becomes paths.
+                if (weld_sub_paths(loop->paths, pieces))
+                {
+                    append_runs(new_entities, pieces);
+                    delete loop;
+                }
+                else
+                {
+                    new_entities.push_back(loop);
+                }
+            }
+            else
+            {
+                new_entities.push_back(entity);
+            }
+        }
+
+        nested = std::move(new_entities);
+    };
+
+    weld_recursive(entities);
+}
+
+// Whether the polyline has two points that differ, so it can be extruded.
+static bool has_two_distinct_points(const Polyline &polyline)
+{
+    for (size_t i = 1; i < polyline.points.size(); ++i)
+        if (polyline.points[i] != polyline.points.front())
+            return true;
+    return false;
+}
+
+void splice_extrusion_entities(ExtrusionEntitiesPtr &block_entities, ExtrusionEntitiesPtr &later_entities,
+                               std::vector<WeldPiece> &pieces, const ExPolygons &sparse_base_filled,
+                               const ExPolygons &keep_out, const coord_t fuse, BlockSpliceTotals &totals)
+{
+    const size_t num_pieces = pieces.size();
+    totals.pieces += num_pieces;
+    if (pieces.empty())
+        return;
+
+    // The pieces offered to the splice, as indices into `pieces`. A piece that enters keep_out is
+    // not offered: the layer merge clips the later layer there. Neither is a piece that is not in
+    // the list it was reported with, which could not be taken out of the later layer afterwards.
+    // That is tested first: a piece is read only when its list still holds it.
+    std::vector<size_t> offered;
+    Polylines piece_lines;
+    for (size_t i = 0; i < pieces.size(); ++i)
+    {
+        const WeldPiece &piece = pieces[i];
+        if (piece.container == nullptr || piece.path == nullptr ||
+            std::find(piece.container->begin(), piece.container->end(), piece.path) == piece.container->end() ||
+            !has_two_distinct_points(piece.path->polyline))
+            continue;
+        if (!keep_out.empty() && !intersection_pl(piece.path->polyline, keep_out).empty())
+            continue;
+        offered.emplace_back(i);
+        piece_lines.emplace_back(piece.path->polyline);
+    }
+
+    // A path lies in the block when every one of its points is inside the region the sparse base
+    // was drawn in or on its outline. The region is grown by the fuse distance, so a point that
+    // was computed on the outline counts.
+    const ExPolygons block_region = offset_ex(sparse_base_filled, float(fuse));
+    const std::vector<BoundingBox> block_bboxes = get_extents_vector(block_region);
+    auto lies_in_block = [&block_region, &block_bboxes](const Polyline &polyline)
+    {
+        // The island the point before was found in is tried first.
+        size_t last = 0;
+        for (const Point &point : polyline.points)
+        {
+            bool inside = false;
+            for (size_t k = 0; k < block_region.size() && !inside; ++k)
+            {
+                const size_t i = (last + k) % block_region.size();
+                if (block_bboxes[i].contains(point) && block_region[i].contains(point))
+                {
+                    inside = true;
+                    last = i;
+                }
+            }
+            if (!inside)
+                return false;
+        }
+        return !polyline.points.empty();
+    };
+
+    // The strokes of the block, in the order the entities are met, nested collections included.
+    // A path of the base role that lies in the block is a stroke of one part. A multi-path is a
+    // stroke of its paths when they are of the base role, each starts exactly where the one before
+    // ends, and at least one of them lies in the block: a stroke built by an earlier splice
+    // carries pieces, which lie outside it. Other multi-paths, and loops, are not spliced into.
+    struct BlockStroke
+    {
+        ExtrusionEntity *entity = nullptr;
+        std::vector<const ExtrusionPath *> parts;
+    };
+    std::vector<BlockStroke> strokes;
+    std::function<void(const ExtrusionEntitiesPtr &)> collect_strokes;
+    collect_strokes = [&strokes, &lies_in_block, &collect_strokes](const ExtrusionEntitiesPtr &nested)
+    {
+        for (ExtrusionEntity *entity : nested)
+        {
+            if (entity->is_collection())
+            {
+                collect_strokes(static_cast<const ExtrusionEntityCollection *>(entity)->entities);
+            }
+            else if (const ExtrusionPath *path = dynamic_cast<const ExtrusionPath *>(entity))
+            {
+                if (path->role() == ExtrusionRole::SupportMaterial && has_two_distinct_points(path->polyline) &&
+                    lies_in_block(path->polyline))
+                    strokes.push_back({entity, {path}});
+            }
+            else if (const ExtrusionMultiPath *multipath = dynamic_cast<const ExtrusionMultiPath *>(entity))
+            {
+                BlockStroke stroke;
+                stroke.entity = entity;
+                bool meets = !multipath->paths.empty();
+                bool in_block = false;
+                for (size_t i = 0; i < multipath->paths.size() && meets; ++i)
+                {
+                    const ExtrusionPath &part = multipath->paths[i];
+                    meets = part.role() == ExtrusionRole::SupportMaterial && has_two_distinct_points(part.polyline) &&
+                            (i == 0 || multipath->paths[i - 1].last_point() == part.first_point());
+                    in_block = in_block || (meets && lies_in_block(part.polyline));
+                    stroke.parts.emplace_back(&part);
+                }
+                if (meets && in_block)
+                    strokes.emplace_back(std::move(stroke));
+            }
+        }
+    };
+    if (!offered.empty())
+        collect_strokes(block_entities);
+
+    // What becomes of every block stroke, and the entities that take its place: none when all of
+    // its parts moved into the strokes built for other block strokes.
+    enum class Fate
+    {
+        Keep,   // the entity stays as it is
+        Replace // the entity gives way to the strokes built for it
+    };
+    std::vector<Fate> fate(strokes.size(), Fate::Keep);
+    std::vector<ExtrusionEntitiesPtr> replacement(strokes.size());
+    // Per offered piece: it sits in a stroke that was built.
+    std::vector<char> spliced(offered.size(), 0);
+    size_t num_moved = 0;
+    bool any_replaced = false;
+
+    if (!offered.empty() && !strokes.empty())
+    {
+        std::vector<Polylines> block(strokes.size());
+        for (size_t b = 0; b < strokes.size(); ++b)
+            for (const ExtrusionPath *part : strokes[b].parts)
+                block[b].emplace_back(part->polyline);
+
+        // A piece end is joined to a stroke within half the piece's width, so the two extrusions
+        // touch. An inner wall is nested in an outer one when its joints lie within 4 widths of
+        // the outer wall's. Where a piece joined at one end, or a piece that joins two paths, can
+        // be spliced two ways, the way that leaves fewer extrusions under 10 mm is taken. A run
+        // of block path that a piece replaces is printed when it is longer than those 10 mm.
+        const coord_t width = scaled<coord_t>(double(pieces[offered.front()].path->width()));
+        BlockSplice splice = splice_into_block(block, piece_lines, width / 2 + fuse, 4 * width, scaled<coord_t>(10.));
+        totals.spliced += splice.spliced;
+        totals.nested += splice.nested;
+        totals.bridged += splice.bridged;
+        totals.tailed += splice.tailed;
+        totals.kept_apart += splice.kept_apart;
+        totals.edge_dropped_mm += unscaled<double>(splice.edge_dropped);
+
+        const size_t num_strokes = std::min(splice.strokes.size(), splice.stroke_of_block.size());
+        // The block stroke a result stroke takes the place of, or npos when it names none.
+        static constexpr size_t npos = size_t(-1);
+        auto home_of = [&splice, &strokes](const size_t s)
+        {
+            return splice.stroke_of_block[s] < strokes.size() ? splice.stroke_of_block[s] : npos;
+        };
+        // The source path of a part, or nullptr when the part names none.
+        auto source_of = [&strokes, &pieces, &offered](const SplicePart &part) -> const ExtrusionPath *
+        {
+            if (!part.from_block)
+                return part.index < offered.size() ? pieces[offered[part.index]].path : nullptr;
+            return part.index < strokes.size() && part.sub < strokes[part.index].parts.size()
+                       ? strokes[part.index].parts[part.sub]
+                       : nullptr;
+        };
+
+        // A stroke may carry parts of block strokes other than the one it takes the place of: a
+        // piece that joins two block paths makes one stroke of both. Block strokes tied together
+        // this way are built together or not at all, so no part of the block is lost or doubled.
+        std::vector<size_t> group(strokes.size());
+        for (size_t b = 0; b < group.size(); ++b)
+            group[b] = b;
+        auto group_of = [&group](size_t b)
+        {
+            while (group[b] != b)
+                b = group[b] = group[group[b]];
+            return b;
+        };
+        // Whether parts of the block stroke sit in a stroke that takes the place of another one.
+        std::vector<char> moved_away(strokes.size(), 0);
+        for (size_t s = 0; s < num_strokes; ++s)
+        {
+            size_t tie = home_of(s);
+            for (const SplicePart &part : splice.strokes[s])
+                if (part.from_block && part.index < strokes.size())
+                {
+                    if (tie == npos)
+                        tie = part.index;
+                    else
+                        group[group_of(part.index)] = group_of(tie);
+                    if (part.index != home_of(s))
+                        moved_away[part.index] = 1;
+                }
+        }
+
+        // A stroke can be built when it takes the place of a block stroke, every part of it names
+        // its source and has two distinct points, and every part starts exactly where the part
+        // before it ends. When one stroke cannot be built, none of its group is: those block
+        // strokes keep their entities and the pieces in them stay in the later layer.
+        std::vector<char> group_broken(strokes.size(), 0);
+        if (splice.strokes.size() != splice.stroke_of_block.size())
+        {
+            // Some stroke has no block stroke to take the place of: nothing is built.
+            ++totals.broken;
+            std::fill(group_broken.begin(), group_broken.end(), char(1));
+        }
+        for (size_t s = 0; s < num_strokes; ++s)
+        {
+            const std::vector<SplicePart> &parts = splice.strokes[s];
+            bool sound = home_of(s) != npos && !parts.empty();
+            for (size_t k = 0; k < parts.size() && sound; ++k)
+                sound = source_of(parts[k]) != nullptr && has_two_distinct_points(parts[k].polyline) &&
+                        (k == 0 || parts[k - 1].polyline.points.back() == parts[k].polyline.points.front());
+            if (sound)
+                continue;
+            ++totals.broken;
+            if (home_of(s) != npos)
+                group_broken[group_of(home_of(s))] = 1;
+            for (const SplicePart &part : parts)
+                if (part.from_block && part.index < strokes.size())
+                    group_broken[group_of(part.index)] = 1;
+        }
+
+        // The result strokes of every block stroke, in the order they came back.
+        std::vector<std::vector<size_t>> strokes_of(strokes.size());
+        for (size_t s = 0; s < num_strokes; ++s)
+            if (home_of(s) != npos)
+                strokes_of[home_of(s)].emplace_back(s);
+
+        for (size_t b = 0; b < strokes.size(); ++b)
+        {
+            if (group_broken[group_of(b)])
+                continue;
+            if (strokes_of[b].empty())
+            {
+                // All of it sits in the strokes of other block strokes, or nothing came back for
+                // it and it stays.
+                if (moved_away[b])
+                    fate[b] = Fate::Replace;
+                continue;
+            }
+            // A stroke that came back as it went in, part for part and point for point, keeps its
+            // entity.
+            if (strokes_of[b].size() == 1 && splice.strokes[strokes_of[b].front()].size() == strokes[b].parts.size())
+            {
+                const std::vector<SplicePart> &parts = splice.strokes[strokes_of[b].front()];
+                bool same = true;
+                for (size_t k = 0; k < parts.size() && same; ++k)
+                    same = parts[k].from_block && parts[k].index == b && parts[k].sub == k &&
+                           parts[k].polyline == strokes[b].parts[k]->polyline;
+                if (same)
+                    continue;
+            }
+            // Every other stroke is a multi-path of plain paths, one per part, each with the
+            // attributes of the path it came from, so every part keeps its own flow.
+            fate[b] = Fate::Replace;
+            for (const size_t s : strokes_of[b])
+            {
+                ExtrusionMultiPath *stroke = new ExtrusionMultiPath();
+                stroke->paths.reserve(splice.strokes[s].size());
+                for (SplicePart &part : splice.strokes[s])
+                {
+                    const ExtrusionPath *source = source_of(part);
+                    if (!part.from_block)
+                        spliced[part.index] = 1;
+                    stroke->paths.emplace_back(std::move(part.polyline), source->attributes());
+                }
+                replacement[b].emplace_back(stroke);
+            }
+        }
+        for (size_t b = 0; b < strokes.size(); ++b)
+            any_replaced = any_replaced || fate[b] == Fate::Replace;
+    }
+
+    if (any_replaced)
+    {
+        // The block's lists are walked in the order the strokes were collected in, so the next
+        // stroke met is the next one collected. The new strokes go where the block stroke was, in
+        // its own list and never in a collection of their own, and the entity they replace is
+        // deleted. A collection left empty is deleted.
+        size_t next = 0;
+        std::function<void(ExtrusionEntitiesPtr &)> rebuild;
+        rebuild = [&strokes, &fate, &replacement, &next, &rebuild](ExtrusionEntitiesPtr &nested)
+        {
+            ExtrusionEntitiesPtr new_entities;
+            new_entities.reserve(nested.size());
+            for (ExtrusionEntity *entity : nested)
+            {
+                if (entity->is_collection())
+                {
+                    ExtrusionEntityCollection *collection = static_cast<ExtrusionEntityCollection *>(entity);
+                    rebuild(collection->entities);
+                    if (!collection->empty())
+                        new_entities.push_back(collection);
+                    else
+                        delete collection;
+                }
+                else if (next < strokes.size() && strokes[next].entity == entity)
+                {
+                    const size_t b = next++;
+                    if (fate[b] == Fate::Keep)
+                    {
+                        new_entities.push_back(entity);
+                    }
+                    else
+                    {
+                        new_entities.insert(new_entities.end(), replacement[b].begin(), replacement[b].end());
+                        delete entity;
+                    }
+                }
+                else
+                {
+                    new_entities.push_back(entity);
+                }
+            }
+            nested = std::move(new_entities);
+        };
+        rebuild(block_entities);
+
+        // A spliced piece prints with the block: it leaves the later layer. The lists the pieces
+        // were reported with are all still there, a collection is deleted only after the last
+        // piece is taken out.
+        for (size_t k = 0; k < offered.size(); ++k)
+            if (spliced[k])
+            {
+                WeldPiece &piece = pieces[offered[k]];
+                const auto it = std::find(piece.container->begin(), piece.container->end(), piece.path);
+                if (it == piece.container->end())
+                    continue;
+                piece.container->erase(it);
+                delete piece.path;
+                piece.path = nullptr;
+                ++num_moved;
+            }
+        std::function<void(ExtrusionEntitiesPtr &)> drop_empty;
+        drop_empty = [&drop_empty](ExtrusionEntitiesPtr &nested)
+        {
+            ExtrusionEntitiesPtr new_entities;
+            new_entities.reserve(nested.size());
+            for (ExtrusionEntity *entity : nested)
+            {
+                ExtrusionEntityCollection *collection = entity->is_collection()
+                                                            ? static_cast<ExtrusionEntityCollection *>(entity)
+                                                            : nullptr;
+                if (collection != nullptr)
+                    drop_empty(collection->entities);
+                if (collection != nullptr && collection->empty())
+                    delete collection;
+                else
+                    new_entities.push_back(entity);
+            }
+            nested = std::move(new_entities);
+        };
+        drop_empty(later_entities);
+        // `pieces` goes back holding the pieces that were left.
+        pieces.erase(std::remove_if(pieces.begin(), pieces.end(),
+                                    [](const WeldPiece &piece) { return piece.path == nullptr; }),
+                     pieces.end());
+    }
+
+    // What is left prints as an extrusion of its own.
+    totals.left += num_pieces - num_moved;
+}
+
+double extrusion_entities_length_mm(const ExtrusionEntitiesPtr &entities)
+{
+    double length = 0.;
+    for (const ExtrusionEntity *entity : entities)
+        if (entity->is_collection())
+            length += extrusion_entities_length_mm(static_cast<const ExtrusionEntityCollection *>(entity)->entities);
+        else
+            length += unscaled<double>(entity->length());
+    return length;
+}
+
+std::vector<size_t> support_layer_merge_order(const std::vector<coordf_t> &print_zs)
+{
+    // A layer is "below" another when its print z is more than EPSILON lower, the test the merge
+    // pairs layers by. Grouping from the lowest layer of each group keeps the order a strict weak
+    // ordering for any print z, and on layers where that test is transitive the groups are the
+    // layers it calls equal.
+    const auto below = [&print_zs](size_t a, size_t b)
+    {
+        return print_zs[a] < print_zs[b] - EPSILON;
+    };
+    std::vector<size_t> by_z(print_zs.size());
+    std::iota(by_z.begin(), by_z.end(), size_t(0));
+    std::sort(by_z.begin(), by_z.end(), [&print_zs](size_t a, size_t b)
+              { return print_zs[a] < print_zs[b] || (print_zs[a] == print_zs[b] && a < b); });
+    std::vector<size_t> group(print_zs.size(), 0);
+    size_t group_lowest = by_z.empty() ? 0 : by_z.front();
+    size_t num_group = 0;
+    for (const size_t idx : by_z)
+    {
+        if (below(group_lowest, idx))
+        {
+            ++num_group;
+            group_lowest = idx;
+        }
+        group[idx] = num_group;
+    }
+    std::vector<size_t> order(print_zs.size());
+    std::iota(order.begin(), order.end(), size_t(0));
+    std::sort(order.begin(), order.end(),
+              [&group](size_t a, size_t b) { return group[a] < group[b] || (group[a] == group[b] && a < b); });
+    return order;
+}
+
+namespace
+{
+// The own support settings of every object whose support step is running.
+std::mutex own_settings_mutex;
+std::unordered_map<const PrintObject *, SupportOwnSettings> own_settings_by_object;
+} // namespace
+
+SupportOwnSettingsScope::SupportOwnSettingsScope(const PrintObject &object) : m_object(object)
+{
+    std::scoped_lock<std::mutex> lock(own_settings_mutex);
+    own_settings_by_object[&object] = SupportOwnSettings{object.config().support_material_auto.value,
+                                                         object.config().support_material_style.value};
+}
+
+SupportOwnSettingsScope::~SupportOwnSettingsScope()
+{
+    std::scoped_lock<std::mutex> lock(own_settings_mutex);
+    own_settings_by_object.erase(&m_object);
+}
+
+t_config_option_keys support_config_diff(const PrintObjectConfig &config, const PrintObjectConfig &new_config,
+                                         const SupportOwnSettings *own)
+{
+    if (own == nullptr)
+        return config.diff(new_config);
+    t_config_option_keys diff;
+    for (const t_config_option_key &key : config.keys())
+    {
+        bool differs = false;
+        if (key == "support_material_auto")
+            differs = own->support_material_auto != new_config.support_material_auto.value;
+        else if (key == "support_material_style")
+            differs = own->support_material_style != new_config.support_material_style.value;
+        else
+        {
+            const ConfigOption *option = config.option(key);
+            const ConfigOption *new_option = new_config.option(key);
+            differs = option != nullptr && new_option != nullptr && *option != *new_option;
+        }
+        if (differs)
+            diff.emplace_back(key);
+    }
+    return diff;
+}
+
+t_config_option_keys object_config_diff(const PrintObject &object, const PrintObjectConfig &new_config)
+{
+    // Held while the object's config is read. The scope around the step's writes cannot begin or end
+    // meanwhile, and while it lives the two settings are taken from it, never from the config.
+    std::scoped_lock<std::mutex> lock(own_settings_mutex);
+    const auto it = own_settings_by_object.find(&object);
+    const SupportOwnSettings *own = it == own_settings_by_object.end() ? nullptr : &it->second;
+    // An edit compared while the object's support step was running. Counted outside a slice.
+    if (own != nullptr)
+        DBG_COUNT_LOAD("SUPPORT_OWN_SETTINGS_COMPARED");
+    return support_config_diff(object.config(), new_config, own);
+}
+
+SupportMaterialStyle object_support_style(const PrintObject &object)
+{
+    // The step cannot begin or end while the lock is held, so the config is read only when no pass has written
+    // over it
+    std::scoped_lock<std::mutex> lock(own_settings_mutex);
+    const auto it = own_settings_by_object.find(&object);
+    return it == own_settings_by_object.end() ? object.config().support_material_style.value
+                                              : it->second.support_material_style;
+}
+
 // Support layer that is covered by some form of dense interface.
 static constexpr const std::initializer_list<SupporLayerType> support_types_interface{SupporLayerType::RaftInterface,
                                                                                       SupporLayerType::BottomContact,
@@ -2139,7 +3038,9 @@ SupportGeneratorLayersPtr generate_support_layers(PrintObject &object, const Sup
     std::sort(layers_sorted.begin(), layers_sorted.end(), [](auto *l1, auto *l2) { return *l1 < *l2; });
     int layer_id = 0;
     int layer_id_interface = 0;
-    assert(object.support_layers().empty());
+    // The object may already hold the support layers of an earlier pass. This call appends its
+    // own after them and looks only among its own for the layer under a contact.
+    const size_t num_prior_support_layers = object.support_layers().size();
     for (size_t i = 0; i < layers_sorted.size();)
     {
         // Find the last layer with roughly the same print_z, find the minimum layer height of all.
@@ -2184,8 +3085,9 @@ SupportGeneratorLayersPtr generate_support_layers(PrintObject &object, const Sup
             if (this_layer_contacts_only)
             {
                 // Find a supporting layer for its interface ID.
-                for (auto it = object.support_layers().rbegin(); it != object.support_layers().rend(); ++it)
-                    if (const SupportLayer &other_layer = **it;
+                const SupportLayerPtrs &installed = object.support_layers();
+                for (size_t k = installed.size(); k > num_prior_support_layers; --k)
+                    if (const SupportLayer &other_layer = *installed[k - 1];
                         std::abs(other_layer.print_z - top_contact_bottom_z) < EPSILON)
                     {
                         // other_layer supports this top contact layer. Assign a different support interface direction to this layer
@@ -2209,7 +3111,7 @@ void generate_support_toolpaths(SupportLayerPtrs &support_layers, const PrintObj
                                 const SupportGeneratorLayersPtr &intermediate_layers,
                                 const SupportGeneratorLayersPtr &interface_layers,
                                 const SupportGeneratorLayersPtr &base_interface_layers, const bool baobab,
-                                const BaobabCanopyFootprints *baobab_canopy_footprints)
+                                const BaobabCanopyFootprints *baobab_canopy_footprints, const bool record_regions)
 {
     if (baobab && debug_enabled(DBG_BAOBAB))
     {
@@ -2378,13 +3280,24 @@ void generate_support_toolpaths(SupportLayerPtrs &support_layers, const PrintObj
     //    const coordf_t link_max_length_factor = 3.;
     const coordf_t link_max_length_factor = 0.;
 
+    // A pass that runs after another pass of the object is given its own layers only, so the
+    // object holds more support layers than this call draws on.
+    const bool after_another_pass = !support_layers.empty() && support_layers.front()->object() != nullptr &&
+                                    support_layers.front()->object()->support_layers().size() > support_layers.size();
+    // The support layers of the passes that ran before this one. The object adds each pass's layers
+    // after those of the passes before it.
+    const SupportLayerPtrs *earlier_layers = after_another_pass ? &support_layers.front()->object()->support_layers()
+                                                                : nullptr;
+    const size_t num_earlier_layers = after_another_pass ? earlier_layers->size() - support_layers.size() : 0;
+
     // Insert the raft base layers.
     auto n_raft_layers = std::min<size_t>(support_layers.size(), std::max(0, int(slicing_params.raft_layers()) - 1));
 
     tbb::parallel_for(
         tbb::blocked_range<size_t>(0, n_raft_layers),
         [&support_layers, &raft_layers, &intermediate_layers, &config, &support_params, &slicing_params, &bbox_object,
-         link_max_length_factor](const tbb::blocked_range<size_t> &range)
+         link_max_length_factor, earlier_layers, num_earlier_layers,
+         record_regions](const tbb::blocked_range<size_t> &range)
         {
             for (size_t support_layer_id = range.begin(); support_layer_id < range.end(); ++support_layer_id)
             {
@@ -2409,14 +3322,59 @@ void generate_support_toolpaths(SupportLayerPtrs &support_layers, const PrintObj
                                                     ? intermediate_layers[support_layer_id]->polygons
                                                     : Polygons();
 
+                // An object has one raft, drawn by the first pass that reaches each place. A pass that
+                // runs after another fills only the part of its raft that the rafts of the earlier passes
+                // do not already fill at this height. Its own trees through the raft are drawn whole.
+                Polygons earlier_raft;
+                for (size_t i = 0; i < num_earlier_layers; ++i)
+                    if (const SupportLayer *earlier = (*earlier_layers)[i];
+                        earlier != nullptr && !earlier->raft_filled.empty() &&
+                        std::abs(earlier->print_z - support_layer.print_z) < EPSILON)
+                        polygons_append(earlier_raft, to_polygons(earlier->raft_filled));
+                // On a raft interface layer, contact_polygons are the areas of the support columns.
+                const Polygons no_columns;
+                const Polygons &columns_own = raft_layer.contact_polygons == nullptr ? no_columns
+                                                                                     : *raft_layer.contact_polygons;
+                const bool fills_columns = support_layer_id > 0 && support_layer_id >= slicing_params.base_raft_layers;
+                Polygons raft_trimmed, columns_trimmed;
+                if (!earlier_raft.empty())
+                {
+                    raft_trimmed = diff(raft_layer.polygons, earlier_raft);
+                    double removed = area(intersection(raft_layer.polygons, earlier_raft));
+                    if (fills_columns && !columns_own.empty())
+                    {
+                        columns_trimmed = diff(columns_own, earlier_raft);
+                        removed += area(intersection(columns_own, earlier_raft));
+                    }
+                    removed *= SCALING_FACTOR * SCALING_FACTOR;
+                    // A sliver under 0.01 mm2 is not counted.
+                    if (removed > 0.01)
+                    {
+                        DBG_COUNT("SUPPORT_RAFT_TRIMMED_EARLIER_PASS");
+                        dbg_log(DBG_SUPPORT, support_layer.print_z, "SUPPORT-RAFT",
+                                "trimmed earlier_pass raft_layer=%zu removed=%.1f", support_layer_id, removed);
+                    }
+                }
+                const Polygons &raft_polygons = earlier_raft.empty() ? raft_layer.polygons : raft_trimmed;
+                const Polygons &columns = earlier_raft.empty() ? columns_own : columns_trimmed;
+                const Polygons &to_infill_polygons = (support_layer_id < slicing_params.base_raft_layers)
+                                                         ? raft_polygons
+                                                         : columns;
+                // Records where this layer's raft is drawn, for the passes that run after this one.
+                if (record_regions)
+                {
+                    Polygons filled = raft_polygons;
+                    if (support_layer_id > 0)
+                    {
+                        polygons_append(filled, to_infill_polygons);
+                        polygons_append(filled, tree_polygons);
+                    }
+                    support_layer.raft_filled = union_ex(filled);
+                }
+
                 // Print the support base below the support columns, or the support base for the support columns plus the contacts.
                 if (support_layer_id > 0)
                 {
-                    const Polygons &to_infill_polygons =
-                        (support_layer_id < slicing_params.base_raft_layers) ? raft_layer.polygons :
-                                                                             // contact_polygons carries the support
-                            // column areas on raft interface layers
-                            ((raft_layer.contact_polygons == nullptr) ? Polygons() : *raft_layer.contact_polygons);
                     // Trees may cut through the raft layers down to a print bed.
                     Flow flow(float(support_params.support_material_flow.width()), float(raft_layer.height),
                               support_params.support_material_flow.nozzle_diameter());
@@ -2474,7 +3432,7 @@ void generate_support_toolpaths(SupportLayerPtrs &support_layers, const PrintObj
                     // Destination
                     support_layer.support_fills.entities,
                     // Regions to fill
-                    tree_polygons.empty() ? raft_layer.polygons : diff(raft_layer.polygons, tree_polygons),
+                    tree_polygons.empty() ? raft_polygons : diff(raft_polygons, tree_polygons),
                     // Filler and its parameters
                     filler, density,
                     // Extrusion parameters
@@ -2516,12 +3474,23 @@ void generate_support_toolpaths(SupportLayerPtrs &support_layers, const PrintObj
     };
     std::vector<LayerCache> layer_caches(support_layers.size());
 
+    // The object's position among the print's objects: the number its debug geometry records carry.
+    size_t baobab_object_idx = 0;
+    if (baobab && !support_layers.empty() && support_layers.front()->object() != nullptr)
+        for (const PrintObject *other : support_layers.front()->object()->print()->objects())
+        {
+            if (other == support_layers.front()->object())
+                break;
+            ++baobab_object_idx;
+        }
+
     tbb::parallel_for(
         tbb::blocked_range<size_t>(n_raft_layers, support_layers.size()),
         [&config, &slicing_params, &support_params, &support_layers, &bottom_contacts, &top_contacts,
          &intermediate_layers, &interface_layers, &base_interface_layers, &layer_caches, &loop_interface_processor,
          &bbox_object, &angles, n_raft_layers, link_max_length_factor, baobab, &baobab_fill, &baobab_interiors,
-         &baobab_layer_of, baobab_fill_layers](const tbb::blocked_range<size_t> &range)
+         &baobab_layer_of, baobab_fill_layers, after_another_pass, record_regions,
+         baobab_object_idx](const tbb::blocked_range<size_t> &range)
         {
             // Indices of the 1st layer in their respective container at the support layer height.
             size_t idx_layer_bottom_contact = size_t(-1);
@@ -2605,6 +3574,19 @@ void generate_support_toolpaths(SupportLayerPtrs &support_layers, const PrintObj
                 if (idx_layer_intermediate < intermediate_layers.size() &&
                     intermediate_layers[idx_layer_intermediate]->print_z < support_layer.print_z + EPSILON)
                     base_layer.layer = intermediate_layers[idx_layer_intermediate];
+
+                // The base layer of a pass that draws its base as sparse lines, and its polygons as
+                // they stand before a contact is merged into them: merging rewrites the layer's
+                // polygons. A tree pass draws its base as loops and keeps neither, and neither is kept
+                // when no other pass will read them.
+                const SupportGeneratorLayer *sparse_base_layer = nullptr;
+                Polygons sparse_base_polygons;
+                if (record_regions && !baobab && config.support_material_style.value != smsOrganic &&
+                    base_layer.layer != nullptr)
+                {
+                    sparse_base_layer = base_layer.layer;
+                    sparse_base_polygons = base_layer.layer->polygons;
+                }
 
                 // This layer is a raft contact layer. Any contact polygons at this layer are raft contacts.
                 bool raft_layer = slicing_params.interface_raft_layers && top_contact_layer.layer &&
@@ -2885,7 +3867,8 @@ void generate_support_toolpaths(SupportLayerPtrs &support_layers, const PrintObj
                                 }
                             }
                         baobab_generate_paths(base_layer.extrusions, base_layer.polygons_to_extrude(), flow,
-                                              support_params, support_layer_id, fill);
+                                              support_params, support_layer_id, fill, base_layer.layer->print_z,
+                                              baobab_object_idx);
                         done = true;
                     }
                     else if (config.support_material_style == SupportMaterialStyle::smsOrganic)
@@ -2895,6 +3878,9 @@ void generate_support_toolpaths(SupportLayerPtrs &support_layers, const PrintObj
                         // grid/snug supports. No special handling needed here for base layer.
                         tree_supports_generate_paths(base_layer.extrusions, base_layer.polygons_to_extrude(), flow,
                                                      support_params);
+                        // What this layer draws as tree loops, for a later tree pass to merge with.
+                        if (record_regions)
+                            support_layer.tree_base_islands = union_ex(base_layer.polygons_to_extrude());
                         done = true;
                     }
                     if (!done)
@@ -2924,6 +3910,11 @@ void generate_support_toolpaths(SupportLayerPtrs &support_layers, const PrintObj
                                         area(polygons_for_fill) * SCALING_FACTOR * SCALING_FACTOR,
                                         baobab_wkt(union_ex(polygons_for_fill)).c_str());
                         }
+                        // The sparse base this layer draws is recorded for the later passes of the
+                        // object. Not the flange, and not a contact that took the place of a missing
+                        // base.
+                        const bool record_sparse_base = base_layer.layer->bottom_z >= EPSILON &&
+                                                        base_layer.layer == sparse_base_layer;
                         fill_expolygons_with_sheath_generate_paths(
                             // Destination
                             base_layer.extrusions,
@@ -2933,8 +3924,27 @@ void generate_support_toolpaths(SupportLayerPtrs &support_layers, const PrintObj
                             filler, density,
                             // Extrusion parameters
                             ExtrusionRole::SupportMaterial, flow, sheath, no_sort,
-                            support_params.prefer_clockwise_movements, base_layer.layer->print_z, dbg_flange);
+                            support_params.prefer_clockwise_movements, base_layer.layer->print_z, dbg_flange,
+                            // The region the lines are drawn in
+                            record_sparse_base ? &support_layer.sparse_base_filled : nullptr);
+                        // The base as it was before any contact joined it.
+                        if (record_sparse_base)
+                            support_layer.sparse_base_islands = union_ex(sparse_base_polygons);
                     }
+                }
+
+                // What this layer prints other than its base, for the sparse base of an earlier pass to
+                // give way to. A contact that was merged into the base above is drawn as base and is
+                // left out. Taken here, while the base interface is still an item of its own.
+                if (after_another_pass)
+                {
+                    Polygons not_base;
+                    for (const SupportGeneratorLayerExtruded *item :
+                         {&bottom_contact_layer, &top_contact_layer, &interface_layer, &base_interface_layer})
+                        if (!item->empty())
+                            item->polygons_append(not_base);
+                    if (!not_base.empty())
+                        support_layer.interface_islands = union_ex(not_base);
                 }
 
                 // Merge base_interface_layers to base_layers to avoid unneccessary retractions

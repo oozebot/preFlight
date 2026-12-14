@@ -12,7 +12,10 @@
 #include "LocalesUtils.hpp"
 #include "luminary/platform/concurrency/Thread.hpp"
 #include "luminary/core/format.hpp"
+#include "luminary/core/diagnostics/DebugCounters.hpp"
 
+#include <cerrno>
+#include <system_error>
 #include <utility>
 #include <vector>
 #include <stdexcept>
@@ -147,6 +150,18 @@ void AppConfig::set_defaults()
 
         if (get("use_binary_gcode_when_supported").empty())
             set("use_binary_gcode_when_supported", "1");
+
+        // The Send to printer dialog lists the printer's folders for hosts that support it
+        if (get("printhost_folder_browser").empty())
+            set("printhost_folder_browser", "1");
+
+        // Resting the pointer on the Export G-code button opens its menu
+        if (get("export_menu_on_hover").empty())
+            set("export_menu_on_hover", "1");
+
+        // The Export G-code button opens its menu, Save locally included, rather than sending in one click
+        if (get("export_button_one_click").empty())
+            set("export_button_one_click", "0");
 
         if (get("notify_release").empty())
             set("notify_release", "all"); // or "none" or "release"
@@ -625,9 +640,26 @@ void AppConfig::save()
     // One empty line before the MD5 sum.
     config_ss << std::endl;
 
+    // A failed save keeps the config dirty, so a later save tries again; a run of failures logs one line
+    const auto save_failed = [this](const std::string &why)
+    {
+        if (!m_save_failed)
+        {
+            DBG_COUNT_LOAD("APPCONFIG_SAVE_FAILED");
+            BOOST_LOG_TRIVIAL(error) << "Saving the application config failed: " << why
+                                     << "; the changes are kept for the next save";
+        }
+        m_save_failed = true;
+    };
+
     std::string config_str = config_ss.str();
     boost::nowide::ofstream c;
     c.open(path_pid, std::ios::out | std::ios::trunc);
+    if (!c.is_open())
+    {
+        save_failed("cannot open " + path_pid + " (" + std::generic_category().message(errno) + ")");
+        return;
+    }
     c << config_str;
 #ifdef WIN32
     // WIN32 specific: The final "rename_file()" call is not safe in case of an application crash, there is no atomic "rename file" API
@@ -636,6 +668,12 @@ void AppConfig::save()
     c << appconfig_md5_hash_line(config_str);
 #endif
     c.close();
+    // A partly written file (a full disk) is never backed up or moved over the config
+    if (c.fail())
+    {
+        save_failed("cannot write " + path_pid + " (" + std::generic_category().message(errno) + ")");
+        return;
+    }
 
 #ifdef WIN32
     // Make a backup of the configuration file before copying it to the final destination.
@@ -650,7 +688,14 @@ void AppConfig::save()
     // Rename the config atomically.
     // On Windows, the rename is likely NOT atomic, thus it may fail if preFlight crashes on another thread in the meanwhile.
     // To cope with that, we already made a backup of the config on Windows.
-    rename_file(path_pid, path);
+    if (const std::error_code ec = rename_file(path_pid, path))
+    {
+        save_failed("cannot rename " + path_pid + " to " + path + " (" + ec.message() + ")");
+        return;
+    }
+    if (m_save_failed)
+        BOOST_LOG_TRIVIAL(info) << "Saving the application config succeeded after a failure";
+    m_save_failed = false;
     m_dirty = false;
 }
 

@@ -1,3 +1,7 @@
+#/|/ Copyright (c) preFlight 2025+ oozeBot, LLC
+#/|/
+#/|/ Released under AGPLv3 or higher
+#/|/
 """Custom fan speed curves based on layer height and feature type.
 
 Sample script - adjust the fan curve and role overrides for your

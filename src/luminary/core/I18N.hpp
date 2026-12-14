@@ -32,6 +32,22 @@ inline std::string translate(const char *ptr)
 {
     return (translate_fn == nullptr) ? std::string(ptr) : (*translate_fn)(ptr);
 }
+// The UI layer sets this callback at runtime. It returns the translation of a text in the plural form the interface
+// language uses for the count n.
+typedef std::string (*translate_plural_fn_type)(const char *singular, const char *plural, unsigned int n);
+extern translate_plural_fn_type translate_plural_fn;
+inline void set_translate_plural_callback(translate_plural_fn_type fn)
+{
+    translate_plural_fn = fn;
+}
+// Returns the callback's text for the count n. Without a callback it returns the English form: the singular for a
+// count of 1 and the plural for any other count.
+inline std::string translate_plural(const char *singular, const char *plural, unsigned int n)
+{
+    if (translate_plural_fn == nullptr)
+        return std::string(n == 1 ? singular : plural);
+    return (*translate_plural_fn)(singular, plural, n);
+}
 } // namespace I18N
 
 } // namespace Luminary
@@ -55,6 +71,10 @@ namespace
 [[maybe_unused]] std::string _u8L(const char *s)
 {
     return Luminary::I18N::translate(s);
+}
+[[maybe_unused]] std::string _u8L_PLURAL(const char *singular, const char *plural, unsigned int n)
+{
+    return Luminary::I18N::translate_plural(singular, plural, n);
 }
 } // namespace
 #endif

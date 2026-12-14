@@ -34,11 +34,15 @@
 #include <cstdlib>
 
 #include "TreeSupportCommon.hpp"
+#include "TreeBaseMerge.hpp"
 #include "luminary/supports/backend/SupportCommon.hpp"
 #include "luminary/supports/organic/OrganicSupport.hpp"
 #include "luminary/supports/baobab/BaobabSupport.hpp"
+#include "luminary/supports/baobab/BaobabHoles.hpp"
+#include "luminary/supports/baobab/BaobabSpan.hpp"
 #include "luminary/core/diagnostics/DebugCounters.hpp"
 #include "luminary/core/diagnostics/DebugOutput.hpp"
+#include "luminary/geometry/diagnostics/DebugGeom.hpp"
 #include "luminary/geometry/index/AABBTreeIndirect.hpp"
 #include "luminary/model/build_volume/BuildVolume.hpp"
 #include "luminary/geometry/index/EdgeGrid.hpp"
@@ -216,6 +220,16 @@ static std::vector<std::pair<TreeSupportSettings, std::vector<size_t>>> group_me
                                                                                  : TriangleStateType::ORGANIC_ENFORCER,
                                                   enforcers_layers);
     print_object.project_and_append_custom_facets(false, TriangleStateType::BLOCKER, blockers_layers);
+    // Facets painted for the other support types: Snug, Grid and the tree type this pass does not
+    // drive. A pass that supports the automatic overhangs leaves what lies under that paint to the
+    // pass it belongs to.
+    std::vector<Polygons> other_paint_layers;
+    if (support_auto)
+        for (const TriangleStateType type : {TriangleStateType::ENFORCER, TriangleStateType::GRID_ENFORCER,
+                                             is_baobab_object(print_object) ? TriangleStateType::ORGANIC_ENFORCER
+                                                                            : TriangleStateType::BAOBAB_ENFORCER})
+            if (print_object.has_painted_enforcers(type))
+                print_object.project_and_append_custom_facets(false, type, other_paint_layers);
     // enforce_layers only applies when supports are actually being generated
     // (auto or painted); without either, it should not create standalone support.
     const bool has_enforcers = std::any_of(enforcers_layers.begin(), enforcers_layers.end(),
@@ -245,7 +259,7 @@ static std::vector<std::pair<TreeSupportSettings, std::vector<size_t>>> group_me
     const double painted_max_slope_deg = 75.;
     tbb::parallel_for(
         tbb::blocked_range<LayerIndex>(1, num_overhang_layers),
-        [&print_object, &config, &print_config, &enforcers_layers, &blockers_layers, support_auto,
+        [&print_object, &config, &print_config, &enforcers_layers, &blockers_layers, &other_paint_layers, support_auto,
          effective_enforce_layers, support_threshold_auto, tan_threshold, enforcer_overhang_offset, num_raft_layers,
          &throw_on_cancel, &out, &painted_layers, &painted_dropped_small,
          painted_max_slope_deg](const tbb::blocked_range<LayerIndex> &range)
@@ -286,6 +300,12 @@ static std::vector<std::pair<TreeSupportSettings, std::vector<size_t>>> group_me
                     }
                     if (!(enforced_layer || blockers_layers.empty() || blockers_layers[layer_id].empty()))
                         overhangs = diff(overhangs, blockers_layers[layer_id], ApplySafetyOffset::Yes);
+                    // An automatic overhang under another support type's paint is that type's to
+                    // support. The projection is a strip between two slices, so it is expanded to
+                    // leave no narrow residue of the overhang beside it.
+                    if (!other_paint_layers.empty() && !other_paint_layers[layer_id].empty())
+                        overhangs = diff(overhangs,
+                                         expand(union_(other_paint_layers[layer_id]), float(1000. * SCALED_EPSILON)));
                     if (config.dont_support_bridges)
                     {
                         for (const LayerRegion *layerm : current_layer.regions())
@@ -434,9 +454,8 @@ static std::vector<std::pair<TreeSupportSettings, std::vector<size_t>>> group_me
 {
     // calculate top most layer that is relevant for support
     LayerIndex max_layer = 0;
-    for (size_t object_id : object_ids)
+    for ([[maybe_unused]] size_t object_id : object_ids)
     {
-        const PrintObject &print_object = *print.get_object(object_id);
         const int num_raft_layers = int(config.raft_layers.size());
         const int num_layers = std::min<int>(int(config.support_layer_zs.size()) + num_raft_layers,
                                              int(overhangs.size()));
@@ -3690,487 +3709,6 @@ static void create_nodes_from_area(const TreeModelVolumes &volumes, const TreeSu
 #endif // NDEBUG
 }
 
-// For producing circular / elliptical areas from SupportElements (one DrawArea per one SupportElement)
-// and for smoothing those areas along the tree branches.
-struct DrawArea
-{
-    // Element to be processed.
-    SupportElement *element;
-    // Element below, if there is such an element. nullptr if element is a root of a tree.
-    SupportElement *child_element;
-    // Polygons to be extruded for this element.
-    Polygons polygons;
-};
-
-/*!
- * \brief Draws circles around result_on_layer points of the influence areas
- *
- * \param linear_data[in] All currently existing influence areas with the layer they are on
- * \param layer_tree_polygons[out] Resulting branch areas with the layerindex they appear on. layer_tree_polygons.size() has to be at least linear_data.size() as each Influence area in linear_data will save have at least one (that's why it's a vector<vector>) corresponding branch area in layer_tree_polygons.
- * \param inverse_tree_order[in] A mapping that returns the child of every influence area.
- */
-static void generate_branch_areas(const TreeModelVolumes &volumes, const TreeSupportSettings &config,
-                                  const std::vector<SupportElements> &move_bounds, std::vector<DrawArea> &linear_data,
-                                  std::function<void()> throw_on_cancel)
-{
-    // Pre-generate a circle with correct diameter so that we don't have to recompute those (co)sines every time.
-    const Polygon branch_circle = make_circle(config.branch_radius, SUPPORT_TREE_CIRCLE_RESOLUTION);
-
-    tbb::parallel_for(
-        tbb::blocked_range<size_t>(0, linear_data.size()),
-        [&volumes, &config, &move_bounds, &linear_data, &branch_circle,
-         &throw_on_cancel](const tbb::blocked_range<size_t> &range)
-        {
-            for (size_t idx = range.begin(); idx < range.end(); ++idx)
-            {
-                DrawArea &draw_area = linear_data[idx];
-                const LayerIndex layer_idx = draw_area.element->state.layer_idx;
-                const coord_t radius = support_element_radius(config, *draw_area.element);
-                bool parent_uses_min = false;
-
-                // Calculate multiple ovalized circles, to connect with every parent and child. Also generate regular circle for the current layer. Merge all these into one area.
-                std::vector<std::pair<Point, coord_t>> movement_directions{
-                    std::pair<Point, coord_t>(Point(0, 0), radius)};
-                if (!draw_area.element->state.skip_ovalisation)
-                {
-                    if (draw_area.child_element != nullptr)
-                    {
-                        const Point movement = draw_area.child_element->state.result_on_layer -
-                                               draw_area.element->state.result_on_layer;
-                        movement_directions.emplace_back(movement, radius);
-                    }
-                    const SupportElements *layer_above = layer_idx + 1 < LayerIndex(move_bounds.size())
-                                                             ? &move_bounds[layer_idx + 1]
-                                                             : nullptr;
-                    for (int32_t parent_idx : draw_area.element->parents)
-                    {
-                        const SupportElement &parent = (*layer_above)[parent_idx];
-                        const Point movement = parent.state.result_on_layer - draw_area.element->state.result_on_layer;
-                        movement_directions.emplace_back(movement, std::max(support_element_radius(config, parent),
-                                                                            config.support_line_width));
-                        parent_uses_min |= parent.state.use_min_xy_dist;
-                    }
-                }
-
-                const Polygons &collision = volumes.getCollision(0, layer_idx,
-                                                                 parent_uses_min ||
-                                                                     draw_area.element->state.use_min_xy_dist);
-                auto generateArea = [&collision, &draw_area, &branch_circle, branch_radius = config.branch_radius,
-                                     support_line_width = config.support_line_width,
-                                     &movement_directions](coord_t aoffset, double &max_speed)
-                {
-                    Polygons poly;
-                    max_speed = 0;
-                    for (std::pair<Point, coord_t> movement : movement_directions)
-                    {
-                        max_speed = std::max(max_speed, movement.first.cast<double>().norm());
-
-                        // Visualization: https://jsfiddle.net/0zvcq39L/2/
-                        // Ovalizes the circle to an ellipse, that contains both old center and new target position.
-                        double used_scale = (movement.second + aoffset) / (1.0 * branch_radius);
-                        Point center_position = draw_area.element->state.result_on_layer + movement.first / coord_t(2);
-                        const double moveX = movement.first.x() / (used_scale * branch_radius);
-                        const double moveY = movement.first.y() / (used_scale * branch_radius);
-                        const double vsize_inv = 0.5 / (0.01 + std::sqrt(moveX * moveX + moveY * moveY));
-
-                        double matrix[] = {
-                            used_scale * (1 + moveX * moveX * vsize_inv),
-                            used_scale * (0 + moveX * moveY * vsize_inv),
-                            used_scale * (0 + moveX * moveY * vsize_inv),
-                            used_scale * (1 + moveY * moveY * vsize_inv),
-                        };
-                        Polygon circle;
-                        for (Point vertex : branch_circle)
-                            circle.points.emplace_back(center_position +
-                                                       Point(matrix[0] * vertex.x() + matrix[1] * vertex.y(),
-                                                             matrix[2] * vertex.x() + matrix[3] * vertex.y()));
-                        poly.emplace_back(std::move(circle));
-                    }
-
-                    // Rounding errors can leave a branch a little further from the model than it has
-                    // to be, which puts the tip slightly off the overhang in x and y. The small
-                    // offset below takes that back; elsewhere 0.05mm is not noticeable.
-                    poly = diff_clipped(offset(union_(poly), std::min(coord_t(50), support_line_width / 4),
-                                               JoinType::Miter, 1.2),
-                                        collision);
-                    return poly;
-                };
-
-                // Ensure branch area will not overlap with model/collision. This can happen because of e.g. ovalization or increase_until_radius.
-                double max_speed;
-                Polygons polygons = generateArea(0, max_speed);
-                const bool fast_relative_movement = max_speed > radius * 0.75;
-
-                if (fast_relative_movement ||
-                    support_element_radius(config, *draw_area.element) -
-                            support_element_collision_radius(config, draw_area.element->state) >
-                        config.support_line_width)
-                {
-                    // Simulate the path the nozzle will take on the outermost wall.
-                    // If multiple parts exist, the outer line will not go all around the support part potentially causing support material to be printed mid air.
-                    ExPolygons nozzle_path = offset_ex(polygons, -config.support_line_width / 2);
-                    if (nozzle_path.size() > 1)
-                    {
-                        // Just try to make the area a tiny bit larger.
-                        polygons = generateArea(config.support_line_width / 2, max_speed);
-                        nozzle_path = offset_ex(polygons, -config.support_line_width / 2);
-                        // If larger area did not fix the problem, all parts off the nozzle path that do not contain the center point are removed, hoping for the best.
-                        if (nozzle_path.size() > 1)
-                        {
-                            ExPolygons polygons_with_correct_center;
-                            for (ExPolygon &part : nozzle_path)
-                            {
-                                bool drop = false;
-                                if (!part.contains(draw_area.element->state.result_on_layer))
-                                {
-                                    // try a fuzzy inside as sometimes the point should be on the border, but is not because of rounding errors...
-                                    Point pt = draw_area.element->state.result_on_layer;
-                                    move_inside(to_polygons(part), pt, 0);
-                                    drop = (draw_area.element->state.result_on_layer - pt).cast<double>().norm() >=
-                                           scaled<double>(0.025);
-                                }
-                                if (!drop)
-                                    polygons_with_correct_center.emplace_back(std::move(part));
-                            }
-                            // Increase the area again, to ensure the nozzle path when calculated later is very similar to the one assumed above.
-                            assert(contains(polygons, draw_area.element->state.result_on_layer));
-                            polygons = diff_clipped(
-                                offset(polygons_with_correct_center, config.support_line_width / 2, JoinType::Miter,
-                                       1.2),
-                                // Clipping may split the region again, undoing the single part selection above.
-                                collision);
-                        }
-                    }
-                }
-
-                draw_area.polygons = std::move(polygons);
-
-                throw_on_cancel();
-            }
-        });
-}
-
-/*!
- * \brief Applies some smoothing to the outer wall, intended to smooth out sudden jumps as they can happen when a branch moves though a hole.
- *
- * \param layer_tree_polygons[in,out] Resulting branch areas with the layerindex they appear on.
- */
-static void smooth_branch_areas(const TreeSupportSettings &config, std::vector<SupportElements> &move_bounds,
-                                std::vector<DrawArea> &linear_data, const std::vector<size_t> &linear_data_layers,
-                                std::function<void()> throw_on_cancel)
-{
-    const coord_t max_radius_change_per_layer =
-        1 + config.support_line_width /
-                2; // this is the upper limit a radius may change per layer. +1 to avoid rounding errors
-
-    // smooth upwards
-    for (LayerIndex layer_idx = 0; layer_idx < LayerIndex(move_bounds.size()) - 1; ++layer_idx)
-    {
-        const size_t processing_base = linear_data_layers[layer_idx];
-        const size_t processing_base_above = linear_data_layers[layer_idx + 1];
-        const SupportElements &layer_above = move_bounds[layer_idx + 1];
-        tbb::parallel_for(
-            tbb::blocked_range<size_t>(0, processing_base_above - processing_base),
-            [&](const tbb::blocked_range<size_t> &range)
-            {
-                for (size_t processing_idx = range.begin(); processing_idx < range.end(); ++processing_idx)
-                {
-                    DrawArea &draw_area = linear_data[processing_base + processing_idx];
-                    assert(draw_area.element->state.layer_idx == layer_idx);
-                    double max_outer_wall_distance = 0;
-                    bool do_something = false;
-                    for (int32_t parent_idx : draw_area.element->parents)
-                    {
-                        const SupportElement &parent = layer_above[parent_idx];
-                        assert(parent.state.layer_idx == layer_idx + 1);
-                        if (support_element_radius(config, parent) != support_element_collision_radius(config, parent))
-                        {
-                            do_something = true;
-                            max_outer_wall_distance = std::max(max_outer_wall_distance,
-                                                               (draw_area.element->state.result_on_layer -
-                                                                parent.state.result_on_layer)
-                                                                       .cast<double>()
-                                                                       .norm() -
-                                                                   (support_element_radius(config, *draw_area.element) -
-                                                                    support_element_radius(config, parent)));
-                        }
-                    }
-                    max_outer_wall_distance +=
-                        max_radius_change_per_layer; // As this change is a bit larger than what usually appears, lost radius can be slowly reclaimed over the layers.
-                    if (do_something)
-                    {
-                        assert(contains(draw_area.polygons, draw_area.element->state.result_on_layer));
-                        Polygons max_allowed_area = offset(draw_area.polygons, float(max_outer_wall_distance),
-                                                           JoinType::Miter, 1.2);
-                        for (int32_t parent_idx : draw_area.element->parents)
-                        {
-                            const SupportElement &parent = layer_above[parent_idx];
-#ifndef NDEBUG
-                            assert(parent.state.layer_idx == layer_idx + 1);
-                            assert(contains(linear_data[processing_base_above + parent_idx].polygons,
-                                            parent.state.result_on_layer));
-                            double radius_increase = support_element_radius(config, *draw_area.element) -
-                                                     support_element_radius(config, parent);
-                            assert(radius_increase >= 0);
-                            double shift = (draw_area.element->state.result_on_layer - parent.state.result_on_layer)
-                                               .cast<double>()
-                                               .norm();
-                            assert(shift < radius_increase + 2. * config.maximum_move_distance_slow);
-#endif // NDEBUG
-                            if (support_element_radius(config, parent) !=
-                                support_element_collision_radius(config, parent))
-                            {
-                                // No other element on this layer than the current one may be connected to &parent,
-                                // thus it is safe to update parent's DrawArea directly.
-                                Polygons &dst = linear_data[processing_base_above + parent_idx].polygons;
-                                if (!dst.empty())
-                                {
-                                    dst = intersection(dst, max_allowed_area);
-                                }
-                            }
-                        }
-                    }
-                    throw_on_cancel();
-                }
-            });
-    }
-
-    // smooth downwards
-    for (auto &element : move_bounds.back())
-        element.state.marked = false;
-    for (int layer_idx = int(move_bounds.size()) - 2; layer_idx >= 0; --layer_idx)
-    {
-        const size_t processing_base = linear_data_layers[layer_idx];
-        const size_t processing_base_above = linear_data_layers[layer_idx + 1];
-        const SupportElements &layer_above = move_bounds[layer_idx + 1];
-        tbb::parallel_for(tbb::blocked_range<size_t>(0, processing_base_above - processing_base),
-                          [&](const tbb::blocked_range<size_t> &range)
-                          {
-                              for (size_t processing_idx = range.begin(); processing_idx < range.end();
-                                   ++processing_idx)
-                              {
-                                  DrawArea &draw_area = linear_data[processing_base + processing_idx];
-                                  bool do_something = false;
-                                  Polygons max_allowed_area;
-                                  for (int32_t parent_idx : draw_area.element->parents)
-                                  {
-                                      const SupportElement &parent = layer_above[parent_idx];
-                                      coord_t max_outer_line_increase = max_radius_change_per_layer;
-                                      Polygons result = offset(linear_data[processing_base_above + parent_idx].polygons,
-                                                               max_outer_line_increase, JoinType::Miter, 1.2);
-                                      Point direction = draw_area.element->state.result_on_layer -
-                                                        parent.state.result_on_layer;
-                                      // move the polygons object
-                                      for (auto &outer : result)
-                                          for (Point &p : outer)
-                                              p += direction;
-                                      append(max_allowed_area, std::move(result));
-                                      do_something = do_something || parent.state.marked ||
-                                                     support_element_collision_radius(config, parent) !=
-                                                         support_element_radius(config, parent);
-                                  }
-                                  if (do_something)
-                                  {
-                                      // Trim the current drawing areas with max_allowed_area.
-                                      Polygons result = intersection(max_allowed_area, draw_area.polygons);
-                                      if (area(result) < area(draw_area.polygons))
-                                      {
-                                          // Mark parent as modified to propagate down.
-                                          draw_area.element->state.marked = true;
-                                          draw_area.polygons = std::move(result);
-                                      }
-                                  }
-                                  throw_on_cancel();
-                              }
-                          });
-    }
-}
-
-/*!
- * \brief Drop down areas that do rest non-gracefully on the model to ensure the branch actually rests on something.
- *
- * \param layer_tree_polygons[in] Resulting branch areas with the layerindex they appear on.
- * \param linear_data[in] All currently existing influence areas with the layer they are on
- * \param dropped_down_areas[out] Areas that have to be added to support all non-graceful areas.
- * \param inverse_tree_order[in] A mapping that returns the child of every influence area.
- */
-static void drop_non_gracious_areas(const TreeModelVolumes &volumes, const std::vector<DrawArea> &linear_data,
-                                    std::vector<Polygons> &support_layer_storage, std::function<void()> throw_on_cancel)
-{
-    std::vector<std::vector<std::pair<LayerIndex, Polygons>>> dropped_down_areas(linear_data.size());
-    tbb::parallel_for(tbb::blocked_range<size_t>(0, linear_data.size()),
-                      [&](const tbb::blocked_range<size_t> &range)
-                      {
-                          for (size_t idx = range.begin(); idx < range.end(); ++idx)
-                          {
-                              // If a element has no child, it connects to whatever is below as no support further down for it will exist.
-                              if (const DrawArea &draw_element = linear_data[idx];
-                                  !draw_element.element->state.to_model_gracious &&
-                                  draw_element.child_element == nullptr)
-                              {
-                                  Polygons rest_support;
-                                  const LayerIndex layer_idx_first = draw_element.element->state.layer_idx - 1;
-                                  for (LayerIndex layer_idx = layer_idx_first;
-                                       area(rest_support) > tiny_area_threshold && layer_idx >= 0; --layer_idx)
-                                  {
-                                      rest_support = diff_clipped(layer_idx == layer_idx_first ? draw_element.polygons
-                                                                                               : rest_support,
-                                                                  volumes.getCollision(0, layer_idx, false));
-                                      dropped_down_areas[idx].emplace_back(layer_idx, rest_support);
-                                  }
-                              }
-                              throw_on_cancel();
-                          }
-                      });
-
-    for (coord_t i = 0; i < static_cast<coord_t>(dropped_down_areas.size()); i++)
-        for (std::pair<LayerIndex, Polygons> &pair : dropped_down_areas[i])
-            append(support_layer_storage[pair.first], std::move(pair.second));
-}
-
-/*!
- * \brief Generates Support Floor, ensures Support Roof can not cut of branches, and saves the branches as support to storage
- *
- * \param support_layer_storage[in] Areas where support should be generated.
- * \param support_roof_storage[in] Areas where support was replaced with roof.
- * \param storage[in,out] The storage where the support should be stored.
- */
-static void finalize_interface_and_support_areas(
-    const PrintObject &print_object, const TreeModelVolumes &volumes, const TreeSupportSettings &config,
-    const std::vector<Polygons> &overhangs, std::vector<Polygons> &support_layer_storage,
-    std::vector<Polygons> &support_roof_storage,
-
-    SupportGeneratorLayersPtr &bottom_contacts, SupportGeneratorLayersPtr &top_contacts,
-    SupportGeneratorLayersPtr &intermediate_layers, SupportGeneratorLayerStorage &layer_storage,
-
-    std::function<void()> throw_on_cancel)
-{
-    assert(std::all_of(bottom_contacts.begin(), bottom_contacts.end(), [](auto *p) { return p == nullptr; }));
-    //    assert(std::all_of(top_contacts.begin(), top_contacts.end(), [](auto* p) { return p == nullptr; }));
-    assert(std::all_of(intermediate_layers.begin(), intermediate_layers.end(), [](auto *p) { return p == nullptr; }));
-
-    InterfacePreference interface_pref =
-        config.interface_preference; // InterfacePreference::InterfaceAreaOverwritesSupport;
-
-    // Iterate over the generated circles in parallel and clean them up. Also add support floor.
-    tbb::parallel_for(
-        tbb::blocked_range<size_t>(0, support_layer_storage.size()),
-        [&](const tbb::blocked_range<size_t> &range)
-        {
-            for (size_t layer_idx = range.begin(); layer_idx < range.end(); ++layer_idx)
-            {
-                // Subtract support lines of the branches from the roof
-                SupportGeneratorLayer *support_roof = top_contacts[layer_idx];
-                Polygons support_roof_polygons;
-
-                if (Polygons &src = support_roof_storage[layer_idx]; !src.empty())
-                {
-                    if (support_roof != nullptr && !support_roof->polygons.empty())
-                    {
-                        support_roof_polygons = union_(src, support_roof->polygons);
-                        support_roof->polygons.clear();
-                    }
-                    else
-                        support_roof_polygons = std::move(src);
-                }
-                else if (support_roof != nullptr)
-                {
-                    support_roof_polygons = std::move(support_roof->polygons);
-                    support_roof->polygons.clear();
-                }
-
-                assert(intermediate_layers[layer_idx] == nullptr);
-                Polygons base_layer_polygons = std::move(support_layer_storage[layer_idx]);
-
-                if (!base_layer_polygons.empty())
-                {
-                    // Most of the time in this function is this union call. Can take 300+ ms when a lot of areas are to be unioned.
-                    base_layer_polygons = smooth_outward(union_(base_layer_polygons), config.support_line_width);
-                    //smooth_outward(closing(std::move(bottom), closing_distance + minimum_island_radius, closing_distance, SUPPORT_SURFACES_OFFSET_PARAMETERS), smoothing_distance) :
-                    // simplify a bit, to ensure the output does not contain outrageous amounts of vertices. Should not be necessary, just a precaution.
-                    base_layer_polygons = polygons_simplify(base_layer_polygons,
-                                                            std::min(scaled<double>(0.03), double(config.resolution)),
-                                                            polygons_strictly_simple);
-                }
-
-                if (!support_roof_polygons.empty() && !base_layer_polygons.empty())
-                {
-                    //              if (area(intersection(base_layer_polygons, support_roof_polygons)) > tiny_area_threshold)
-                    {
-                        switch (interface_pref)
-                        {
-                        case InterfacePreference::InterfaceAreaOverwritesSupport:
-                            base_layer_polygons = diff(base_layer_polygons, support_roof_polygons);
-                            break;
-                        case InterfacePreference::SupportAreaOverwritesInterface:
-                            support_roof_polygons = diff(support_roof_polygons, base_layer_polygons);
-                            break;
-                        case InterfacePreference::InterfaceLinesOverwriteSupport:
-                        case InterfacePreference::SupportLinesOverwriteInterface:
-                            assert(false);
-                            [[fallthrough]];
-                        case InterfacePreference::Nothing:
-                            break;
-                        }
-                    }
-                }
-
-                // Subtract support floors from the support area and add them to the support floor instead.
-                if (config.support_bottom_layers > 0 && !base_layer_polygons.empty())
-                {
-                    SupportGeneratorLayer *&support_bottom = bottom_contacts[layer_idx];
-                    Polygons layer_outset = diff_clipped(config.support_bottom_offset > 0
-                                                             ? offset(base_layer_polygons, config.support_bottom_offset,
-                                                                      JoinType::Miter, 1.2)
-                                                             : base_layer_polygons,
-                                                         volumes.getCollision(0, layer_idx, false));
-                    Polygons floor_layer;
-                    size_t layers_below = 0;
-                    while (layers_below <= config.support_bottom_layers)
-                    {
-                        // one sample at 0 layers below, another at config.support_bottom_layers. In-between samples at config.performance_interface_skip_layers distance from each other.
-                        const size_t sample_layer = static_cast<size_t>(
-                            std::max(0, (static_cast<int>(layer_idx) - static_cast<int>(layers_below)) -
-                                            static_cast<int>(config.z_distance_bottom_layers)));
-                        append(floor_layer, intersection(layer_outset, overhangs[sample_layer]));
-                        if (layers_below < config.support_bottom_layers)
-                            layers_below = std::min(layers_below + 1, config.support_bottom_layers);
-                        else
-                            break;
-                    }
-                    if (!floor_layer.empty())
-                    {
-                        if (support_bottom == nullptr)
-                            support_bottom = &layer_allocate(layer_storage, SupporLayerType::BottomContact,
-                                                             print_object.slicing_parameters(), config, layer_idx);
-                        support_bottom->polygons = union_(floor_layer, support_bottom->polygons);
-                        base_layer_polygons = diff_clipped(
-                            base_layer_polygons, offset(support_bottom->polygons, scaled<float>(0.01), JoinType::Miter,
-                                                        1.2)); // Subtract the support floor from the normal support.
-                    }
-                }
-
-                if (!support_roof_polygons.empty())
-                {
-                    if (support_roof == nullptr)
-                        support_roof = top_contacts[layer_idx] = &layer_allocate(layer_storage,
-                                                                                 SupporLayerType::TopContact,
-                                                                                 print_object.slicing_parameters(),
-                                                                                 config, layer_idx);
-                    support_roof->polygons = union_(support_roof_polygons);
-                }
-                if (!base_layer_polygons.empty())
-                {
-                    SupportGeneratorLayer *base_layer = intermediate_layers[layer_idx] = &layer_allocate(
-                        layer_storage, SupporLayerType::Base, print_object.slicing_parameters(), config, layer_idx);
-                    base_layer->polygons = union_(base_layer_polygons);
-                }
-
-                throw_on_cancel();
-            }
-        });
-}
-
 extern bool g_showed_critical_error;
 extern bool g_showed_performance_warning;
 
@@ -4227,9 +3765,174 @@ static void determ_fp_support_layers(const char *tag, const SupportLayerPtrs &su
     }
 }
 
+// A Baobab pass on an object that already holds the support layers of an earlier tree pass. The
+// earlier pass's tree islands were subtracted from this pass's base, so where a trunk meets a
+// branch the two are flush and would print their wall loops side by side, and where a branch
+// crosses a contact or interface layer of this pass its loops would print inside that layer. On
+// an earlier layer an island goes one of three ways:
+// - It overlaps no contact or interface layer of this pass in the z span. Where this pass has a
+//   base layer at the earlier layer's print z and that base joins the island, the island is
+//   merged into the base, which then draws one outline around both. Otherwise it stays with the
+//   earlier pass.
+// - It overlaps such a layer and lies within what this pass prints in the z span: its contact
+//   and interface layers, together with its base where it has one. It belongs to this pass: its
+//   part in a base is merged with the base, which already covers it, and its part under a
+//   contact or interface is replaced by that layer.
+// - It overlaps such a layer and reaches outside what this pass prints there. It stays whole
+//   with the earlier pass: a base was cut back around those layers and must not grow into them.
+// The z span is that of this pass's base layer where it has one, and the earlier layer's own
+// where it has none. An earlier layer with neither a base nor a contact or interface layer of
+// this pass in its span is left as it is.
+// A merged or replaced island leaves the earlier layer: that layer's extrusions are clipped by
+// the island and its islands shrink by it.
+// To be called after the base layers were trimmed by the object, because that trim is wider than
+// the clearance the earlier pass drew its branches with and would cut the merged islands.
+static void absorb_prior_tree_bases(PrintObject &print_object, const TreeSupportSettings &config,
+                                    const SupportGeneratorLayersPtr &bottom_contacts,
+                                    const SupportGeneratorLayersPtr &top_contacts,
+                                    const SupportGeneratorLayersPtr &interface_layers,
+                                    const SupportGeneratorLayersPtr &base_interface_layers,
+                                    SupportGeneratorLayersPtr &intermediate_layers)
+{
+    const coord_t fuse = tree_base_fuse;
+    const coord_t min_neck = config.support_line_width;
+    const bool dbg = debug_enabled(DBG_SUPPORT);
+    const SupportGeneratorLayersPtr *const guard_lists[] = {&top_contacts, &bottom_contacts, &interface_layers,
+                                                            &base_interface_layers};
+
+    // Serial, in the order the earlier layers were installed: deterministic.
+    for (SupportLayer *sl : print_object.support_layers())
+    {
+        if (sl == nullptr || sl->tree_base_islands.empty())
+            continue;
+
+        // This pass's base layer at the same print z, null where it has none or an empty one. The
+        // list is compacted and ascending in z, so it is searched by z, never by index.
+        SupportGeneratorLayer *base = nullptr;
+        if (const auto it = std::lower_bound(intermediate_layers.begin(), intermediate_layers.end(),
+                                             sl->print_z - EPSILON, [](const SupportGeneratorLayer *l, const coordf_t z)
+                                             { return l->print_z < z; });
+            it != intermediate_layers.end() && std::abs((*it)->print_z - sl->print_z) < EPSILON &&
+            !(*it)->polygons.empty())
+            base = *it;
+
+        // This pass's contact and interface layers whose z span intersects the base layer's, or
+        // the earlier layer's own where this pass has no base.
+        const coordf_t span_bottom = base != nullptr ? base->bottom_z : sl->bottom_z();
+        const coordf_t span_top = base != nullptr ? base->print_z : sl->print_z;
+        std::vector<const SupportGeneratorLayer *> guards;
+        for (const SupportGeneratorLayersPtr *layers : guard_lists)
+            for (const SupportGeneratorLayer *l : *layers)
+                if (l != nullptr && !l->polygons.empty() && l->print_z > span_bottom + EPSILON &&
+                    l->bottom_z < span_top - EPSILON)
+                    guards.emplace_back(l);
+
+        // Nothing of this pass to merge with or to be replaced by.
+        if (base == nullptr && guards.empty())
+            continue;
+
+        // Whether a region lies within what this pass prints in the z span: those layers, together
+        // with the base where there is one. Their union is built for the first island that asks.
+        Polygons own_material;
+        auto within_own_material = [&own_material, &guards, base](const ExPolygons &region)
+        {
+            if (own_material.empty())
+            {
+                if (base != nullptr)
+                    own_material = base->polygons;
+                for (const SupportGeneratorLayer *l : guards)
+                    polygons_append(own_material, l->polygons);
+                own_material = union_(own_material);
+            }
+            return diff_ex(region, own_material).empty();
+        };
+
+        // candidates are offered to the merge. held_back and untouched stay with the earlier pass:
+        // held_back reach outside what this pass prints, untouched have no base to be merged
+        // with. replaced holds the islands this pass prints over, each grown by the fuse distance.
+        ExPolygons candidates, held_back, untouched, replaced;
+        size_t num_under_interface = 0;
+        for (const ExPolygon &island : sl->tree_base_islands)
+        {
+            // Shrunk by the fuse distance, so a boundary shared with an interface does not count.
+            ExPolygons core;
+            bool under_interface = false;
+            if (!guards.empty())
+            {
+                core = offset_ex(island, -float(fuse));
+                for (const SupportGeneratorLayer *l : guards)
+                    if (!core.empty() && !intersection(core, l->polygons).empty())
+                    {
+                        under_interface = true;
+                        break;
+                    }
+            }
+            if (!under_interface)
+                (base != nullptr ? candidates : untouched).emplace_back(island);
+            else if (within_own_material(core))
+            {
+                DBG_COUNT("TREE_BASE_UNDER_INTERFACE");
+                ++num_under_interface;
+                append(replaced, offset_ex(island, float(fuse)));
+            }
+            else
+            {
+                DBG_COUNT("TREE_BASE_ABSORB_REJ_INTERFACE");
+                held_back.emplace_back(island);
+            }
+        }
+
+        // Without a base there are no candidates and nothing is absorbed.
+        TreeBaseMerge merged;
+        if (base != nullptr && !candidates.empty())
+            merged = merge_tree_base(base->polygons, candidates, fuse, min_neck);
+        const size_t num_absorbed = candidates.size() - merged.kept.size();
+        if (num_absorbed > 0)
+            DBG_COUNT_ADD("TREE_BASE_ABSORBED", num_absorbed);
+        if (merged.rejected_neck > 0)
+            DBG_COUNT_ADD("TREE_BASE_ABSORB_REJ_NECK", merged.rejected_neck);
+
+        if (base != nullptr && !merged.absorbed.empty())
+            base->polygons = std::move(merged.base);
+
+        // The earlier layer gives up the islands merged into the base and the islands replaced.
+        double prior_len_removed = 0.;
+        if (!merged.absorbed.empty() || !replaced.empty())
+        {
+            ExPolygons leaving = merged.absorbed;
+            append(leaving, replaced);
+            const double len_before = dbg ? extrusion_entities_length_mm(sl->support_fills.entities) : 0.;
+            clip_extrusion_entities(sl->support_fills.entities, leaving);
+            sl->support_islands = diff_ex(sl->support_islands, leaving);
+            sl->support_islands_bboxes.clear();
+            sl->support_islands_bboxes.reserve(sl->support_islands.size());
+            for (const ExPolygon &expoly : sl->support_islands)
+                sl->support_islands_bboxes.emplace_back(get_extents(expoly).inflated(SCALED_EPSILON));
+            // What still prints on the earlier layer as tree loops.
+            sl->tree_base_islands = merged.kept;
+            append(sl->tree_base_islands, untouched);
+            append(sl->tree_base_islands, held_back);
+            if (dbg)
+                prior_len_removed = len_before - extrusion_entities_length_mm(sl->support_fills.entities);
+        }
+
+        // kept counts the offered islands that were not joined, rej_neck of them for a neck that
+        // is too narrow. rej_interface counts the islands held back and under_interface the ones
+        // replaced. Islands that stay because this pass has no base there are not counted. area is
+        // the area merged into the base.
+        if (dbg && (num_absorbed > 0 || merged.rejected_neck > 0 || !held_back.empty() || num_under_interface > 0))
+            dbg_log(DBG_SUPPORT, sl->print_z, "TREE-ABSORB",
+                    "absorbed=%zu kept=%zu rej_neck=%zu rej_interface=%zu under_interface=%zu area=%.2f "
+                    "prior_len_removed=%.1f",
+                    num_absorbed, merged.kept.size(), merged.rejected_neck, held_back.size(), num_under_interface,
+                    area(merged.absorbed) * SCALING_FACTOR * SCALING_FACTOR, prior_len_removed);
+    }
+}
+
 static void generate_support_areas(Print &print, const BuildVolume &build_volume,
                                    const std::vector<size_t> &print_object_ids, std::function<void()> throw_on_cancel,
-                                   const std::vector<Polygons> &additional_excluded_areas = {})
+                                   const std::vector<Polygons> &additional_excluded_areas = {},
+                                   const bool record_regions = true)
 {
     g_showed_critical_error = false;
     g_showed_performance_warning = false;
@@ -4523,19 +4226,224 @@ static void generate_support_areas(Print &print, const BuildVolume &build_volume
                 close_holes_in_layers(base_interface_layers);
             }
 
-            // Baobab: the interface is the only authority on the structure below it, so base
-            // layers carry no holes at all. Holes here are either interface holes (already
-            // resolved above) or voids enclosed where canopy mouths merge; both print as useless
-            // walls around dead space. Fill them unconditionally - the object re-trim below is
-            // the only thing allowed to cut clearance back in.
-            // A hole the object pierces is not dead space: it is the clearance pocket around a
-            // feature standing inside the canopy. Where the rings first close around the
-            // feature, filling that hole adds a band between the pocket and the re-trimmed
-            // clearance that the layer below never had (its pocket was still open), and that
-            // band prints over air. Such holes stay; only object-free voids are filled.
+            // The hole closing above may remove clearance holes around small object features.
+            // Re-trim interface layers against object geometry to restore proper XY gap clearance.
+            const SlicingParameters &slicing_params = print_object.slicing_parameters();
+            const float gap_xy_scaled = float(scale_(support_params.gap_xy));
+
+            auto trim_layers_by_object =
+                [&print_object, &slicing_params, gap_xy_scaled](SupportGeneratorLayersPtr &layers)
+            {
+                for (SupportGeneratorLayer *layer : layers)
+                {
+                    if (layer == nullptr || layer->polygons.empty())
+                        continue;
+                    // Skip raft layers
+                    if (layer->print_z < slicing_params.raft_contact_top_z + EPSILON)
+                        continue;
+                    // Collect object layer polygons that overlap with this support layer
+                    Polygons polygons_trimming;
+                    for (const Layer *object_layer : print_object.layers())
+                    {
+                        if (object_layer->bottom_z() > layer->print_z + slicing_params.gap_support_object - EPSILON)
+                            break;
+                        if (object_layer->print_z <
+                            layer->bottom_print_z() - slicing_params.gap_object_support + EPSILON)
+                            continue;
+                        polygons_append(polygons_trimming,
+                                        offset(object_layer->lslices, gap_xy_scaled, JoinType::Square, 0.));
+                    }
+                    if (!polygons_trimming.empty())
+                        layer->polygons = diff(layer->polygons, polygons_trimming);
+                }
+            };
+
+            trim_layers_by_object(top_contacts);
+            trim_layers_by_object(interface_layers);
+            trim_layers_by_object(base_interface_layers);
+
+            // What the Baobab hole fill decided, kept for the count after the base re-trim.
+            std::vector<Polygons> baobab_hole_filled;
+            BaobabHoleCounts baobab_hole_counts{};
+            size_t baobab_hole_layers = 0;
+            size_t baobab_holes_seen = 0;
+            // One slab per base layer, in the array's order. A null entry is an empty slab at the z of
+            // the slab before it, so no index shifts.
+            auto baobab_base_slabs = [&intermediate_layers](const bool count_null)
+            {
+                std::vector<BaobabHoleSlab> base;
+                base.reserve(intermediate_layers.size());
+                for (const SupportGeneratorLayer *layer : intermediate_layers)
+                    if (layer != nullptr)
+                        base.push_back(BaobabHoleSlab{layer->bottom_z, layer->print_z, layer->polygons});
+                    else
+                    {
+                        if (count_null)
+                            DBG_COUNT("BAOBAB_BASE_LAYER_NULL");
+                        const coordf_t z = base.empty() ? 0. : base.back().print_z;
+                        base.push_back(BaobabHoleSlab{z, z, Polygons{}});
+                    }
+                return base;
+            };
+            // The interface layers as they print: holes closed, the object's clearance cut back in.
+            // With no interface layers the overhangs stand in, their holes closed as an interface's would be.
+            // Tips for the overhang in slot k stand z_distance_top_layers + 1 slots under it and a branch is
+            // sliced to its tip layer, so the slab rests on that layer where it has base under the overhang,
+            // and is one base layer thick.
+            auto baobab_interface_slabs = [&top_contacts, &interface_layers, &base_interface_layers, &support_params,
+                                           &overhangs, &config, &slicing_params, closing_radius,
+                                           baobab_census](const std::vector<BaobabHoleSlab> &base)
+            {
+                std::vector<BaobabHoleSlab> interfaces;
+                if (support_params.has_top_contacts)
+                {
+                    for (const SupportGeneratorLayersPtr *layers :
+                         {&top_contacts, &interface_layers, &base_interface_layers})
+                        for (const SupportGeneratorLayer *layer : *layers)
+                            if (layer != nullptr && !layer->polygons.empty())
+                                interfaces.push_back(BaobabHoleSlab{layer->bottom_z, layer->print_z, layer->polygons});
+                    return interfaces;
+                }
+                const double max_hole_area = M_PI * sqr(scaled<double>(closing_radius));
+                const double bead_square = sqr(double(config.support_line_width));
+                const size_t reach = config.z_distance_top_layers + 1;
+                // A branch is sliced no further than its tip layer while the gap is not short of a whole number of
+                // layers.
+                const size_t z_dist = size_t(
+                    std::round(slicing_params.gap_support_object / slicing_params.layer_height));
+                if (slicing_params.gap_support_object < double(z_dist) * slicing_params.layer_height - EPSILON)
+                    DBG_COUNT("BAOBAB_OVERHANG_TIP_EXTENDED");
+                const double mm2 = SCALING_FACTOR * SCALING_FACTOR;
+                size_t slots = 0;
+                for (size_t k = reach; k < overhangs.size(); ++k)
+                {
+                    if (overhangs[k].empty())
+                        continue;
+                    ++slots;
+                    Polygons cover = to_polygons(baobab_close_interface_holes(overhangs[k], max_hole_area));
+                    const coordf_t z_tip = layer_z(slicing_params, config, k - reach);
+                    // The tip layer, where a bead square of its base is under the overhang; base does not
+                    // descend in z.
+                    const BaobabHoleSlab *under = nullptr;
+                    double overlap = 0.;
+                    for (const BaobabHoleSlab &slab : base)
+                    {
+                        if (slab.print_z > z_tip + EPSILON)
+                            break;
+                        if (slab.print_z >= z_tip - EPSILON && !slab.polygons.empty())
+                        {
+                            const double slab_overlap = area(intersection(slab.polygons, cover));
+                            if (slab_overlap >= bead_square)
+                            {
+                                under = &slab;
+                                overlap = slab_overlap;
+                            }
+                            else if (under == nullptr)
+                                overlap = slab_overlap;
+                        }
+                    }
+                    if (baobab_census)
+                    {
+                        // The base layers over the tip layer and up to the slot's surface, read under the overhang.
+                        const coordf_t slot_z = layer_z(slicing_params, config, k - 1);
+                        size_t skipped = 0;
+                        double above = 0.;
+                        for (const BaobabHoleSlab &slab : base)
+                        {
+                            if (slab.print_z > slot_z + EPSILON)
+                                break;
+                            if (slab.print_z > z_tip + EPSILON && !slab.polygons.empty())
+                            {
+                                ++skipped;
+                                above += area(intersection(slab.polygons, cover));
+                            }
+                        }
+                        char rests[32] = "none";
+                        if (under != nullptr)
+                            std::snprintf(rests, sizeof(rests), "%.3f", under->print_z);
+                        dbg_log(DBG_BAOBAB, under != nullptr ? under->print_z : slot_z, "BAOBAB-HOLE",
+                                "overhang slot=%zu slot_z=%.3f area=%.4f rests=%s skipped=%zu above=%.4f overlap=%.4f",
+                                k, slot_z, area(cover) * mm2, rests, skipped, above * mm2, overlap * mm2);
+                    }
+                    if (under == nullptr)
+                        continue;
+                    interfaces.push_back(BaobabHoleSlab{under->print_z,
+                                                        under->print_z + (under->print_z - under->bottom_z),
+                                                        std::move(cover)});
+                }
+                if (baobab_census)
+                    dbg_log(DBG_BAOBAB, 0., "BAOBAB-HOLE", "overhangs slots=%zu slabs=%zu none=%zu window=%zu", slots,
+                            interfaces.size(), slots - interfaces.size(), reach);
+                return interfaces;
+            };
+            // One [BAOBAB-HOLE] line per record, at the z of the record's base layer. A kept hole's void
+            // also goes to the geometry sidecar, with the object's position in the print's objects.
+            const size_t baobab_obj = processing.second.front();
+            auto baobab_log_holes =
+                [baobab_obj](const std::vector<BaobabHoleRecord> &records, const std::vector<BaobabHoleSlab> &base)
+            {
+                const double mm2 = SCALING_FACTOR * SCALING_FACTOR;
+                for (const BaobabHoleRecord &r : records)
+                {
+                    const double z = r.layer < base.size() ? base[r.layer].print_z : 0.;
+                    const double x = unscaled<double>(r.at.x());
+                    const double y = unscaled<double>(r.at.y());
+                    const double x0 = unscaled<double>(r.box.min.x());
+                    const double y0 = unscaled<double>(r.box.min.y());
+                    const double x1 = unscaled<double>(r.box.max.x());
+                    const double y1 = unscaled<double>(r.box.max.y());
+                    switch (r.kind)
+                    {
+                    case BaobabHoleRecordKind::Hole:
+                    {
+                        const char *verdict = r.verdict == BaobabHoleVerdict::Object      ? "object"
+                                              : r.verdict == BaobabHoleVerdict::Open      ? "open"
+                                              : r.verdict == BaobabHoleVerdict::SmallKept ? "small_kept"
+                                                                                          : "too_small";
+                        const char *top = r.top == BaobabHoleTop::Hole     ? "hole"
+                                          : r.top == BaobabHoleTop::Object ? "object"
+                                                                           : "outline";
+                        dbg_log(DBG_BAOBAB, z, "BAOBAB-HOLE",
+                                "hole verdict=%s top=%s at=(%.2f,%.2f) box=(%.2f,%.2f,%.2f,%.2f) void=%.4f open=%.4f",
+                                verdict, top, x, y, x0, y0, x1, y1, r.void_area * mm2, r.open_area * mm2);
+                        // Kept holes only: a too small hole was filled.
+                        if (r.verdict != BaobabHoleVerdict::TooSmall && dbg_geom_active(DBG_BAOBAB, z))
+                        {
+                            char attrs[96];
+                            std::snprintf(attrs, sizeof(attrs), "obj=%zu verdict=%s top=%s", baobab_obj, verdict, top);
+                            dbg_geom(DBG_BAOBAB, z, "hole", r.region, attrs);
+                        }
+                        break;
+                    }
+                    case BaobabHoleRecordKind::End:
+                        dbg_log(DBG_BAOBAB, z, "BAOBAB-HOLE", "end=%s at=(%.2f,%.2f) void=%.4f",
+                                r.end == BaobabShaftEnd::Bay ? "bay" : "floor", x, y, r.void_area * mm2);
+                        break;
+                    case BaobabHoleRecordKind::ShaftSealed:
+                        dbg_log(DBG_BAOBAB, z, "BAOBAB-HOLE",
+                                "shaft_sealed at=(%.2f,%.2f) box=(%.2f,%.2f,%.2f,%.2f) void=%.4f under=%.4f", x, y, x0,
+                                y0, x1, y1, r.void_area * mm2, r.under_area * mm2);
+                        break;
+                    case BaobabHoleRecordKind::Unwalled:
+                        dbg_log(DBG_BAOBAB, z, "BAOBAB-HOLE",
+                                "unwalled cause=%s at=(%.2f,%.2f) area=%.4f covered=%.4f filled=%.4f",
+                                r.cause == BaobabUnwalledCause::Filled ? "filled" : "material", x, y, r.area * mm2,
+                                r.covered_area * mm2, r.filled_area * mm2);
+                        break;
+                    }
+                }
+            };
+
+            // Baobab: a base layer hole is filled unless part of it is open to the layer above. Voids
+            // enclosed where canopy mouths merge are sealed by the support over them and print as walls
+            // around dead space, so they are filled, and the object re-trim below is the only thing that
+            // cuts clearance back in. A hole stays when the object pierces it (the clearance pocket around
+            // a feature standing inside the canopy), or when part of it is under neither the base of the
+            // layer above nor an interface layer resting on this layer, taken as it prints (holes closed,
+            // the object's clearance cut back in): it is then the canopy's edge under an edge of the
+            // interface, or the same hole one layer down, and gets the base's wall loops.
             if (baobab_object)
             {
-                const SlicingParameters &slicing_params = print_object.slicing_parameters();
                 auto object_polygons_at = [&print_object, &slicing_params](const SupportGeneratorLayer &layer)
                 {
                     Polygons out;
@@ -4550,83 +4458,71 @@ static void generate_support_areas(Print &print, const BuildVolume &build_volume
                     }
                     return out;
                 };
-                for (SupportGeneratorLayer *layer : intermediate_layers)
-                    if (layer != nullptr && !layer->polygons.empty())
-                    {
-                        ExPolygons expolys = union_ex(layer->polygons);
-                        bool holed = false;
-                        Polygons object_here;
-                        bool object_known = false;
-                        for (ExPolygon &expoly : expolys)
-                        {
-                            if (expoly.holes.empty())
-                                continue;
-                            if (!object_known)
-                            {
-                                object_here = object_polygons_at(*layer);
-                                object_known = true;
-                            }
-                            const size_t holes_before = expoly.holes.size();
-                            expoly.holes.erase(
-                                std::remove_if(expoly.holes.begin(), expoly.holes.end(),
-                                               [&object_here](const Polygon &hole)
-                                               {
-                                                   if (object_here.empty())
-                                                       return true;
-                                                   Polygon region = hole;
-                                                   region.reverse();
-                                                   if (intersection(Polygons{region}, object_here).empty())
-                                                       return true;
-                                                   DBG_COUNT("BAOBAB_BASE_HOLE_KEPT_OBJECT");
-                                                   return false;
-                                               }),
-                                expoly.holes.end());
-                            holed = holed || expoly.holes.size() != holes_before;
-                        }
-                        if (holed)
-                            layer->polygons = to_polygons(expolys);
-                    }
+                // A null entry has no layer to ask about.
+                auto object_at = [&intermediate_layers, &object_polygons_at](const size_t k)
+                {
+                    return k < intermediate_layers.size() && intermediate_layers[k] != nullptr
+                               ? object_polygons_at(*intermediate_layers[k])
+                               : Polygons{};
+                };
+                std::vector<BaobabHoleSlab> base = baobab_base_slabs(true);
+                const std::vector<BaobabHoleSlab> interfaces = baobab_interface_slabs(base);
+                baobab_hole_layers = base.size();
+                if (baobab_census)
+                    for (const BaobabHoleSlab &slab : base)
+                        if (!slab.polygons.empty())
+                            for (const ExPolygon &expoly : union_ex(slab.polygons))
+                                baobab_holes_seen += expoly.holes.size();
+                std::vector<BaobabHoleRecord> records;
+                baobab_hole_counts = baobab_decide_base_holes(base, interfaces, object_at, config.support_line_width,
+                                                              baobab_hole_filled, baobab_census ? &records : nullptr);
+                // Only a layer that had a hole filled is written back; every other keeps its polygons
+                // untouched, in their order.
+                for (size_t k = 0; k < base.size() && k < baobab_hole_filled.size(); ++k)
+                    if (!baobab_hole_filled[k].empty() && intermediate_layers[k] != nullptr)
+                        intermediate_layers[k]->polygons = std::move(base[k].polygons);
+                if (baobab_hole_counts.kept_object > 0)
+                    DBG_COUNT_ADD("BAOBAB_BASE_HOLE_KEPT_OBJECT", baobab_hole_counts.kept_object);
+                if (baobab_hole_counts.kept_open > 0)
+                    DBG_COUNT_ADD("BAOBAB_BASE_HOLE_KEPT_OPEN", baobab_hole_counts.kept_open);
+                if (baobab_hole_counts.kept_level > 0)
+                    DBG_COUNT_ADD("BAOBAB_BASE_HOLE_KEPT_LEVEL", baobab_hole_counts.kept_level);
+                if (baobab_hole_counts.kept_small > 0)
+                    DBG_COUNT_ADD("BAOBAB_BASE_HOLE_KEPT_SMALL", baobab_hole_counts.kept_small);
+                if (baobab_hole_counts.too_small > 0)
+                    DBG_COUNT_ADD("BAOBAB_BASE_HOLE_TOO_SMALL", baobab_hole_counts.too_small);
+                if (baobab_hole_counts.shaft_sealed > 0)
+                    DBG_COUNT_ADD("BAOBAB_BASE_HOLE_SHAFT_SEALED", baobab_hole_counts.shaft_sealed);
+                baobab_log_holes(records, base);
             }
 
-            // The hole closing above may remove clearance holes around small object features.
-            // Re-trim interface layers against object geometry to restore proper XY gap clearance.
+            // Restores clearance around any object feature that pierces a filled base layer.
+            if (baobab_object)
+                trim_layers_by_object(intermediate_layers);
+            // Interface holes with base under them on the base layer they rest on, read on the layers
+            // as they print, then the hole fill's tally.
+            if (baobab_object)
             {
-                const SlicingParameters &slicing_params = print_object.slicing_parameters();
-                const float gap_xy_scaled = float(scale_(support_params.gap_xy));
-
-                auto trim_layers_by_object =
-                    [&print_object, &slicing_params, gap_xy_scaled](SupportGeneratorLayersPtr &layers)
+                size_t unwalled = 0;
+                // Read only when a debug category is on, which is when the counter block prints.
+                if (support_params.has_top_contacts && debug_enabled(DBG_ALL))
                 {
-                    for (SupportGeneratorLayer *layer : layers)
-                    {
-                        if (layer == nullptr || layer->polygons.empty())
-                            continue;
-                        // Skip raft layers
-                        if (layer->print_z < slicing_params.raft_contact_top_z + EPSILON)
-                            continue;
-                        // Collect object layer polygons that overlap with this support layer
-                        Polygons polygons_trimming;
-                        for (const Layer *object_layer : print_object.layers())
-                        {
-                            if (object_layer->bottom_z() > layer->print_z + slicing_params.gap_support_object - EPSILON)
-                                break;
-                            if (object_layer->print_z <
-                                layer->bottom_print_z() - slicing_params.gap_object_support + EPSILON)
-                                continue;
-                            polygons_append(polygons_trimming,
-                                            offset(object_layer->lslices, gap_xy_scaled, JoinType::Square, 0.));
-                        }
-                        if (!polygons_trimming.empty())
-                            layer->polygons = diff(layer->polygons, polygons_trimming);
-                    }
-                };
-
-                trim_layers_by_object(top_contacts);
-                trim_layers_by_object(interface_layers);
-                trim_layers_by_object(base_interface_layers);
-                // Restores clearance around any object feature that pierces a filled base layer.
-                if (baobab_object)
-                    trim_layers_by_object(intermediate_layers);
+                    const std::vector<BaobabHoleSlab> base = baobab_base_slabs(false);
+                    std::vector<BaobabHoleRecord> records;
+                    unwalled = baobab_count_unwalled_holes(base, baobab_interface_slabs(base), baobab_hole_filled,
+                                                           config.support_line_width,
+                                                           baobab_census ? &records : nullptr);
+                    if (unwalled > 0)
+                        DBG_COUNT_ADD("BAOBAB_IFACE_HOLE_UNWALLED", unwalled);
+                    baobab_log_holes(records, base);
+                }
+                dbg_log(DBG_BAOBAB, 0., "BAOBAB-HOLE",
+                        "layers=%zu holes=%zu kept_object=%zu kept_open=%zu kept_level=%zu kept_small=%zu sealed=%zu "
+                        "too_small=%zu ends_bay=%zu ends_floor=%zu shaft_sealed=%zu unwalled=%zu",
+                        baobab_hole_layers, baobab_holes_seen, baobab_hole_counts.kept_object,
+                        baobab_hole_counts.kept_open, baobab_hole_counts.kept_level, baobab_hole_counts.kept_small,
+                        baobab_hole_counts.sealed, baobab_hole_counts.too_small, baobab_hole_counts.ends_bay,
+                        baobab_hole_counts.ends_floor, baobab_hole_counts.shaft_sealed, unwalled);
             }
             pf_tree.stage("  tree: hole closing + trim_by_object");
             determ_fp_layers(DBG_SUPPORT, "TREE_TRIM_FP", "base", intermediate_layers);
@@ -4639,6 +4535,14 @@ static void generate_support_areas(Print &print, const BuildVolume &build_volume
                 baobab_debug_layer_census("BAOBAB-TRIM", "base", intermediate_layers, &print_object);
                 baobab_debug_layer_census("BAOBAB-TRIM", "contacts", top_contacts);
                 baobab_debug_layer_census("BAOBAB-TRIM", "interfaces", interface_layers);
+            }
+
+            // The support layers the object holds here are those of earlier passes.
+            if (baobab_object && !print_object.support_layers().empty())
+            {
+                absorb_prior_tree_bases(print_object, config, bottom_contacts, top_contacts, interface_layers,
+                                        base_interface_layers, intermediate_layers);
+                pf_tree.stage("  tree: absorb earlier tree bases");
             }
 
             auto t_draw = std::chrono::high_resolution_clock::now();
@@ -4687,24 +4591,31 @@ static void generate_support_areas(Print &print, const BuildVolume &build_volume
                                                                    intermediate_layers, layer_storage);
         pf_tree.stage("  tree: generate_raft_base");
 
-        // If Snug/Grid support already generated (support_layers not empty), clip our first layer polygon
-        // by Snug's footprint BEFORE generating toolpaths. This ensures the infill is generated correctly
-        // for the clipped region rather than trying to clip extrusion paths after the fact.
-        if (!print_object.support_layers().empty())
+        // Earlier passes may have printed a first layer on this object. Their first layer islands are
+        // unioned into this pass's first layer before its toolpaths are generated, so the footprint
+        // prints as one base with one fill, and those earlier first layers are emptied so that
+        // nothing prints twice. Every earlier layer at the first layer's print z that still holds
+        // islands is collected; one that an earlier pass already emptied holds none.
         {
-            const SupportLayer *snug_first_layer = print_object.support_layers().front();
-            if (snug_first_layer && !snug_first_layer->support_islands.empty())
-            {
-                coordf_t first_layer_z = print_object.slicing_parameters().first_print_layer_height;
-                Polygons snug_footprint = to_polygons(snug_first_layer->support_islands);
+            const coordf_t first_layer_z = print_object.slicing_parameters().first_print_layer_height;
+            std::vector<SupportLayer *> prior_first_layers;
+            Polygons prior_footprint;
+            for (SupportLayer *prior_layer : print_object.support_layers())
+                if (prior_layer != nullptr && std::abs(prior_layer->print_z - first_layer_z) < EPSILON &&
+                    !prior_layer->support_islands.empty())
+                {
+                    prior_first_layers.emplace_back(prior_layer);
+                    polygons_append(prior_footprint, prior_layer->support_islands);
+                }
 
-                // Lambda to UNION organic layer's polygons with snug footprint (merge into one base)
+            if (!prior_first_layers.empty())
+            {
+                // Union the earlier footprint into a layer of this pass at the first layer's print z.
                 auto union_layer = [&](SupportGeneratorLayer *layer)
                 {
                     if (layer && std::abs(layer->print_z - first_layer_z) < EPSILON && !layer->polygons.empty())
                     {
-                        // Union organic polygons with snug footprint to create combined base
-                        layer->polygons = union_(layer->polygons, snug_footprint);
+                        layer->polygons = union_(layer->polygons, prior_footprint);
                         return true;
                     }
                     return false;
@@ -4742,27 +4653,37 @@ static void generate_support_areas(Print &print, const BuildVolume &build_volume
 
                 if (unioned_any)
                 {
-                    // Clear Snug's first layer fills since Organic now has the combined fill
-                    // This prevents duplicate fills in the merge step
-                    SupportLayer *snug_layer = const_cast<SupportLayer *>(snug_first_layer);
-                    for (ExtrusionEntity *ee : snug_layer->support_fills.entities)
-                        delete ee;
-                    snug_layer->support_fills.entities.clear();
-                    snug_layer->support_islands.clear();
+                    // This pass now prints the combined first layer; empty the earlier ones.
+                    for (SupportLayer *prior_layer : prior_first_layers)
+                    {
+                        for (ExtrusionEntity *ee : prior_layer->support_fills.entities)
+                            delete ee;
+                        prior_layer->support_fills.entities.clear();
+                        prior_layer->support_islands.clear();
+                        prior_layer->support_islands_bboxes.clear();
+                        prior_layer->tree_base_islands.clear();
+                    }
                 }
             }
         }
 
+        // The object may hold the support layers of earlier passes. This pass installs its own
+        // after them and draws toolpaths on its own only, so its layer indices, its interface
+        // directions and the islands it records never involve an earlier pass's layer.
+        const size_t num_prior_support_layers = print_object.support_layers().size();
         generate_support_layers(print_object, raft_layers, bottom_contacts, top_contacts, intermediate_layers,
                                 interface_layers, base_interface_layers);
         pf_tree.stage("  tree: generate_support_layers");
         determ_fp_support_layers("TREE_LAYERS_FP", print_object.support_layers(), false);
 
+        SupportLayerPtrs pass_support_layers(print_object.support_layers().begin() +
+                                                 std::ptrdiff_t(num_prior_support_layers),
+                                             print_object.support_layers().end());
         // Don't fill in the tree supports, make them hollow with just a single sheath line.
-        generate_support_toolpaths(print_object.support_layers(), print_object.config(), support_params,
+        generate_support_toolpaths(pass_support_layers, print_object.config(), support_params,
                                    print_object.slicing_parameters(), raft_layers, bottom_contacts, top_contacts,
                                    intermediate_layers, interface_layers, base_interface_layers,
-                                   is_baobab_object(print_object), &baobab_canopy_footprints);
+                                   is_baobab_object(print_object), &baobab_canopy_footprints, record_regions);
         pf_tree.stage("  tree: generate_support_toolpaths");
         determ_fp_support_layers("TREE_PATHS_FP", print_object.support_layers(), true);
 
@@ -4775,7 +4696,7 @@ static void generate_support_areas(Print &print, const BuildVolume &build_volume
 } // namespace FFFTreeSupport
 
 void fff_tree_support_generate(PrintObject &print_object, std::function<void()> throw_on_cancel,
-                               const std::vector<Polygons> &additional_excluded_areas)
+                               const std::vector<Polygons> &additional_excluded_areas, const bool record_regions)
 {
     size_t idx = 0;
     for (const PrintObject *po : print_object.print()->objects())
@@ -4787,7 +4708,7 @@ void fff_tree_support_generate(PrintObject &print_object, std::function<void()> 
     FFFTreeSupport::generate_support_areas(
         *print_object.print(),
         BuildVolume(Pointfs{Vec2d{-300., -300.}, Vec2d{-300., +300.}, Vec2d{+300., +300.}, Vec2d{+300., -300.}}, 0.),
-        {idx}, throw_on_cancel, additional_excluded_areas);
+        {idx}, throw_on_cancel, additional_excluded_areas, record_regions);
 }
 
 } // namespace Luminary

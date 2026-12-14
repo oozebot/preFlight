@@ -16,7 +16,12 @@
 #include <cereal/types/vector.hpp>
 #include <glad/gl.h>
 
+#include <array>
 #include <memory>
+#include <optional>
+#include <string>
+#include <tuple>
+#include <utility>
 #include <wx/string.h>
 
 namespace DSKY
@@ -57,6 +62,13 @@ public:
 
     void request_update_render_data() { m_update_render_data = true; }
 
+    // Draws one paint state in a color other than its default, for this selector only.
+    void set_state_color(TriangleStateType state, const ColorRGBA &color)
+    {
+        if (size_t(state) < m_state_color_overrides.size())
+            m_state_color_overrides[size_t(state)] = color;
+    }
+
 #ifdef PREFLIGHT_TRIANGLE_SELECTOR_DEBUG
     void render_debug(ImGuiWrapper *imgui);
     bool m_show_triangles{false};
@@ -80,6 +92,8 @@ private:
     std::array<GLModel, 5> m_iva_extended; // States 5-9 (counterbore bridge_layers encoding)
     // Seed fill preview: one buffer per state index (0-9)
     std::array<GLModel, 10> m_iva_seed_fills;
+    // Per state index (0-9), a color replacing the default one.
+    std::array<std::optional<ColorRGBA>, 10> m_state_color_overrides;
 #ifdef PREFLIGHT_TRIANGLE_SELECTOR_DEBUG
     std::array<GLModel, 3> m_varrays;
 #endif // PREFLIGHT_TRIANGLE_SELECTOR_DEBUG
@@ -130,6 +144,9 @@ public:
     /// propagate it otherwise False.</returns>
     bool on_mouse(const MouseInput &mouse) override;
 
+    // Ctrl pressed or let go while a line is being drawn.
+    void set_line_snap_held(bool held);
+
 protected:
     virtual void render_triangles(const Selection &selection) const;
 
@@ -146,6 +163,11 @@ protected:
 
     virtual TriangleStateType get_left_button_state_type() const { return TriangleStateType::ENFORCER; }
     virtual TriangleStateType get_right_button_state_type() const { return TriangleStateType::BLOCKER; }
+    // The state a line drawn with the left button paints, and its preview color.
+    virtual TriangleStateType get_line_left_button_state_type() const { return get_left_button_state_type(); }
+    virtual ColorRGBA get_line_preview_left_color() const { return {0.2f, 0.2f, 1.0f, 1.0f}; }
+    // The panel's hint row about angle snapping on a drawn line: its caption and its text.
+    static std::pair<std::string, std::string> line_snap_hint();
 
     float m_cursor_radius = 1.0f;
     static constexpr float CursorRadiusMin = 0.05f; // cannot be zero
@@ -256,18 +278,41 @@ private:
     // Line preview visualization
     mutable GLModel m_line_preview;
 
-    // Z-axis snapping
-    bool m_z_snap_active = false;           // True when Z-axis snap is detected/active
-    float m_snap_threshold_degrees = 15.0f; // Snap when within this angle of vertical
-    Vec3f m_snapped_end_pos;                // The snapped position for preview
+    // Angle snapping, while Ctrl is held.
+    static constexpr double LineSnapStepDegrees = 5.;
+    bool m_line_snap_held = false; // Ctrl is down, as of the last mouse move or key event
+    bool m_line_snapped = false;   // The preview shows a snapped line
+
+    struct LineSnap
+    {
+        Vec3d end;     // World point the line runs to.
+        Vec3d ray_dir; // World direction in which the line is laid onto the surface.
+    };
+
+    // A point of a drawn line on the surface, in mesh coordinates.
+    struct LinePoint
+    {
+        Vec3f pos;
+        int facet;
+    };
+
+    // What a drawn line paints: runs of neighboring surface points, with a new run after each gap.
+    struct LinePath
+    {
+        std::vector<std::vector<LinePoint>> runs;
+        std::optional<Vec3d> snap_dir; // LineSnap::ray_dir when the line snapped.
+        bool missed = false;           // Part of the line had no surface under it.
+        bool skipped = false;          // Part of the line had only the inside of a hole or slot under it.
+    };
 
     // Helper methods
     void update_line_preview(const Vec2d &mouse_position);
     void render_line_preview() const;
     void reset_line_drawing_state();
-    void draw_line_between_points(const Vec3f &start, const Vec3f &end, int mesh_idx);
-    bool detect_z_snap(const Vec3f &start, const Vec3f &end);
-    Vec3f apply_z_snap(const Vec3f &start, const Vec3f &end);
+    // end and end_facet are the cursor's hit on the mesh the line started on.
+    std::optional<LineSnap> find_line_snap(const Vec3f &end, size_t end_facet, const Transform3d &trafo) const;
+    std::optional<LinePath> build_line_path(const Vec3f &end, size_t end_facet, bool snap_held) const;
+    void paint_line_path(const LinePath &path);
 
 protected:
     void on_set_state() override;

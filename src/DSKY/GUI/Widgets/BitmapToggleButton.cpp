@@ -13,11 +13,13 @@
 
 #include "wx/window.h"
 
-// DPI scaling helper
+#ifdef __WXGTK3__
+// DPI scaling helper, used only by the GTK3 label sizing below
 static int GetScaledLabelPadding()
 {
     return DSKY::wxGetApp().em_unit() * 2; // 20px at 100%
 }
+#endif
 
 BitmapToggleButton::BitmapToggleButton(wxWindow *parent, const wxString &label, wxWindowID id)
 {

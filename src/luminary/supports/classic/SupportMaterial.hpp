@@ -46,7 +46,12 @@ public:
     // Generate support material for the object.
     // New support layers will be added to the object,
     // with extrusion paths and islands filled in for each support layer.
-    void generate(PrintObject &object);
+    // `record_regions`: the object has more than one support pass, which read the regions this pass
+    // records on its support layers.
+    // `auto_supports_elsewhere`: automatic supports are on for the object, but another pass supports
+    // the automatic overhangs and they are off for this one. Its paint is projected down as it is
+    // with automatic supports on.
+    void generate(PrintObject &object, bool record_regions = true, bool auto_supports_elsewhere = false);
 
 private:
     using SupportGeneratorLayersPtr = FFFSupport::SupportGeneratorLayersPtr;

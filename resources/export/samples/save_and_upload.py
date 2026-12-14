@@ -1,3 +1,7 @@
+#/|/ Copyright (c) preFlight 2025+ oozeBot, LLC
+#/|/
+#/|/ Released under AGPLv3 or higher
+#/|/
 """
 Save and Upload - preFlight Export to Script sample
 
@@ -53,7 +57,8 @@ def export(gcode):
     if SAVE_FOLDER:
         os.makedirs(SAVE_FOLDER, exist_ok=True)
         path = os.path.join(SAVE_FOLDER, gcode.filename)
-        with open(path, 'w', encoding='utf-8') as f:
+        # newline='' writes the lines as they are; without it Windows turns every line end into CR LF
+        with open(path, 'w', encoding='utf-8', newline='') as f:
             f.writelines(gcode.data)
 
     # -- Upload via FTPS --

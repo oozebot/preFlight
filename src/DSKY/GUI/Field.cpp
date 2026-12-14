@@ -17,6 +17,7 @@
 #include "luminary/config/catalog/PrintConfig.hpp"
 #include "luminary/core/enum_bitmask.hpp"
 #include "luminary/config/thumbnails/Thumbnails.hpp"
+#include "luminary/core/diagnostics/DebugCounters.hpp"
 
 #include <regex>
 #include <wx/numformatter.h>
@@ -79,6 +80,22 @@ wxString double_to_string(double const value, const int max_precision /*= 4*/)
     }
 
     return s;
+}
+
+std::string shown_number_text(double const value, const int max_precision /*= 4*/)
+{
+    // The text double_to_string shows, which has no thousands separator, with its decimal comma made a point
+    wxString s = double_to_string(value, max_precision);
+    s.Replace(",", ".");
+    return into_u8(s);
+}
+
+double shown_number(double const value, const int max_precision /*= 4*/)
+{
+    if (!std::isfinite(value))
+        return value;
+    double shown = 0.;
+    return from_u8(shown_number_text(value, max_precision)).ToCDouble(&shown) ? shown : value;
 }
 
 ThumbnailErrors validate_thumbnails_string(wxString &str, const wxString &def_ext = "PNG")
@@ -278,6 +295,41 @@ static wxString na_value(bool for_spin_ctrl = false)
     return _(L("N/A"));
 }
 
+// The option's default number at idx, which a numeric field shows when invalid text replaces a field
+// that holds no accepted value
+static double default_number(const ConfigOptionDef &opt, int idx)
+{
+    if (!opt.default_value)
+        return 0.;
+    switch (opt.type)
+    {
+    case coFloats:
+        return opt.get_default_value<ConfigOptionFloats>()->get_at(idx);
+    case coPercents:
+        return opt.get_default_value<ConfigOptionPercents>()->get_at(idx);
+    default:
+        return opt.default_value->getFloat();
+    }
+}
+
+// Counts a typed number that a field stored as its option's limit
+static void count_field_number_held()
+{
+    DBG_COUNT_LOAD("FIELD_NUMBER_HELD_TO_RANGE");
+}
+
+// The option's default float or percent at idx as a field shows it, for the same case
+static wxString default_float_or_percent_text(const ConfigOptionDef &opt, int idx)
+{
+    if (!opt.default_value)
+        return "0";
+    const FloatOrPercent value = opt.type == coFloatsOrPercents
+                                     ? opt.get_default_value<ConfigOptionFloatsOrPercents>()->get_at(idx)
+                                     : FloatOrPercent{opt.default_value->getFloat(),
+                                                      opt.get_default_value<ConfigOptionFloatOrPercent>()->percent};
+    return double_to_string(value.value) + (value.percent ? "%" : "");
+}
+
 void Field::get_value_by_opt_type(wxString &str, const bool check_value /* = true*/)
 {
     switch (m_opt.type)
@@ -290,7 +342,13 @@ void Field::get_value_by_opt_type(wxString &str, const bool check_value /* = tru
     case coFloats:
     case coFloat:
     {
-        if (m_opt.type == coPercent && !str.IsEmpty() && str.Last() == '%')
+        // The value accepted before this text, read before set_value() below re-reads the field
+        const double *held = boost::any_cast<double>(&m_value);
+        const bool has_accepted = held != nullptr;
+        const double accepted = has_accepted ? *held : 0.;
+
+        const bool percent_sign = m_opt.type == coPercent && !str.IsEmpty() && str.Last() == '%';
+        if (percent_sign)
             str.RemoveLast();
         else if (!str.IsEmpty() && str.Last() == '%')
         {
@@ -306,7 +364,7 @@ void Field::get_value_by_opt_type(wxString &str, const bool check_value /* = tru
             m_value = double(m_opt.min);
             break;
         }
-        double val;
+        double val = 0.;
 
         bool is_na_value = m_opt.nullable && str == na_value();
 
@@ -324,7 +382,7 @@ void Field::get_value_by_opt_type(wxString &str, const bool check_value /* = tru
         {
             if (is_na_value)
                 val = ConfigOptionFloatsNullable::nil_value();
-            else if (!str.ToDouble(&val))
+            else if (!str.ToDouble(&val) || !std::isfinite(val))
             {
                 if (!check_value)
                 {
@@ -332,51 +390,34 @@ void Field::get_value_by_opt_type(wxString &str, const bool check_value /* = tru
                     break;
                 }
                 show_error(m_parent, _(L("Invalid numeric input.")));
+                // Invalid text is not committed: the field shows its accepted value again, or the
+                // option's default when it holds none
+                val = has_accepted ? accepted : default_number(m_opt, m_opt_idx);
                 set_value(double_to_string(val), true);
             }
-            if (m_opt.min > val || val > m_opt.max)
+            else if (const double shown = shown_number(val); shown != val)
+            {
+                // A typed number is stored as the field shows it, rounded to the decimals it displays
+                val = shown;
+                if (check_value)
+                    set_value(double_to_string(val) + (percent_sign ? "%" : ""), false);
+            }
+            // A number outside the option's declared limits takes the limit; further out than the tolerance it is
+            // reported
+            if (const RangedNumber held = hold_to_range(m_opt, val); held.range != NumberRange::Inside)
             {
                 if (!check_value)
                 {
                     m_value.clear();
                     break;
                 }
-                if (m_opt_id == "extrusion_multiplier")
-                {
-                    if (m_value.empty() || boost::any_cast<double>(m_value) != val)
-                    {
-                        wxString msg_text =
-                            format_wxstr(_L("Input value is out of range\n"
-                                            "Are you sure that %s is a correct value and that you want to continue?"),
-                                         str);
-                        //                        wxMessageDialog dialog(m_parent, msg_text, _L("Parameter validation") + ": " + m_opt_id, wxICON_WARNING | wxYES | wxNO);
-                        WarningDialog dialog(m_parent, msg_text, _L("Parameter validation") + ": " + m_opt_id,
-                                             wxYES | wxNO);
-                        if (dialog.ShowModal() == wxID_NO)
-                        {
-                            if (m_value.empty())
-                            {
-                                if (m_opt.min > val)
-                                    val = m_opt.min;
-                                if (val > m_opt.max)
-                                    val = m_opt.max;
-                            }
-                            else
-                                val = boost::any_cast<double>(m_value);
-                            set_value(double_to_string(val), true);
-                        }
-                    }
-                }
-                else
-                {
-                    if (val < (m_opt.min - EPSILON) || val > (m_opt.max + EPSILON))
-                    {
-                        show_error(m_parent, _L("Input value is out of range"));
-                    }
+                count_field_number_held();
+                if (held.range == NumberRange::Outside)
+                    show_error(m_parent, _L("Input value is out of range"));
 
-                    val = std::clamp(static_cast<float>(val), m_opt.min, m_opt.max);
-                    set_value(double_to_string(val), true);
-                }
+                // The limit as the field shows it
+                val = shown_number(held.value);
+                set_value(double_to_string(val), true);
             }
         }
         m_value = val;
@@ -387,6 +428,12 @@ void Field::get_value_by_opt_type(wxString &str, const bool check_value /* = tru
     case coFloatsOrPercents:
     case coFloatOrPercent:
     {
+        // The text accepted before this one, read before set_value() below re-reads the field
+        const bool float_or_percent = m_opt.type == coFloatOrPercent || m_opt.type == coFloatsOrPercents;
+        const std::string *held = float_or_percent ? boost::any_cast<std::string>(&m_value) : nullptr;
+        const bool has_accepted = held != nullptr;
+        const std::string accepted = has_accepted ? *held : std::string();
+
         if (m_opt.type == coFloatOrPercent && m_opt.opt_key == "first_layer_height" && !str.IsEmpty() &&
             str.Last() == '%')
         {
@@ -416,11 +463,20 @@ void Field::get_value_by_opt_type(wxString &str, const bool check_value /* = tru
             str.Replace(" ", "", true);
             str.Replace("m", "", true);
 
+            // A typed number is stored as the field shows it, rounded to the decimals it displays
+            double typed = 0.;
+            if (!is_na_value && str.ToDouble(&typed) && std::isfinite(typed) && shown_number(typed) != typed)
+            {
+                str = double_to_string(shown_number(typed));
+                if (check_value)
+                    set_value(str, false);
+            }
+
             if (is_na_value)
             {
                 val = ConfigOptionFloatsOrPercentsNullable::nil_value().value;
             }
-            else if (!str.ToDouble(&val))
+            else if (!str.ToDouble(&val) || !std::isfinite(val))
             {
                 if (!check_value)
                 {
@@ -428,7 +484,10 @@ void Field::get_value_by_opt_type(wxString &str, const bool check_value /* = tru
                     break;
                 }
                 show_error(m_parent, _(L("Invalid numeric input.")));
-                set_value(double_to_string(val), true);
+                // Invalid text is not committed: the field shows the accepted text again, or the
+                // option's default when it holds none
+                str = has_accepted ? from_u8(accepted) : default_float_or_percent_text(m_opt, m_opt_idx);
+                set_value(str, true);
             }
             else if (((m_opt.sidetext.rfind("mm/s") != std::string::npos && std::abs(val) > m_opt.max) ||
                       (m_opt.sidetext.rfind("mm ") != std::string::npos && std::abs(val) > /*1*/ m_opt.max_literal)) &&
@@ -444,21 +503,85 @@ void Field::get_value_by_opt_type(wxString &str, const bool check_value /* = tru
 
                 const std::string sidetext = m_opt.sidetext.rfind("mm/s") != std::string::npos ? "mm/s" : "mm";
                 const wxString stVal = double_to_string(val, 2);
+                // The field shows the number as it is stored, the question rounds it to two decimals
+                const wxString shown = double_to_string(val);
                 // TRN %1% = Value, %2% = units
                 const wxString msg_text = format_wxstr(_L("Do you mean %1%%% instead of %1% %2%?\n"
                                                           "Select YES if you want to change this value to %1%%%, \n"
                                                           "or NO if you are sure that %1% %2% is a correct value."),
                                                        stVal, sidetext);
-                WarningDialog dialog(m_parent, msg_text, _L("Parameter validation") + ": " + m_opt_id, wxYES | wxNO);
+                const wxString label = m_opt.full_label.empty() ? _(m_opt.label) : _(m_opt.full_label);
+                WarningDialog dialog(m_parent, msg_text, _L("Parameter validation") + ": " + label, wxYES | wxNO);
                 if ((!infill_anchors || val > 100) && dialog.ShowModal() == wxID_YES)
                 {
-                    set_value(from_u8((boost::format("%s%%") % stVal).str()), false /*true*/);
+                    set_value(shown + "%", false /*true*/);
                     str += "%%";
                 }
                 else
                     set_value(
-                        stVal,
+                        shown,
                         false); // it's no needed but can be helpful, when inputted value contained "," instead of "."
+            }
+        }
+        else if ((m_opt.type == coFloatOrPercent || m_opt.type == coFloatsOrPercents) && !str.IsEmpty())
+        {
+            // A percentage is one whole number before the percent sign
+            const char dec_sep = is_decimal_separator_point() ? '.' : ',';
+            const char dec_sep_alt = dec_sep == '.' ? ',' : '.';
+            if (str.Replace(dec_sep_alt, dec_sep, false) != 0)
+                set_value(str, false);
+            str.Replace(" ", "", true);
+
+            double percent = 0.;
+            if (!str.Left(str.length() - 1).ToDouble(&percent) || !std::isfinite(percent))
+            {
+                if (!check_value)
+                {
+                    m_value.clear();
+                    break;
+                }
+                show_error(m_parent, _(L("Invalid numeric input.")));
+                // Invalid text is not committed: the field shows the accepted text again, or the
+                // option's default when it holds none
+                str = has_accepted ? from_u8(accepted) : default_float_or_percent_text(m_opt, m_opt_idx);
+                set_value(str, true);
+            }
+            else if (const double shown = shown_number(percent); shown != percent)
+            {
+                // A typed percentage is stored as the field shows it, rounded to the decimals it displays
+                str = double_to_string(shown) + "%";
+                if (check_value)
+                    set_value(str, false);
+            }
+        }
+
+        // A number or a percentage outside the option's declared limits takes the limit, one percent sign kept
+        // when it had one; further out than the tolerance it is reported
+        if (float_or_percent && !str.IsEmpty() && !(m_opt.nullable && str == na_value()))
+        {
+            wxString number_text = str;
+            bool percent = false;
+            while (!number_text.IsEmpty() && number_text.Last() == '%')
+            {
+                number_text.RemoveLast();
+                percent = true;
+            }
+            double number = 0.;
+            if (number_text.ToDouble(&number) && std::isfinite(number))
+            {
+                if (const RangedNumber held = hold_to_range(m_opt, number); held.range != NumberRange::Inside)
+                {
+                    if (!check_value)
+                    {
+                        m_value.clear();
+                        break;
+                    }
+                    count_field_number_held();
+                    if (held.range == NumberRange::Outside)
+                        show_error(m_parent, _L("Input value is out of range"));
+                    str = double_to_string(shown_number(held.value)) + (percent ? "%" : "");
+                    set_value(str, true);
+                }
             }
         }
 
@@ -686,7 +809,7 @@ void TextCtrl::BUILD()
                      });
 
             tc->Bind(wxEVT_KILL_FOCUS,
-                     [this, temp, tc](wxFocusEvent &e)
+                     [temp, tc](wxFocusEvent &e)
                      {
                          e.Skip();
 #if !defined(__WXGTK__)
@@ -1370,6 +1493,36 @@ void SpinCtrlFloatField::disable()
 
 using choice_ctrl = ::ComboBox;
 
+// The text of an enum's combo item idx, as Choice::BUILD appends it: the label, localized when the enum has labels
+static wxString enum_item_text(const ConfigOptionEnumDef &enum_def, int idx)
+{
+    const std::string &label = enum_def.label(idx);
+    return enum_def.has_labels() ? _(from_u8(label)) : from_u8(label);
+}
+
+// A combo may hold a subset of the enum's items, so an enum index is not a combo index: the item showing
+// enum index idx is found by its label. wxNOT_FOUND when the combo does not hold it.
+static int enum_combo_item(const choice_ctrl &combo, const ConfigOptionEnumDef &enum_def, int idx)
+{
+    const wxString text = enum_item_text(enum_def, idx);
+    if (idx >= 0 && idx < int(combo.GetCount()) && combo.GetString(unsigned(idx)) == text)
+        return idx;
+    return combo.FindString(text, true);
+}
+
+// The enum index whose label the combo item shows. wxNOT_FOUND when the text matches no label.
+static int enum_index_of_item(const choice_ctrl &combo, const ConfigOptionEnumDef &enum_def, int item)
+{
+    const wxString text = combo.GetString(unsigned(item));
+    const int count = int(enum_def.labels().size());
+    if (item < count && enum_item_text(enum_def, item) == text)
+        return item;
+    for (int i = 0; i < count; ++i)
+        if (enum_item_text(enum_def, i) == text)
+            return i;
+    return wxNOT_FOUND;
+}
+
 void Choice::BUILD()
 {
     wxSize size(def_width_wider() * m_em_unit, wxDefaultCoord);
@@ -1427,7 +1580,14 @@ void Choice::BUILD()
     temp->Bind(wxEVT_COMBOBOX_DROPDOWN, [this](wxCommandEvent &) { m_is_dropped = true; });
     temp->Bind(wxEVT_COMBOBOX_CLOSEUP, [this](wxCommandEvent &) { m_is_dropped = false; });
 
-    temp->Bind(wxEVT_COMBOBOX, [this](wxCommandEvent &) { on_change_field(); }, temp->GetId());
+    temp->Bind(
+        wxEVT_COMBOBOX,
+        [this](wxCommandEvent &)
+        {
+            m_shown_text.clear();
+            on_change_field();
+        },
+        temp->GetId());
 
     if (m_is_editable)
     {
@@ -1460,6 +1620,12 @@ void Choice::propagate_value()
 
     if (is_defined_input_value<choice_ctrl>(window, m_opt.type))
     {
+        // A number still showing the text set_value() wrote was not edited: committing that text would
+        // replace the stored number with its rounded display
+        const bool number = m_opt.type == coFloat || m_opt.type == coPercent || m_opt.type == coFloatOrPercent;
+        if (number && !m_shown_text.empty() && dynamic_cast<choice_ctrl *>(window)->GetValue() == m_shown_text)
+            return;
+
         switch (m_opt.type)
         {
         case coFloatOrPercent:
@@ -1483,6 +1649,7 @@ void Choice::propagate_value()
                 return;
         }
         }
+        m_shown_text.clear();
         on_change_field();
     }
     else
@@ -1552,6 +1719,7 @@ void Choice::set_selection()
         else
             field->SetValue(text_value);
     }
+    m_shown_text = field->GetValue();
 }
 
 void Choice::set_value(const std::string &value, bool change_event) //! Redundant?
@@ -1563,6 +1731,7 @@ void Choice::set_value(const std::string &value, bool change_event) //! Redundan
         field->SetSelection(*opt);
     else
         field->SetValue(value);
+    m_shown_text = field->GetValue();
     m_disable_change_event = false;
 }
 
@@ -1611,6 +1780,7 @@ void Choice::set_value(const boost::any &value, bool change_event)
                 m_value = val;
         }
 
+        m_shown_text = field->GetValue();
         break;
     }
     case coEnum:
@@ -1618,7 +1788,15 @@ void Choice::set_value(const boost::any &value, bool change_event)
     {
         auto val = m_opt.enum_def->enum_to_index(boost::any_cast<int>(value));
         assert(val.has_value());
-        field->SetSelection(val.has_value() ? *val : 0);
+        const int idx = val.has_value() ? *val : 0;
+        // Selected by the item's label; the enum index stands in when the combo holds no item with that label
+        if (const int item = enum_combo_item(*field, *m_opt.enum_def, idx); item != wxNOT_FOUND)
+            field->SetSelection(item);
+        else
+        {
+            DBG_COUNT_LOAD("GUI_ENUM_COMBO_LABEL_UNMATCHED");
+            field->SetSelection(idx);
+        }
         break;
     }
     default:
@@ -1681,8 +1859,19 @@ boost::any &Choice::get_value()
             return m_value = boost::any(ret_str);
 
     if (m_opt.type == coEnum || m_opt.type == coEnums)
-        // Closed enum: The combo box item index returned by the field must be convertible to an enum value.
-        m_value = m_opt.enum_def->index_to_enum(field->GetSelection());
+    {
+        // Closed enum: the selected item's label gives the enum index, since the combo may hold a subset of the
+        // enum's items. The item index stands in when the text matches no label.
+        int idx = field->GetSelection();
+        if (idx != wxNOT_FOUND)
+        {
+            if (const int label_idx = enum_index_of_item(*field, *m_opt.enum_def, idx); label_idx != wxNOT_FOUND)
+                idx = label_idx;
+            else
+                DBG_COUNT_LOAD("GUI_ENUM_COMBO_LABEL_UNMATCHED");
+        }
+        m_value = m_opt.enum_def->index_to_enum(idx);
+    }
     else if (m_opt.gui_type == ConfigOptionDef::GUIType::f_enum_open ||
              m_opt.gui_type == ConfigOptionDef::GUIType::i_enum_open)
     {
@@ -1891,19 +2080,23 @@ PointCtrl::~PointCtrl()
     }
 }
 
+// The text a point box shows for a number: a whole number without a decimal part, else two decimals
+static wxString point_axis_text(double val)
+{
+    return val - int(val) == 0 ? wxString::Format(_T("%i"), int(val))
+                               : wxNumberFormatter::ToString(val, 2, wxNumberFormatter::Style_None);
+}
+
 void PointCtrl::BUILD()
 {
     auto temp = new wxBoxSizer(wxHORIZONTAL);
 
     const wxSize field_size(4 * m_em_unit, -1);
 
-    auto default_pt = m_opt.get_default_value<ConfigOptionPoints>()->values.at(0);
-    double val = default_pt(0);
-    wxString X = val - int(val) == 0 ? wxString::Format(_T("%i"), int(val))
-                                     : wxNumberFormatter::ToString(val, 2, wxNumberFormatter::Style_None);
-    val = default_pt(1);
-    wxString Y = val - int(val) == 0 ? wxString::Format(_T("%i"), int(val))
-                                     : wxNumberFormatter::ToString(val, 2, wxNumberFormatter::Style_None);
+    const Vec2d default_pt = m_opt.get_default_value<ConfigOptionPoints>()->values.at(0);
+    const wxString X = point_axis_text(default_pt(0));
+    const wxString Y = point_axis_text(default_pt(1));
+    m_value = default_pt;
 
     long style = wxTE_PROCESS_ENTER;
     x_textctrl = new text_ctrl(m_parent, X, "", "", wxDefaultPosition, field_size, style);
@@ -2037,12 +2230,10 @@ void PointCtrl::set_value(const Vec2d &value, bool change_event)
 {
     m_disable_change_event = !change_event;
 
-    double val = value(0);
-    x_textctrl->SetValue(val - int(val) == 0 ? wxString::Format(_T("%i"), int(val))
-                                             : wxNumberFormatter::ToString(val, 2, wxNumberFormatter::Style_None));
-    val = value(1);
-    y_textctrl->SetValue(val - int(val) == 0 ? wxString::Format(_T("%i"), int(val))
-                                             : wxNumberFormatter::ToString(val, 2, wxNumberFormatter::Style_None));
+    x_textctrl->SetValue(point_axis_text(value(0)));
+    y_textctrl->SetValue(point_axis_text(value(1)));
+    // The stored point with all its digits: a box still showing its number gives it back
+    m_value = value;
 
     m_disable_change_event = false;
 }
@@ -2061,24 +2252,36 @@ void PointCtrl::set_value(const boost::any &value, bool change_event)
     set_value(pt, change_event);
 }
 
+// The number a point box stands for: a box still showing the stored number as point_axis_text shows it
+// gives it back with all its digits, other text is read as typed
+static bool point_axis_value(text_ctrl *box, const Vec2d *stored, int axis, double &value)
+{
+    const wxString str = box->GetValue();
+    if (stored != nullptr && str == point_axis_text((*stored)(axis)))
+    {
+        value = (*stored)(axis);
+        return true;
+    }
+    return str.ToDouble(&value) && std::isfinite(value);
+}
+
 boost::any &PointCtrl::get_value()
 {
-    double x, y;
-    if (!x_textctrl->GetValue().ToDouble(&x) || !y_textctrl->GetValue().ToDouble(&y))
+    const Vec2d *held = boost::any_cast<Vec2d>(&m_value);
+    const Vec2d stored = held != nullptr ? *held : Vec2d(0.0, 0.0);
+    double x = 0., y = 0.;
+    if (!point_axis_value(x_textctrl, held, 0, x) || !point_axis_value(y_textctrl, held, 1, y))
     {
-        set_value(m_value.empty() ? Vec2d(0.0, 0.0) : m_value, true);
+        // Invalid text is not committed: both boxes show the stored point again
+        set_value(stored, true);
         show_error(m_parent, _L("Invalid numeric input."));
+        return m_value;
     }
-    else if (m_opt.min > x || x > m_opt.max || m_opt.min > y || y > m_opt.max)
+    if (m_opt.min > x || x > m_opt.max || m_opt.min > y || y > m_opt.max)
     {
-        if (m_opt.min > x)
-            x = m_opt.min;
-        if (x > m_opt.max)
-            x = m_opt.max;
-        if (m_opt.min > y)
-            y = m_opt.min;
-        if (y > m_opt.max)
-            y = m_opt.max;
+        // An axis out of range takes the limit, the other keeps its number
+        x = std::clamp(x, double(m_opt.min), double(m_opt.max));
+        y = std::clamp(y, double(m_opt.min), double(m_opt.max));
         set_value(Vec2d(x, y), true);
 
         show_error(m_parent, _L("Input value is out of range"));

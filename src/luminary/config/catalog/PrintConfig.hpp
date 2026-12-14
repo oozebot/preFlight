@@ -48,6 +48,8 @@
 #include <algorithm>
 #include <initializer_list>
 #include <map>
+#include <memory>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -403,6 +405,13 @@ enum class CoolingSlowdownLogicType
     Proportional,
 };
 
+// Whether an extruder is direct drive or Bowden; calibration tests read it to choose their default values
+enum class ExtruderType
+{
+    DirectDrive,
+    Bowden,
+};
+
 #define CONFIG_OPTION_ENUM_DECLARE_STATIC_MAPS(NAME)                     \
     template<>                                                           \
     const t_config_enum_names &ConfigOptionEnum<NAME>::get_enum_names(); \
@@ -441,10 +450,12 @@ CONFIG_OPTION_ENUM_DECLARE_STATIC_MAPS(TopOnePerimeterType)
 CONFIG_OPTION_ENUM_DECLARE_STATIC_MAPS(EnsureVerticalShellThickness)
 CONFIG_OPTION_ENUM_DECLARE_STATIC_MAPS(CoolingSlowdownLogicType)
 CONFIG_OPTION_ENUM_DECLARE_STATIC_MAPS(FanSpinupResponseType)
+CONFIG_OPTION_ENUM_DECLARE_STATIC_MAPS(ExtruderType)
 
 #undef CONFIG_OPTION_ENUM_DECLARE_STATIC_MAPS
 
 class DynamicPrintConfig;
+class ModelConfig;
 
 // The most extruders a printer may have: the extruder count inputs stop there, and a config
 // loaded with more keeps its first ones (Preset::cap_extruders)
@@ -459,6 +470,58 @@ public:
 
     static void handle_legacy(t_config_option_key &opt_key, std::string &value);
     static void handle_legacy_composite(DynamicPrintConfig &config);
+    // The same upgrades on a config laid over base as a set of overrides (a console --load file or --reslice
+    // delta): a step that reads whether a key is present reads base where the config lacks the key, so a key the
+    // config does not carry keeps base's value. An empty base gives the one-argument form.
+    static void handle_legacy_composite(DynamicPrintConfig &config, const ConfigBase &base);
+    // What a load can judge only once a config is read as a whole. A config that holds both the firmware and
+    // How to apply limits, with a mode the firmware does not keep (machine_limits_usage_for), takes the mode it
+    // keeps. The change is counted and logged and goes into the context's quiet records, under every rule. It
+    // is listed in no substitutions. A config that lacks either setting is left as it is.
+    static void hold_loaded_config(DynamicPrintConfig &config, ConfigSubstitutionContext &substitutions);
+
+    // The overhang perimeter settings a config written before they existed lacks, taken from the
+    // values those perimeters printed with: the speeds and accelerations from the bridge values, the
+    // external overhang fan and spin-up rows from the inner overhang rows, each external dynamic
+    // overhang speed band from its inner band as written. The external seam gap and its filament
+    // override are the same kind of split: each takes a copy of the seam gap that served every loop.
+    // Read from what the config carries: a config that has either key of a pair (the external key of
+    // a fan row, a band or a seam gap), or lacks the source key, keeps that row or band as it is.
+    // Returns the keys to write, empty when nothing applies.
+    static DynamicPrintConfig legacy_overhang_roles(const ConfigBase &config);
+    // Writes legacy_overhang_roles() into a whole config, counted; returns whether it wrote.
+    static bool handle_legacy_overhang_roles(DynamicPrintConfig &config);
+    // Which rows of the upgrade the partial configs of a project (objects, parts, layer ranges)
+    // take. A partial config cannot be judged by its own keys (an override of the bridge speed alone
+    // is also what a current file writes), so the project config decides: a row applies when the
+    // project config, as the file holds it, lacks that row's keys. Without a project config every
+    // row applies; the 3MF reader closes every row itself for a file preFlight 1.5.0 or later wrote
+    // without one.
+    // The rows are decided apart: a project saved with the speeds but before the accelerations
+    // opens the acceleration row only, and one saved before the external overhang fan rows opens
+    // those rows alone. The band row opens when the project config carries no external band.
+    struct OverhangRolesGate
+    {
+        bool speed{true};
+        bool accel{true};
+        bool fan{true};
+        bool spinup{true};
+        bool bands{true};
+        bool seam_gap{true};
+    };
+    static OverhangRolesGate overhang_roles_gate(const ConfigBase *project_config_as_read);
+    // Writes the rows the gate opens into a partial config, counted; returns whether it wrote. A seam
+    // gap row the gate closes is counted as withheld: by the project config for a partial config, by
+    // the config it is laid over for a whole one.
+    static bool handle_legacy_overhang_roles(ModelConfig &config, const OverhangRolesGate &gate);
+    static bool handle_legacy_overhang_roles(DynamicPrintConfig &config, const OverhangRolesGate &gate);
+    // Writes both overhang perimeter speeds from the config's bridge speed and both overhang
+    // perimeter accelerations from its bridge acceleration whatever the config carries, each row
+    // counted, for an imported profile whose source has no such settings.
+    static void overhang_roles_from_bridge(DynamicPrintConfig &config);
+    // Writes each external dynamic overhang speed band from its inner band as written, whatever the
+    // config carries, counted, for an imported profile whose source has one set of bands.
+    static void overhang_bands_to_external(DynamicPrintConfig &config);
 
     // Array options growing with the number of extruders
     const std::vector<std::string> &extruder_option_keys() const { return m_extruder_option_keys; }
@@ -548,6 +611,9 @@ public:
     const ConfigDef *def() const override { return &print_config_def; }
 
     void normalize_fdm();
+    // The same on a config laid over base as a set of overrides (a console --load file): the per-extruder settings
+    // spiral vase turns off keep base's extruder count. An empty base gives the form without one.
+    void normalize_fdm(const ConfigBase &base);
 
     void set_num_extruders(unsigned int num_extruders);
 
@@ -565,15 +631,54 @@ public:
     // Both opt_key and value may be modified by handle_legacy().
     // If the opt_key is no longer valid in this version, opt_key is cleared by handle_legacy().
     // handle_legacy() is called internally by set_deserialize().
-    void handle_legacy(t_config_option_key &opt_key, std::string &value) const override
-    {
-        PrintConfigDef::handle_legacy(opt_key, value);
-    }
+    // The two keys of the legacy tuned nozzle pin are held on this config instead, for handle_legacy_composite().
+    void handle_legacy(t_config_option_key &opt_key, std::string &value) const override;
 
     // Called after a config is loaded as a whole.
     // Perform composite conversions, for example merging multiple keys into one key.
     // For conversion of single options, the handle_legacy() method above is called.
     void handle_legacy_composite() override { PrintConfigDef::handle_legacy_composite(*this); }
+
+    // A loaded number beyond its option's declared limits takes the limit. A bridge flow ratio above 20
+    // and up to 200 is read as a percent. A seam notch angle above its maximum takes the option's default.
+    // The three shrinkage keys are left to the whole-config step, which converts them first.
+    void hold_loaded_option(const t_config_option_key &opt_key, const ConfigOptionDef &def, const std::string &loaded,
+                            ConfigOption &option, ConfigSubstitutionContext &substitutions) override;
+
+    // The whole-config hold of a load (PrintConfigDef::hold_loaded_config)
+    void hold_loaded_config(ConfigSubstitutionContext &substitutions) override
+    {
+        PrintConfigDef::hold_loaded_config(*this, substitutions);
+    }
+
+    // Makes every value savable before it is written: a text loses its control bytes but tab, line feed and
+    // carriage return, and a number that is not finite (nil aside) takes its setting's default. Each repaired number
+    // is listed in `listed` with its text before; a text is not listed. Returns how many options it changed.
+    size_t repair_for_saving(ConfigSubstitutions &listed);
+
+    // Gives this config the values a load of its saved text reads: the text write_ini gives is loaded under the rule
+    // Enable into a new config, which replaces this one. `listed` gets the load's own records, then one for each
+    // number or list of numbers that the load did not list and whose saved text changed. Returns false, with the
+    // config as it was and nothing added to `listed`, when a value has no saved text or the text does not load.
+    // Never throws.
+    bool reload_from_saved_text(ConfigSubstitutions &listed);
+
+    // Beside a build plate list, z_offset is written as the installed plate's Z offset, which is what a version
+    // without build plate lists adds to every Z. Every other key is written as it is.
+    std::string opt_saved_text(const t_config_option_key &opt_key) const override;
+
+private:
+    friend class PrintConfigDef;
+
+    // The legacy tuned nozzle pin as the file wrote it, each key held only when the file carried it. The two keys
+    // arrive one at a time and in any order, so they are held from handle_legacy() until the whole-config step reads
+    // them into print_nozzles and clears them. Never copied or moved with the config.
+    struct LegacyNozzlePin
+    {
+        std::optional<std::string> diameters; // print_nozzle_diameters
+        std::optional<std::string> high_flow; // print_high_flow_nozzle
+    };
+    mutable std::unique_ptr<LegacyNozzlePin> m_legacy_nozzle_pin;
 };
 
 class StaticPrintConfig : public StaticConfig
@@ -874,16 +979,17 @@ PRINT_CONFIG_CLASS_DEFINE(
     ((ConfigOptionBool, avoid_crossing_perimeters))((ConfigOptionFloatOrPercent, avoid_crossing_perimeters_max_detour))(
         (ConfigOptionBool, only_retract_when_crossing_perimeters))((ConfigOptionBool, avoid_crossing_curled_overhangs))(
         (ConfigOptionFloatOrPercent, first_layer_extrusion_width))((ConfigOptionFloat, resolution))(
-        (ConfigOptionFloat, gcode_resolution))((ConfigOptionBool, infill_first))((ConfigOptionFloatOrPercent,
-                                                                                  seam_gap_distance))((
+        (ConfigOptionFloat, gcode_resolution))((ConfigOptionBool, infill_first))(
+        (ConfigOptionFloatOrPercent, external_seam_gap_distance))((ConfigOptionFloatOrPercent, seam_gap_distance))((
         ConfigOptionBool, auto_speed))((ConfigOptionFloat, max_print_speed))((ConfigOptionFloat, max_volumetric_speed))(
         (ConfigOptionFloat, max_volumetric_flow))((ConfigOptionFloat, bridge_acceleration))(
         (ConfigOptionFloat, default_acceleration))((ConfigOptionFloat, external_perimeter_acceleration))(
         (ConfigOptionFloat, first_layer_acceleration))((ConfigOptionFloat, first_layer_acceleration_over_raft))(
         (ConfigOptionFloatOrPercent, first_layer_speed_over_raft))((ConfigOptionFloatOrPercent, first_layer_speed))(
         (ConfigOptionFloatOrPercent, first_layer_infill_speed))((ConfigOptionFloat, infill_acceleration))(
-        (ConfigOptionFloat, perimeter_acceleration))((ConfigOptionFloat, solid_infill_acceleration))(
-        (ConfigOptionFloat, top_solid_infill_acceleration))
+        (ConfigOptionFloat, overhang_external_perimeter_acceleration))(
+        (ConfigOptionFloat, overhang_perimeter_acceleration))((ConfigOptionFloat, perimeter_acceleration))(
+        (ConfigOptionFloat, solid_infill_acceleration))((ConfigOptionFloat, top_solid_infill_acceleration))
     // Force the generation of solid shells between adjacent materials/volumes.
     ((ConfigOptionBool, interface_shells))((ConfigOptionFloat, layer_height))((ConfigOptionFloat,
                                                                                mmu_segmented_region_max_width))(
@@ -953,18 +1059,22 @@ PRINT_CONFIG_CLASS_DEFINE(
         (ConfigOptionFloatOrPercent, automatic_infill_combination_max_layer_height))((ConfigOptionFloat, bridge_angle))(
         (ConfigOptionFloatOrPercent, bridge_extrusion_width))((ConfigOptionInt, bottom_solid_layers))(
         (ConfigOptionFloat, bottom_solid_min_thickness))((ConfigOptionFloat, bridge_flow_ratio))(
-        (ConfigOptionFloat, bridge_speed))((ConfigOptionEnum<EnsureVerticalShellThickness>,
-                                            ensure_vertical_shell_thickness))(
-        (ConfigOptionFloatOrPercent, over_bridge_speed))((ConfigOptionEnum<InfillPattern>, top_fill_pattern))(
-        (ConfigOptionEnum<InfillPattern>, bottom_fill_pattern))((ConfigOptionFloatOrPercent,
-                                                                 external_perimeter_extrusion_width))(
-        (ConfigOptionFloatOrPercent, external_perimeter_speed))((ConfigOptionBool, enable_dynamic_overhang_speeds))(
-        (ConfigOptionFloatOrPercent, overhang_speed_0))((ConfigOptionFloatOrPercent, overhang_speed_1))(
-        (ConfigOptionFloatOrPercent, overhang_speed_2))((ConfigOptionFloatOrPercent, overhang_speed_3))(
-        (ConfigOptionBool, external_perimeters_first))((ConfigOptionBool, extra_perimeters))(
-        (ConfigOptionBool, extra_perimeters_on_overhangs))((ConfigOptionFloat, fill_angle))(
-        (ConfigOptionPercent, fill_density))((ConfigOptionEnum<InfillPattern>,
-                                              fill_pattern))((ConfigOptionEnum<FuzzySkinType>, fuzzy_skin))(
+        (ConfigOptionFloat, bridge_speed))((ConfigOptionFloatOrPercent, overhang_external_perimeter_speed))(
+        (ConfigOptionFloatOrPercent,
+         overhang_perimeter_speed))((ConfigOptionEnum<EnsureVerticalShellThickness>,
+                                     ensure_vertical_shell_thickness))((ConfigOptionFloatOrPercent, over_bridge_speed))(
+        (ConfigOptionEnum<InfillPattern>, top_fill_pattern))((ConfigOptionEnum<InfillPattern>, bottom_fill_pattern))(
+        (ConfigOptionFloatOrPercent, external_perimeter_extrusion_width))((ConfigOptionFloatOrPercent,
+                                                                           external_perimeter_speed))(
+        (ConfigOptionBool, enable_dynamic_overhang_speeds))((ConfigOptionFloatOrPercent, overhang_speed_0))(
+        (ConfigOptionFloatOrPercent, overhang_speed_1))((ConfigOptionFloatOrPercent, overhang_speed_2))(
+        (ConfigOptionFloatOrPercent, overhang_speed_3))((ConfigOptionFloatOrPercent, external_overhang_speed_0))(
+        (ConfigOptionFloatOrPercent, external_overhang_speed_1))((ConfigOptionFloatOrPercent,
+                                                                  external_overhang_speed_2))(
+        (ConfigOptionFloatOrPercent, external_overhang_speed_3))((ConfigOptionBool, external_perimeters_first))(
+        (ConfigOptionBool, extra_perimeters))((ConfigOptionBool, extra_perimeters_on_overhangs))(
+        (ConfigOptionFloat, fill_angle))((ConfigOptionPercent, fill_density))(
+        (ConfigOptionEnum<InfillPattern>, fill_pattern))((ConfigOptionEnum<FuzzySkinType>, fuzzy_skin))(
         (ConfigOptionFloat, fuzzy_skin_thickness))((ConfigOptionFloat, fuzzy_skin_point_dist))(
         (ConfigOptionBool, fuzzy_skin_first_layer))((ConfigOptionEnum<FuzzySkinNoiseType>, fuzzy_skin_noise_type))(
         (ConfigOptionEnum<FuzzySkinMode>, fuzzy_skin_mode))((ConfigOptionFloat, fuzzy_skin_scale))(
@@ -1000,14 +1110,14 @@ PRINT_CONFIG_CLASS_DEFINE(
     ((ConfigOptionBool, overhangs))((ConfigOptionInt, perimeter_extruder))(
         (ConfigOptionFloatOrPercent, perimeter_extrusion_width))((ConfigOptionFloat, perimeter_speed))
     // Total number of perimeters.
-    ((ConfigOptionInt, perimeters))((ConfigOptionFloat, small_perimeter_diameter))(
-        (ConfigOptionFloatOrPercent, small_perimeter_speed))((ConfigOptionFloat, solid_infill_below_area))(
-        (ConfigOptionInt, solid_infill_extruder))((ConfigOptionFloatOrPercent, solid_infill_extrusion_width))(
-        (ConfigOptionInt, solid_infill_every_layers))((ConfigOptionEnum<InfillPattern>, solid_fill_pattern))(
-        (ConfigOptionFloatOrPercent, solid_infill_speed))((ConfigOptionFloatOrPercent, top_infill_extrusion_width))(
-        (ConfigOptionInt, top_solid_layers))((ConfigOptionFloat, top_solid_min_thickness))(
-        (ConfigOptionPercent, top_surface_flow_reduction))((ConfigOptionEnum<TopSurfaceVisibilityDetection>,
-                                                            top_surface_visibility_detection))(
+    ((ConfigOptionInt, perimeters))((ConfigOptionPercent, print_flow_ratio))(
+        (ConfigOptionFloat, small_perimeter_diameter))((ConfigOptionFloatOrPercent, small_perimeter_speed))(
+        (ConfigOptionFloat, solid_infill_below_area))((ConfigOptionInt, solid_infill_extruder))(
+        (ConfigOptionFloatOrPercent, solid_infill_extrusion_width))((ConfigOptionInt, solid_infill_every_layers))(
+        (ConfigOptionEnum<InfillPattern>, solid_fill_pattern))((ConfigOptionFloatOrPercent, solid_infill_speed))(
+        (ConfigOptionFloatOrPercent, top_infill_extrusion_width))((ConfigOptionInt, top_solid_layers))(
+        (ConfigOptionFloat, top_solid_min_thickness))((ConfigOptionPercent, top_surface_flow_reduction))(
+        (ConfigOptionEnum<TopSurfaceVisibilityDetection>, top_surface_visibility_detection))(
         (ConfigOptionBool, merge_top_solid_infills))((ConfigOptionBool, narrow_to_athena))(
         (ConfigOptionFloat, narrow_to_athena_threshold))((ConfigOptionBool, narrow_to_athena_top_bottom))(
         (ConfigOptionFloatOrPercent, top_solid_infill_speed))((ConfigOptionBool, wipe_into_infill))
@@ -1073,20 +1183,27 @@ PRINT_CONFIG_CLASS_DEFINE(
         (ConfigOptionFloats, filament_density))((ConfigOptionStrings, filament_type))(
         (ConfigOptionBools, filament_soluble))((ConfigOptionBools, filament_abrasive))(
         (ConfigOptionBools, filament_enable_pressure_advance))((ConfigOptionFloats, filament_pressure_advance))(
-        (ConfigOptionFloats, filament_cost))((ConfigOptionFloats, filament_spool_weight))(
-        (ConfigOptionFloats, filament_max_volumetric_speed))((ConfigOptionFloats, filament_max_volumetric_flow))(
-        (ConfigOptionFloats, filament_max_print_speed))((ConfigOptionFloats, filament_infill_max_speed))(
-        (ConfigOptionFloats, filament_infill_max_crossing_speed))((ConfigOptionFloats, filament_loading_speed))(
-        (ConfigOptionFloats, filament_loading_speed_start))((ConfigOptionFloats, filament_load_time))(
-        (ConfigOptionFloats, filament_unloading_speed))((ConfigOptionFloats, filament_unloading_speed_start))(
-        (ConfigOptionFloats, filament_toolchange_delay))((ConfigOptionFloats, filament_unload_time))(
-        (ConfigOptionInts, filament_cooling_moves))((ConfigOptionFloats, filament_cooling_initial_speed))(
-        (ConfigOptionFloats, filament_minimal_purge_on_wipe_tower))((ConfigOptionFloats, filament_cooling_final_speed))(
-        (ConfigOptionPercents, filament_purge_multiplier))((ConfigOptionStrings, filament_ramming_parameters))(
-        (ConfigOptionBools, filament_multitool_ramming))((ConfigOptionFloats, filament_multitool_ramming_volume))(
-        (ConfigOptionFloats, filament_multitool_ramming_flow))((ConfigOptionFloats, filament_stamping_loading_speed))(
-        (ConfigOptionFloats, filament_stamping_distance))((ConfigOptionFloatsOrPercentsNullable,
-                                                           filament_seam_gap_distance))(
+        (ConfigOptionBools, filament_enable_pressure_advance_high_flow))(
+        (ConfigOptionFloats, filament_pressure_advance_high_flow))((ConfigOptionFloats, filament_cost))(
+        (ConfigOptionFloats, filament_spool_weight))((ConfigOptionFloats, filament_max_volumetric_speed))(
+        (ConfigOptionFloats, filament_max_volumetric_flow))((ConfigOptionFloats, filament_max_print_speed))(
+        (ConfigOptionFloats, filament_infill_max_speed))((ConfigOptionFloats, filament_infill_max_crossing_speed))(
+        (ConfigOptionFloats, filament_max_volumetric_flow_high_flow))((ConfigOptionFloats,
+                                                                       filament_max_print_speed_high_flow))(
+        (ConfigOptionFloats, filament_infill_max_speed_high_flow))((ConfigOptionFloats,
+                                                                    filament_infill_max_crossing_speed_high_flow))(
+        (ConfigOptionFloats, filament_loading_speed))((ConfigOptionFloats, filament_loading_speed_start))(
+        (ConfigOptionFloats, filament_load_time))((ConfigOptionFloats, filament_unloading_speed))(
+        (ConfigOptionFloats, filament_unloading_speed_start))((ConfigOptionFloats, filament_toolchange_delay))(
+        (ConfigOptionFloats, filament_unload_time))((ConfigOptionInts, filament_cooling_moves))(
+        (ConfigOptionFloats, filament_cooling_initial_speed))((ConfigOptionFloats,
+                                                               filament_minimal_purge_on_wipe_tower))(
+        (ConfigOptionFloats, filament_cooling_final_speed))((ConfigOptionPercents, filament_purge_multiplier))(
+        (ConfigOptionStrings, filament_ramming_parameters))((ConfigOptionBools, filament_multitool_ramming))(
+        (ConfigOptionFloats, filament_multitool_ramming_volume))((ConfigOptionFloats, filament_multitool_ramming_flow))(
+        (ConfigOptionFloats, filament_stamping_loading_speed))((ConfigOptionFloats, filament_stamping_distance))(
+        (ConfigOptionFloatsOrPercentsNullable,
+         filament_external_seam_gap_distance))((ConfigOptionFloatsOrPercentsNullable, filament_seam_gap_distance))(
         (ConfigOptionPercents, filament_shrinkage_compensation_x))((ConfigOptionPercents,
                                                                     filament_shrinkage_compensation_y))(
         (ConfigOptionPercents, filament_shrinkage_compensation_z))((ConfigOptionBool, gcode_comments))(
@@ -1134,6 +1251,7 @@ PRINT_CONFIG_CLASS_DERIVED_DEFINE(
                                                                                     enable_manual_fan_speeds))(
         (ConfigOptionInts, manual_fan_speed_external_perimeter))((ConfigOptionInts, manual_fan_speed_internal_infill))(
         (ConfigOptionInts, manual_fan_speed_interlocking_perimeter))((ConfigOptionInts, manual_fan_speed_ironing))(
+        (ConfigOptionInts, manual_fan_speed_overhang_external_perimeter))(
         (ConfigOptionInts, manual_fan_speed_overhang_perimeter))((ConfigOptionInts, manual_fan_speed_perimeter))(
         (ConfigOptionInts, manual_fan_speed_serpentine))((ConfigOptionInts, manual_fan_speed_serpentine_overhang))(
         (ConfigOptionInts, manual_fan_speed_skirt))((ConfigOptionInts, manual_fan_speed_solid_infill))(
@@ -1148,21 +1266,23 @@ PRINT_CONFIG_CLASS_DERIVED_DEFINE(
         (ConfigOptionEnum<DraftShield>, draft_shield))((ConfigOptionFloat, duplicate_distance))(
         (ConfigOptionFloat, extruder_clearance_height))((ConfigOptionFloat, extruder_clearance_radius))(
         (ConfigOptionStrings, extruder_colour))((ConfigOptionPoints, extruder_offset))(
-        (ConfigOptionBools, fan_always_on))((ConfigOptionInts, fan_below_layer_time))(
+        (ConfigOptionEnums<ExtruderType>, extruder_type))((ConfigOptionBools, fan_always_on))(
+        (ConfigOptionInts, fan_below_layer_time))((ConfigOptionInts, fan_lowest_speed))(
         (ConfigOptionInts, fan_spinup_time))((ConfigOptionEnums<FanSpinupResponseType>, fan_spinup_response_type))(
-        (ConfigOptionBools, fan_spinup_bridge_infill))((ConfigOptionBools, fan_spinup_overhang_perimeter))(
-        (ConfigOptionBools, fan_spinup_serpentine_overhang))((ConfigOptionStrings, filament_colour))(
-        (ConfigOptionFloats, filament_transmission_distance))((ConfigOptionStrings, filament_notes))(
-        (ConfigOptionInts, first_layer_bed_temperature))((ConfigOptionFloatOrPercent, first_layer_height))(
-        (ConfigOptionFloatOrPercent, first_layer_travel_speed))((ConfigOptionInts, first_layer_temperature))(
-        (ConfigOptionBool, first_travel_combine_z))((ConfigOptionIntsNullable,
-                                                     idle_temperature))((ConfigOptionInts, full_fan_speed_layer))(
+        (ConfigOptionBools, fan_spinup_bridge_infill))((ConfigOptionBools, fan_spinup_overhang_external_perimeter))(
+        (ConfigOptionBools, fan_spinup_overhang_perimeter))((ConfigOptionBools, fan_spinup_serpentine_overhang))(
+        (ConfigOptionStrings, filament_colour))((ConfigOptionFloats, filament_transmission_distance))(
+        (ConfigOptionStrings, filament_notes))((ConfigOptionInts, first_layer_bed_temperature))(
+        (ConfigOptionFloatOrPercent, first_layer_height))((ConfigOptionFloatOrPercent, first_layer_travel_speed))(
+        (ConfigOptionInts, first_layer_temperature))((ConfigOptionBool, first_travel_combine_z))(
+        (ConfigOptionIntsNullable, idle_temperature))((ConfigOptionInts, full_fan_speed_layer))(
         (ConfigOptionInts, max_fan_speed))((ConfigOptionFloats, max_layer_height))((ConfigOptionInts, min_fan_speed))(
         (ConfigOptionFloats, min_layer_height))((ConfigOptionFloat, max_print_height))(
         (ConfigOptionFloats, min_print_speed))((ConfigOptionFloat, min_skirt_length))((ConfigOptionString, notes))(
         (ConfigOptionString, custom_parameters_print))((ConfigOptionFloats, nozzle_diameter))(
-        (ConfigOptionPercents, nozzle_width_warning_min))((ConfigOptionPercents, nozzle_width_warning_max))(
-        (ConfigOptionFloats, print_nozzle_diameters))((ConfigOptionBools, print_high_flow_nozzle))(
+        (ConfigOptionStrings, nozzles))((ConfigOptionStrings, nozzle))((ConfigOptionBools, nozzle_hardened))(
+        (ConfigOptionInts, nozzle_temperature_max))((ConfigOptionPercents, nozzle_width_warning_min))(
+        (ConfigOptionPercents, nozzle_width_warning_max))((ConfigOptionStrings, print_nozzles))(
         (ConfigOptionBool, ooze_prevention))((ConfigOptionString, output_filename_format))(
         (ConfigOptionStrings, post_process))((ConfigOptionBool, export_script_enabled))(
         (ConfigOptionString, export_script))((ConfigOptionBool, preprocessing_enabled_filament))(
@@ -1174,8 +1294,7 @@ PRINT_CONFIG_CLASS_DERIVED_DEFINE(
         (ConfigOptionFloat, skirt_distance))((ConfigOptionInt, skirt_height))((ConfigOptionInt, skirts))(
         (ConfigOptionInts, slowdown_below_layer_time))((ConfigOptionBools, dont_slow_down_outer_wall))(
         (ConfigOptionBool, spiral_vase))((ConfigOptionInt, standby_temperature_delta))((ConfigOptionInts, temperature))(
-        (ConfigOptionInt, threads))((ConfigOptionString, thumbnails))((ConfigOptionEnum<GCodeThumbnailsFormat>,
-                                                                       thumbnails_format))(
+        (ConfigOptionString, thumbnails))((ConfigOptionEnum<GCodeThumbnailsFormat>, thumbnails_format))(
         (ConfigOptionFloat, travel_acceleration))((ConfigOptionFloat, travel_short_distance_acceleration))(
         (ConfigOptionBools, wipe))((ConfigOptionBool, wipe_tower))((ConfigOptionFloat, wipe_tower_acceleration))(
         (ConfigOptionFloat, wipe_tower_width))((ConfigOptionFloat, wipe_tower_brim_width))(
@@ -1183,7 +1302,8 @@ PRINT_CONFIG_CLASS_DERIVED_DEFINE(
         (ConfigOptionPercent, wipe_tower_extra_flow))((ConfigOptionFloat, wipe_tower_bridging))((ConfigOptionInt,
                                                                                                  wipe_tower_extruder))(
         (ConfigOptionFloats, wiping_volumes_matrix))((ConfigOptionBool, wiping_volumes_use_custom_matrix))(
-        (ConfigOptionFloat, z_offset))((ConfigOptionFloat, time_cost))((ConfigOptionString, currency_symbol)))
+        (ConfigOptionFloat, z_offset))((ConfigOptionStrings, bed_types))((ConfigOptionString, bed_type))(
+        (ConfigOptionFloat, bed_type_z_offset))((ConfigOptionFloat, time_cost))((ConfigOptionString, currency_symbol)))
 
 PRINT_CONFIG_CLASS_DERIVED_DEFINE0(FullPrintConfig, (PrintObjectConfig, PrintRegionConfig, PrintConfig))
 
@@ -1449,7 +1569,8 @@ public:
     bool has(const t_config_option_key &opt_key) const { return m_data.has(opt_key); }
     const ConfigOption *option(const t_config_option_key &opt_key) const { return m_data.option(opt_key); }
     int opt_int(const t_config_option_key &opt_key) const { return m_data.opt_int(opt_key); }
-    int extruder() const { return opt_int("extruder"); }
+    // The extruder key, or 0 (the default extruder) when the config does not hold it
+    int extruder() const { return has("extruder") ? opt_int("extruder") : 0; }
     double opt_float(const t_config_option_key &opt_key) const { return m_data.opt_float(opt_key); }
     std::string opt_serialize(const t_config_option_key &opt_key) const { return m_data.opt_serialize(opt_key); }
 

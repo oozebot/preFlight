@@ -25,6 +25,7 @@
 #include "DSKY/GUI/GLCanvas3D.hpp"
 #include "DSKY/Utils/Http.hpp"
 
+#include "luminary/platform/concurrency/Thread.hpp"
 #include "luminary/platform/paths/Paths.hpp"
 
 #ifdef __linux__
@@ -52,8 +53,10 @@ namespace Luminary
 namespace
 {
 
+#if defined(_WIN32) || defined(__APPLE__)
 // A downloaded installer is started only when it carries oozeBot's code signature; anything
 // else is left in the download folder with a warning, for the user to inspect.
+// Only Windows and macOS start a downloaded installer.
 void refuse_unsigned_download(const boost::filesystem::path &path, const std::string &signer)
 {
     std::string full_message = DSKY::format(
@@ -67,6 +70,7 @@ void refuse_unsigned_download(const boost::filesystem::path &path, const std::st
         DSKY::wxGetApp().QueueEvent(evt);
     DSKY::desktop_open_folder(path.parent_path());
 }
+#endif // _WIN32 || __APPLE__
 
 #ifdef _WIN32
 // Authenticode verification plus the signer's subject: only a certificate whose subject names
@@ -774,23 +778,24 @@ void AppUpdater::sync_download()
     DownloadAppData input_data = p->get_app_data();
     assert(!input_data.url.empty());
 
-    p->m_thread = std::thread(
-        [this, input_data]()
-        {
-            p->m_download_ongoing = true;
-            if (boost::filesystem::path dest_path = p->download_file(input_data); boost::filesystem::exists(dest_path))
-            {
-                if (input_data.start_after)
-                {
-                    p->run_downloaded_file(std::move(dest_path));
-                }
-                else
-                {
-                    DSKY::desktop_open_folder(dest_path.parent_path());
-                }
-            }
-            p->m_download_ongoing = false;
-        });
+    p->m_thread = start_thread("pf_app_download",
+                               [this, input_data]()
+                               {
+                                   p->m_download_ongoing = true;
+                                   if (boost::filesystem::path dest_path = p->download_file(input_data);
+                                       boost::filesystem::exists(dest_path))
+                                   {
+                                       if (input_data.start_after)
+                                       {
+                                           p->run_downloaded_file(std::move(dest_path));
+                                       }
+                                       else
+                                       {
+                                           DSKY::desktop_open_folder(dest_path.parent_path());
+                                       }
+                                   }
+                                   p->m_download_ongoing = false;
+                               });
 }
 
 void AppUpdater::sync_version(const std::string &version_check_url, bool from_user)
@@ -806,7 +811,7 @@ void AppUpdater::sync_version(const std::string &version_check_url, bool from_us
     }
     p->m_triggered_by_user = from_user;
     p->m_cancel = false;
-    p->m_thread = std::thread([this, version_check_url]() { p->version_check(version_check_url); });
+    p->m_thread = start_thread("pf_version_chk", [this, version_check_url]() { p->version_check(version_check_url); });
 }
 
 void AppUpdater::cancel()

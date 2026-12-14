@@ -37,11 +37,6 @@ namespace DSKY
 {
 using namespace Luminary;
 
-static PrinterTechnology printer_technology()
-{
-    return wxGetApp().preset_bundle->printers.get_selected_preset().printer_technology();
-}
-
 static int extruders_count()
 {
     return wxGetApp().extruders_edited_cnt();
@@ -106,11 +101,6 @@ static ObjectList *obj_list()
 static ObjectDataViewModel *list_model()
 {
     return wxGetApp().obj_list()->GetModel();
-}
-
-static const Selection &get_selection()
-{
-    return plater()->canvas3D()->get_selection();
 }
 
 std::vector<wxBitmapBundle *> MenuFactory::get_volume_bitmaps()
@@ -1045,8 +1035,8 @@ void MenuFactory::append_menu_items_instance_manipulation(wxMenu *menu)
         []() { return plater()->can_increase_instances(); }, m_parent);
 
     append_menu_item(
-        menu, wxID_ANY, _L("Fill bed with instances") + dots,
-        _L("Fill the remaining area of bed with instances of the selected object"),
+        menu, wxID_ANY, _L("Fill plate with instances") + dots,
+        _L("Fill the remaining area of the plate with instances of the selected object"),
         [](wxCommandEvent &) { plater()->fill_bed_with_instances(); }, "", nullptr,
         []() { return plater()->can_increase_instances(); }, m_parent);
 }

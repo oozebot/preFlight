@@ -21,6 +21,7 @@
 ///|/ preFlight is based on PrusaSlicer and released under AGPLv3 or higher
 ///|/
 #include "PrintConfig.hpp"
+#include "luminary/config/catalog/MachineLimits.hpp"
 #include "luminary/core/diagnostics/DebugCounters.hpp"
 
 #include <boost/algorithm/string/replace.hpp>
@@ -33,14 +34,22 @@
 #include <boost/preprocessor/cat.hpp>
 #include <cereal/cereal.hpp>
 #include <set>
+#include <map>
+#include <algorithm>
 #include <cmath>
+#include <iomanip>
+#include <locale>
 #include <optional>
+#include <sstream>
 #include <string_view>
 
 #include "luminary/config/model/Config.hpp"
 #include "luminary/core/I18N.hpp"
 #include "luminary/core/format.hpp"
 #include "luminary/config/thumbnails/Thumbnails.hpp"
+#include "luminary/config/bed_types/BedTypes.hpp"
+#include "luminary/config/nozzles/Nozzles.hpp"
+#include "luminary/config/nozzles/TunedNozzles.hpp"
 #include "luminary/core/enum_bitmask.hpp"
 #include "luminary/core/Prelude.hpp"
 
@@ -327,6 +336,12 @@ static const t_config_enum_values s_keys_map_CoolingSlowdownLogicType{
 };
 CONFIG_OPTION_ENUM_DEFINE_STATIC_MAPS(CoolingSlowdownLogicType)
 
+static const t_config_enum_values s_keys_map_ExtruderType{
+    {"direct", int(ExtruderType::DirectDrive)},
+    {"bowden", int(ExtruderType::Bowden)},
+};
+CONFIG_OPTION_ENUM_DEFINE_STATIC_MAPS(ExtruderType)
+
 static const t_config_enum_values s_keys_map_InterlockFlowDetection{
     {"precise", int(ifdPrecise)},
     {"standard", int(ifdStandard)},
@@ -355,12 +370,6 @@ static void assign_printer_technology_to_unknown(t_optiondef_map &options, Print
             kvp.second.printer_technology = printer_technology;
 }
 
-// Maximum extruder temperature, bumped to 1500 to support printing of glass.
-namespace
-{
-const int max_temp = 1500;
-};
-
 PrintConfigDef::PrintConfigDef()
 {
     this->init_common_params();
@@ -384,17 +393,17 @@ void PrintConfigDef::init_common_params()
     def->set_default_value(new ConfigOptionEnum<PrinterTechnology>(ptFFF));
 
     def = this->add("bed_shape", coPoints);
-    def->label = L("Bed shape");
+    def->label = L("Build plate shape");
     def->mode = comAdvanced;
     def->set_default_value(new ConfigOptionPoints{Vec2d(0, 0), Vec2d(200, 0), Vec2d(200, 200), Vec2d(0, 200)});
 
     def = this->add("bed_custom_texture", coString);
-    def->label = L("Bed custom texture");
+    def->label = L("Build plate custom texture");
     def->mode = comAdvanced;
     def->set_default_value(new ConfigOptionString(""));
 
     def = this->add("bed_custom_model", coString);
-    def->label = L("Bed custom model");
+    def->label = L("Build plate custom model");
     def->mode = comAdvanced;
     def->set_default_value(new ConfigOptionString(""));
 
@@ -447,9 +456,9 @@ void PrintConfigDef::init_common_params()
     def->label = L("Color mixing base layers");
     def->category = L("Layers and Perimeters");
     def->tooltip = L("Number of initial layers that print with a single filament instead of color-mixed "
-                     "dither. The bottom of a print is exposed (glass beds, flipped prints) and the dither "
+                     "dither. The bottom of a print is exposed (glass build plates, flipped prints) and the dither "
                      "pattern produces visible striping until the cycle has had several layers to converge. "
-                     "Locking the base to one filament also keeps bed adhesion uniform on the most critical "
+                     "Locking the base to one filament also keeps build plate adhesion uniform on the most critical "
                      "layers. Set to 0 to disable and start color mixing immediately on layer 1.");
     def->min = 0;
     def->max = 10;
@@ -496,8 +505,8 @@ void PrintConfigDef::init_common_params()
     def->label = L("Web interface hostname, IP or URL");
     def->tooltip = L("Optional. The address the Printer tab opens when the web interface is served apart from "
                      "Moonraker, as on a multi-instance host where Mainsail or Fluidd is on port 80 and each "
-                     "printer's Moonraker is on 7125, 7126 and so on. Enter a hostname, an IP address or a full "
-                     "URL, with the port when it is not the default. Uploads always go to the host above. Leave "
+                     "printer's Moonraker is on 7125, 7126 and so on. Enter a hostname, IP address, or URL. Add the "
+                     "port number if not the default. Uploads always go to the host above. Leave "
                      "empty to open the host above in the Printer tab.");
     def->mode = comAdvanced;
     def->cli = ConfigOptionDef::nocli;
@@ -658,10 +667,10 @@ void PrintConfigDef::init_fff_params()
 
     def = this->add("bed_temperature", coInts);
     def->label = L("Other layers");
-    def->tooltip = L("Bed temperature for layers after the first one. "
-                     "Set this to zero to keep the first layer bed temperature for the entire print.");
+    def->tooltip = L("Build plate temperature for layers after the first one. "
+                     "Set this to zero to keep the first layer build plate temperature for the entire print.");
     def->sidetext = L("°C");
-    def->full_label = L("Bed temperature");
+    def->full_label = L("Build plate temperature");
     def->min = 0;
     def->max = 300;
     def->set_default_value(new ConfigOptionInts{0});
@@ -692,9 +701,9 @@ void PrintConfigDef::init_fff_params()
     def->set_default_value(new ConfigOptionInts{0});
 
     def = this->add("bed_temperature_extruder", coInt);
-    def->label = L("Bed temperature by extruder");
+    def->label = L("Build plate temperature by extruder");
     def->category = L("Extruders");
-    def->tooltip = L("The extruder which determines bed temperatures. "
+    def->tooltip = L("The extruder which determines build plate temperatures. "
                      "Set to 0 to determine temperatures based on the first printing extruder "
                      "of the first and the second layers.");
     def->min = 0;
@@ -715,7 +724,7 @@ void PrintConfigDef::init_fff_params()
     def = this->add("between_objects_gcode", coString);
     def->label = L("Between objects G-code");
     def->tooltip = L(
-        "This code is inserted between objects when using sequential printing. By default extruder and bed temperature are reset using non-wait command; however if M104, M109, M140 or M190 are detected in this custom code, preFlight will not add temperature commands. Note that you can use placeholder variables for all preFlight settings, so you can put a \"M109 S[first_layer_temperature]\" command wherever you want.");
+        "This code is inserted between objects when using sequential printing. By default extruder and build plate temperature are reset using non-wait command; however if M104, M109, M140 or M190 are detected in this custom code, preFlight will not add temperature commands. Note that you can use placeholder variables for all preFlight settings, so you can put a \"M109 S[first_layer_temperature]\" command wherever you want.");
     def->multiline = true;
     def->full_width = true;
     def->height = 12;
@@ -734,20 +743,38 @@ void PrintConfigDef::init_fff_params()
     def = this->add("bottom_solid_min_thickness", coFloat);
     def->label = L_CONTEXT("Bottom", "Layers");
     def->category = L("Layers and Perimeters");
-    def->tooltip = L("The number of bottom solid layers is increased above bottom_solid_layers if necessary to satisfy "
-                     "minimum thickness of bottom shell.");
+    def->tooltip = L("Sets the minimum thickness of the bottom shell. When Bottom solid layers is set too low to reach "
+                     "it, more bottom solid layers are added.");
     def->full_label = L("Minimum bottom shell thickness");
     def->sidetext = L("mm");
     def->min = 0;
     def->set_default_value(new ConfigOptionFloat(0.));
 
     def = this->add("bridge_acceleration", coFloat);
-    def->label = L("Bridge");
-    def->tooltip = L("This is the acceleration your printer will use for bridges. "
-                     "Set zero to disable acceleration control for bridges.");
+    def->label = L("Bridge infill");
+    def->tooltip = L("This is the acceleration your printer will use for bridge infill. "
+                     "Set zero to disable acceleration control for bridge infill.");
     def->sidetext = L("mm/s²");
     def->min = 0;
     def->mode = comExpert;
+    def->set_default_value(new ConfigOptionFloat(0));
+
+    def = this->add("overhang_perimeter_acceleration", coFloat);
+    def->label = L("Overhang perimeters");
+    def->category = L("Speed");
+    def->tooltip = L("This is the acceleration your printer will use for inner perimeters printed over air, "
+                     "extra perimeters over overhangs included. Set zero to use the perimeters acceleration.");
+    def->sidetext = L("mm/s²");
+    def->min = 0;
+    def->set_default_value(new ConfigOptionFloat(0));
+
+    def = this->add("overhang_external_perimeter_acceleration", coFloat);
+    def->label = L("Overhang external perimeters");
+    def->category = L("Speed");
+    def->tooltip = L("This is the acceleration your printer will use for external perimeters printed over air. "
+                     "Set zero to use the external perimeters acceleration.");
+    def->sidetext = L("mm/s²");
+    def->min = 0;
     def->set_default_value(new ConfigOptionFloat(0));
 
     def = this->add("bridge_angle", coFloat);
@@ -780,8 +807,20 @@ void PrintConfigDef::init_fff_params()
 
     def = this->add("manual_fan_speed_overhang_perimeter", coInts);
     def->label = L("Overhang perimeters");
-    def->tooltip = L("Fan speed for overhang perimeters. Used in both auto cooling and manual fan modes. "
-                     "In auto mode, this overrides the bridge fan speed specifically for overhang perimeters. "
+    def->tooltip = L("Fan speed for inner overhang perimeters, extra perimeters over overhangs included. "
+                     "Used in both auto cooling and manual fan modes. "
+                     "In auto mode, this overrides the bridge fan speed specifically for inner overhang perimeters. "
+                     "Set to 0 to use no fan for this feature type.");
+    def->sidetext = L("%");
+    def->min = 0;
+    def->max = 100;
+    def->mode = comAdvanced;
+    def->set_default_value(new ConfigOptionInts{100});
+
+    def = this->add("manual_fan_speed_overhang_external_perimeter", coInts);
+    def->label = L("Overhang external perimeters");
+    def->tooltip = L("Fan speed for external overhang perimeters. Used in both auto cooling and manual fan modes. "
+                     "In auto mode, this overrides the bridge fan speed specifically for external overhang perimeters. "
                      "Set to 0 to use no fan for this feature type.");
     def->sidetext = L("%");
     def->min = 0;
@@ -909,6 +948,17 @@ void PrintConfigDef::init_fff_params()
     def->mode = comAdvanced;
     def->set_default_value(new ConfigOptionInts{0});
 
+    def = this->add("print_flow_ratio", coPercent);
+    def->label = L("Flow ratio");
+    def->category = L("Advanced");
+    def->tooltip = L("Multiplies the filament's Extrusion multiplier, so at 90% the print uses 10% less material. "
+                     "To correct a filament's flow, change Extrusion multiplier in Filament Settings instead.");
+    def->sidetext = L("%");
+    def->min = 50;
+    def->max = 150;
+    def->mode = comAdvanced;
+    def->set_default_value(new ConfigOptionPercent(100));
+
     def = this->add("bridge_flow_ratio", coFloat);
     def->label = L("Bridge flow ratio");
     def->category = L("Advanced");
@@ -924,12 +974,12 @@ void PrintConfigDef::init_fff_params()
     def = this->add("bridge_extrusion_width", coFloatOrPercent);
     def->label = L("Bridge infill");
     def->category = L("Extrusion Width");
-    def->tooltip = L(
-        "Set this to a non-zero value to set a manual extrusion width for bridges. "
-        "Bridges print in mid-air and cannot squish against a layer below, so using a narrower width "
-        "(around nozzle diameter) produces better results than the wider solid infill width. "
-        "If left zero, solid infill extrusion width will be used. "
-        "If expressed as percentage (for example 110%) it will be computed over nozzle diameter or layer height, depending on the 'Percentages relative to nozzle size' setting.");
+    def->tooltip = L("Sets the extrusion width of bridge infill. A bridge prints in mid-air and cannot squish against "
+                     "the layer below, so a width close to the nozzle diameter prints better than the wider solid "
+                     "infill width. At 0 the solid infill width is used, and a percentage is taken of the nozzle "
+                     "diameter or the layer height, as Percentages relative to nozzle size sets. preFlight uses this "
+                     "width as a target and fits each bridge's lines between 80% and 120% of it, so they fill the "
+                     "whole bridge from wall to wall.");
     def->sidetext = L("mm or %");
     def->min = 0;
     def->max_literal = 50;
@@ -954,14 +1004,36 @@ void PrintConfigDef::init_fff_params()
     def->set_default_value(new ConfigOptionBool(false));
 
     def = this->add("bridge_speed", coFloat);
-    def->label = L("Bridges");
+    def->label = L("Bridge infill");
     def->category = L("Speed");
-    def->tooltip = L("Speed for printing bridges.");
+    def->tooltip = L("Speed for printing bridge infill.");
     def->sidetext = L("mm/s");
     def->aliases = {"bridge_feed_rate"};
     def->min = 0;
     def->mode = comAdvanced;
     def->set_default_value(new ConfigOptionFloat(60));
+
+    def = this->add("overhang_perimeter_speed", coFloatOrPercent);
+    def->label = L("Overhang perimeters");
+    def->category = L("Speed");
+    def->tooltip = L("Speed for inner perimeters printed over air. Enter mm/s, or a percentage (for example: 50%) "
+                     "of the perimeters speed above. If that speed is automatic, the percentage applies to the "
+                     "automatic speed. Set to zero to use the perimeters speed.");
+    def->sidetext = L("mm/s or %");
+    def->ratio_over = "perimeter_speed";
+    def->min = 0;
+    def->set_default_value(new ConfigOptionFloatOrPercent(0, false));
+
+    def = this->add("overhang_external_perimeter_speed", coFloatOrPercent);
+    def->label = L("Overhang external perimeters");
+    def->category = L("Speed");
+    def->tooltip = L("Speed for external perimeters printed over air. Enter mm/s, or a percentage (for example: 50%) "
+                     "of the external perimeters speed above. If that speed is automatic, the percentage applies to "
+                     "the automatic speed. Set to zero to use the external perimeters speed.");
+    def->sidetext = L("mm/s or %");
+    def->ratio_over = "external_perimeter_speed";
+    def->min = 0;
+    def->set_default_value(new ConfigOptionFloatOrPercent(0, false));
 
     def = this->add("over_bridge_speed", coFloatOrPercent);
     // TRN: Label for speed used to print infill above bridges.
@@ -982,16 +1054,29 @@ void PrintConfigDef::init_fff_params()
     def->mode = comExpert;
     def->set_default_value(new ConfigOptionBool(false));
 
+    // Two sets of four bands, one per wall kind: overhang_speed_N for inner perimeters (extra perimeters
+    // over overhangs included), external_overhang_speed_N for external perimeters and serpentine walls.
+    // Each band's line shows both fields, labelled by wall kind; the full label names band and kind.
     // TRN PrintSettings : "Dynamic overhang speed"
     auto overhang_speed_setting_description = L(
         "Overhang size is expressed as the percentage of the extrusion that is unsupported by the previous layer: "
         "100% is fully unsupported (floating extrusion, bridge), while 0% is fully supported (no overhang). "
         "Speeds for overhang sizes in between are calculated via linear interpolation. "
+        "These speeds apply to inner perimeters, extra perimeters over overhangs included. "
+        "If set as percentage, the speed is calculated over the perimeter speed. "
+        "Note that the speeds generated to gcode will never exceed the max volumetric flow value.");
+    // TRN PrintSettings : "Dynamic overhang speed"
+    auto external_overhang_speed_setting_description = L(
+        "Overhang size is expressed as the percentage of the extrusion that is unsupported by the previous layer: "
+        "100% is fully unsupported (floating extrusion, bridge), while 0% is fully supported (no overhang). "
+        "Speeds for overhang sizes in between are calculated via linear interpolation. "
+        "These speeds apply to external perimeters and serpentine walls. "
         "If set as percentage, the speed is calculated over the external perimeter speed. "
         "Note that the speeds generated to gcode will never exceed the max volumetric flow value.");
 
     def = this->add("overhang_speed_0", coFloatOrPercent);
-    def->label = L("Speed at 100% overhang");
+    def->label = L("Perimeters");
+    def->full_label = L("Speed at 100% overhang (perimeters)");
     def->category = L("Speed");
     def->tooltip = overhang_speed_setting_description;
     def->sidetext = L("mm/s or %");
@@ -1000,7 +1085,8 @@ void PrintConfigDef::init_fff_params()
     def->set_default_value(new ConfigOptionFloatOrPercent(40, true));
 
     def = this->add("overhang_speed_1", coFloatOrPercent);
-    def->label = L("Speed at 75% overhang");
+    def->label = L("Perimeters");
+    def->full_label = L("Speed at 75% overhang (perimeters)");
     def->category = L("Speed");
     def->tooltip = overhang_speed_setting_description;
     def->sidetext = L("mm/s or %");
@@ -1009,7 +1095,8 @@ void PrintConfigDef::init_fff_params()
     def->set_default_value(new ConfigOptionFloatOrPercent(55, true));
 
     def = this->add("overhang_speed_2", coFloatOrPercent);
-    def->label = L("Speed at 50% overhang");
+    def->label = L("Perimeters");
+    def->full_label = L("Speed at 50% overhang (perimeters)");
     def->category = L("Speed");
     def->tooltip = overhang_speed_setting_description;
     def->sidetext = L("mm/s or %");
@@ -1018,7 +1105,8 @@ void PrintConfigDef::init_fff_params()
     def->set_default_value(new ConfigOptionFloatOrPercent(70, true));
 
     def = this->add("overhang_speed_3", coFloatOrPercent);
-    def->label = L("Speed at 25% overhang");
+    def->label = L("Perimeters");
+    def->full_label = L("Speed at 25% overhang (perimeters)");
     def->category = L("Speed");
     def->tooltip = overhang_speed_setting_description;
     def->sidetext = L("mm/s or %");
@@ -1026,20 +1114,63 @@ void PrintConfigDef::init_fff_params()
     def->mode = comExpert;
     def->set_default_value(new ConfigOptionFloatOrPercent(85, true));
 
+    def = this->add("external_overhang_speed_0", coFloatOrPercent);
+    def->label = L("External perimeters");
+    def->full_label = L("Speed at 100% overhang (external perimeters)");
+    def->category = L("Speed");
+    def->tooltip = external_overhang_speed_setting_description;
+    def->sidetext = L("mm/s or %");
+    def->min = 0;
+    def->set_default_value(new ConfigOptionFloatOrPercent(40, true));
+
+    def = this->add("external_overhang_speed_1", coFloatOrPercent);
+    def->label = L("External perimeters");
+    def->full_label = L("Speed at 75% overhang (external perimeters)");
+    def->category = L("Speed");
+    def->tooltip = external_overhang_speed_setting_description;
+    def->sidetext = L("mm/s or %");
+    def->min = 0;
+    def->set_default_value(new ConfigOptionFloatOrPercent(55, true));
+
+    def = this->add("external_overhang_speed_2", coFloatOrPercent);
+    def->label = L("External perimeters");
+    def->full_label = L("Speed at 50% overhang (external perimeters)");
+    def->category = L("Speed");
+    def->tooltip = external_overhang_speed_setting_description;
+    def->sidetext = L("mm/s or %");
+    def->min = 0;
+    def->set_default_value(new ConfigOptionFloatOrPercent(70, true));
+
+    def = this->add("external_overhang_speed_3", coFloatOrPercent);
+    def->label = L("External perimeters");
+    def->full_label = L("Speed at 25% overhang (external perimeters)");
+    def->category = L("Speed");
+    def->tooltip = external_overhang_speed_setting_description;
+    def->sidetext = L("mm/s or %");
+    def->min = 0;
+    def->set_default_value(new ConfigOptionFloatOrPercent(85, true));
+
     def = this->add("enable_dynamic_fan_speeds", coBools);
     def->label = L("Enable dynamic fan speeds");
-    def->tooltip = L("This setting enables dynamic fan speed control on overhangs.");
+    def->tooltip = L("Enables dynamic fan speed control on overhangs, set by the four bands below. "
+                     "The bands apply on top of the layer's automatic fan speed and are scaled by the fan "
+                     "ramp on its layers.");
     def->mode = comExpert;
     def->set_default_value(new ConfigOptionBools{false});
 
     // TRN FilamentSettings : "Dynamic fan speeds"
+    // Same overhang definition as the print page's overhang speed bands: the percentage counts the
+    // unsupported part of the extrusion, so band 0 is the fully unsupported extrusion.
     auto fan_speed_setting_description = L(
-        "Overhang size is expressed as a percentage of overlap of the extrusion with the previous layer: "
-        "100% would be full overlap (no overhang), while 0% represents full overhang (floating extrusion, bridge). "
-        "Fan speeds for overhang sizes in between are calculated via linear interpolation.");
+        "Overhang size is expressed as the percentage of the extrusion that is unsupported by the previous layer: "
+        "100% is fully unsupported (floating extrusion, bridge), while 0% is fully supported (no overhang). "
+        "Fan speeds for overhang sizes in between are calculated via linear interpolation. "
+        "A fully supported extrusion uses the layer's normal fan speed. "
+        "A band never prints below the layer's fan (the minimum fan speed when the fan is kept always on, more on a "
+        "short layer under automatic cooling) and is not limited by the Auto max fan speed.");
 
     def = this->add("overhang_fan_speed_0", coInts);
-    def->label = L("Overhang fan speed 0%");
+    def->label = L("Fan speed at 100% overhang");
     def->tooltip = fan_speed_setting_description;
     def->sidetext = L("%");
     def->min = 0;
@@ -1048,7 +1179,7 @@ void PrintConfigDef::init_fff_params()
     def->set_default_value(new ConfigOptionInts{0});
 
     def = this->add("overhang_fan_speed_1", coInts);
-    def->label = L("Overhang fan speed 25%");
+    def->label = L("Fan speed at 75% overhang");
     def->tooltip = fan_speed_setting_description;
     def->sidetext = L("%");
     def->min = 0;
@@ -1057,7 +1188,7 @@ void PrintConfigDef::init_fff_params()
     def->set_default_value(new ConfigOptionInts{0});
 
     def = this->add("overhang_fan_speed_2", coInts);
-    def->label = L("Overhang fan speed 50%");
+    def->label = L("Fan speed at 50% overhang");
     def->tooltip = fan_speed_setting_description;
     def->sidetext = L("%");
     def->min = 0;
@@ -1066,7 +1197,7 @@ void PrintConfigDef::init_fff_params()
     def->set_default_value(new ConfigOptionInts{0});
 
     def = this->add("overhang_fan_speed_3", coInts);
-    def->label = L("Overhang fan speed 75%");
+    def->label = L("Fan speed at 25% overhang");
     def->tooltip = fan_speed_setting_description;
     def->sidetext = L("%");
     def->min = 0;
@@ -1078,7 +1209,7 @@ void PrintConfigDef::init_fff_params()
     def->label = L("Brim width");
     def->category = L("Skirt and brim");
     def->tooltip = L("The horizontal width of the brim that will be printed around each object on the first layer. "
-                     "When raft is used, no brim is generated (use raft_first_layer_expansion).");
+                     "No brim is printed with a raft. Use First layer expansion to widen the raft instead.");
     def->sidetext = L("mm");
     def->min = 0;
     def->max = 200;
@@ -1409,8 +1540,8 @@ void PrintConfigDef::init_fff_params()
     def = this->add("extruder_clearance_height", coFloat);
     def->label = L("Height");
     def->tooltip = L(
-        "Only used when 'Print Settings -> Complete individual objects' is active. Set this to the vertical "
-        "distance between your nozzle tip and (usually) the X carriage rods. Used to check for collisions "
+        "Only used when Complete individual objects is enabled in Print Settings > Output options. Set this to the "
+        "vertical distance between your nozzle tip and (usually) the X carriage rods. Used to check for collisions "
         "with previously printed objects and to prevent them when arranging.\n"
         "The value is ignored for printers that come with more detailed extruder models.");
     def->sidetext = L("mm");
@@ -1421,9 +1552,9 @@ void PrintConfigDef::init_fff_params()
     def = this->add("extruder_clearance_radius", coFloat);
     def->label = L("Radius");
     def->tooltip = L(
-        "Only used when 'Print Settings -> Complete individual objects' is active. Set this to a radius "
-        "of a nozzle-centered cylinder big enough to enclose the extruder assembly. Used to check for collisions "
-        "with previously printed objects and to prevent them when arranging.\n"
+        "Only used when Complete individual objects is enabled in Print Settings > Output options. Set this to a "
+        "radius of a nozzle-centered cylinder big enough to enclose the extruder assembly. Used to check for "
+        "collisions with previously printed objects and to prevent them when arranging.\n"
         "The value is ignored for printers that come with more detailed extruder models.");
     def->sidetext = L("mm");
     def->min = 0;
@@ -1503,6 +1634,17 @@ void PrintConfigDef::init_fff_params()
     def->mode = comExpert;
     def->set_default_value(new ConfigOptionInts{60});
 
+    def = this->add("fan_lowest_speed", coInts);
+    def->label = L("Lowest running speed");
+    def->tooltip = L("The lowest speed this fan runs at. A fan command above 0 and below it is written at this value; "
+                     "0 keeps the fan off. Auto cooling, the bridge infill fan, the overhang fan bands and manual fan "
+                     "controls all conform to it, so the firmware's own minimum (Klipper's off_below, Marlin's "
+                     "FAN_MIN_PWM) is not needed for these commands.");
+    def->sidetext = L("%");
+    def->min = 0;
+    def->max = 100;
+    def->set_default_value(new ConfigOptionInts{0});
+
     def = this->add("fan_spinup_time", coInts);
     def->label = L("Spin-up time");
     def->tooltip = L("Time in milliseconds for the part cooling fan to spin up from 0% to 100%. "
@@ -1542,7 +1684,15 @@ void PrintConfigDef::init_fff_params()
 
     def = this->add("fan_spinup_overhang_perimeter", coBools);
     def->label = L("Overhang perimeters");
-    def->tooltip = L("Enable early fan spin-up before overhang perimeters. "
+    def->tooltip = L("Enable early fan spin-up before inner overhang perimeters. "
+                     "When enabled, the fan command is issued early enough for the fan to reach target speed "
+                     "before the overhang begins. Requires Spin-up time > 0.");
+    def->mode = comAdvanced;
+    def->set_default_value(new ConfigOptionBools{false});
+
+    def = this->add("fan_spinup_overhang_external_perimeter", coBools);
+    def->label = L("Overhang external perimeters");
+    def->tooltip = L("Enable early fan spin-up before external overhang perimeters. "
                      "When enabled, the fan command is issued early enough for the fan to reach target speed "
                      "before the overhang begins. Requires Spin-up time > 0.");
     def->mode = comAdvanced;
@@ -1573,7 +1723,7 @@ void PrintConfigDef::init_fff_params()
                      "you have not measured -- this works reasonably for most opaque PLA but can be off for "
                      "translucent, silk, or specialty filaments.");
     def->sidetext = L("mm");
-    def->min = 0.1;
+    def->min = 0.1f;
     def->max = 20.0;
     def->mode = comAdvanced;
     def->set_default_value(new ConfigOptionFloats{4.0});
@@ -1633,6 +1783,52 @@ void PrintConfigDef::init_fff_params()
     def->tooltip = L("Maximum speed allowed for this filament while printing infill with "
                      "self intersections in a single layer. "
                      "Set to zero for no limit.");
+    def->sidetext = L("mm/s");
+    def->min = 0;
+    def->mode = comAdvanced;
+    def->set_default_value(new ConfigOptionFloats{0.});
+
+    // The high-flow twins of the four keys above, used on an extruder whose installed nozzle is high
+    // flow; zero means the standard value
+    def = this->add("filament_max_volumetric_flow_high_flow", coFloats);
+    def->label = L("Max volumetric flow");
+    def->tooltip = L("Maximum volumetric flow (mm³/s) this filament can sustain. "
+                     "Used by Auto speed to calculate print move speeds. "
+                     "Also caps all print speeds regardless of Auto speed. "
+                     "Used instead of the standard value on an extruder whose installed nozzle is high flow; "
+                     "zero uses the standard value.");
+    def->sidetext = L("mm³/s");
+    def->min = 0;
+    def->mode = comAdvanced;
+    def->set_default_value(new ConfigOptionFloats{0.});
+
+    def = this->add("filament_max_print_speed_high_flow", coFloats);
+    def->label = L("Max print speed");
+    def->tooltip = L("Overrides the print profile's Max print speed for auto speed calculations. "
+                     "Used instead of the standard value on an extruder whose installed nozzle is high flow; "
+                     "zero uses the standard value.");
+    def->sidetext = L("mm/s");
+    def->min = 0;
+    def->mode = comAdvanced;
+    def->set_default_value(new ConfigOptionFloats{0.});
+
+    def = this->add("filament_infill_max_speed_high_flow", coFloats);
+    def->label = L("Max non-crossing infill speed");
+    def->tooltip = L("Maximum speed allowed for this filament while printing infill without "
+                     "any self intersections in a single layer. "
+                     "Used instead of the standard value on an extruder whose installed nozzle is high flow; "
+                     "zero uses the standard value.");
+    def->sidetext = L("mm/s");
+    def->min = 0;
+    def->mode = comAdvanced;
+    def->set_default_value(new ConfigOptionFloats{0.});
+
+    def = this->add("filament_infill_max_crossing_speed_high_flow", coFloats);
+    def->label = L("Max crossing infill speed");
+    def->tooltip = L("Maximum speed allowed for this filament while printing infill with "
+                     "self intersections in a single layer. "
+                     "Used instead of the standard value on an extruder whose installed nozzle is high flow; "
+                     "zero uses the standard value.");
     def->sidetext = L("mm/s");
     def->min = 0;
     def->mode = comAdvanced;
@@ -1738,9 +1934,8 @@ void PrintConfigDef::init_fff_params()
 
     def = this->add("filament_purge_multiplier", coPercents);
     def->label = L("Purge volume multiplier");
-    def->tooltip = L("Purging volume on the wipe tower is determined by 'multimaterial_purging' in Printer Settings. "
-                     "This option allows to modify the volume on filament level. "
-                     "Note that the project can override this by setting project-specific values.");
+    def->tooltip = L("Scales the purging volume on the wipe tower for this filament. The volume itself is set by "
+                     "Purging volume in Printer Settings. A project can override it with its own values.");
     def->sidetext = L("%");
     def->min = 0;
     def->mode = comExpert;
@@ -1836,8 +2031,8 @@ void PrintConfigDef::init_fff_params()
 
     def = this->add("filament_abrasive", coBools);
     def->label = L("Abrasive material");
-    def->tooltip = L(
-        "This flag means that the material is abrasive and requires a hardened nozzle. The value is used by the printer to check it.");
+    def->tooltip = L("This material is abrasive and needs a nozzle marked Hardened in the nozzle editor. preFlight "
+                     "warns when it is loaded on a nozzle that isn't.");
     def->mode = comExpert;
     def->set_default_value(new ConfigOptionBools{false});
 
@@ -1856,6 +2051,26 @@ void PrintConfigDef::init_fff_params()
     def->tooltip = L("Pressure advance value for this filament. "
                      "Higher values compensate for more flexible filament or longer Bowden tubes. "
                      "Typical values range from 0.01 to 0.15 for direct drive and 0.3 to 1.0 for Bowden.");
+    def->min = 0;
+    def->set_default_value(new ConfigOptionFloats{0.});
+
+    // The second pressure advance pair: with its flag on, it takes the place of the pair above on an
+    // extruder whose installed nozzle is high flow
+    def = this->add("filament_enable_pressure_advance_high_flow", coBools);
+    def->label = L("Enable high flow pressure advance");
+    def->tooltip = L("Enable automatic pressure advance command emission for this filament on an extruder "
+                     "whose installed nozzle is high flow. "
+                     "When enabled, the appropriate firmware command is inserted after the start "
+                     "filament G-code using the high flow pressure advance value.\n\n"
+                     "RepRapFirmware: M572 D<extruder> S<value>\n"
+                     "Klipper: SET_PRESSURE_ADVANCE ADVANCE=<value>\n"
+                     "Marlin: M900 K<value>");
+    def->set_default_value(new ConfigOptionBools{false});
+
+    def = this->add("filament_pressure_advance_high_flow", coFloats);
+    def->label = L("High flow pressure advance");
+    def->tooltip = L("Pressure advance value used on an extruder whose installed nozzle is high flow, "
+                     "emitted when Enable high flow pressure advance is on.");
     def->min = 0;
     def->set_default_value(new ConfigOptionFloats{0.});
 
@@ -2026,11 +2241,11 @@ void PrintConfigDef::init_fff_params()
 
     def = this->add("first_layer_bed_temperature", coInts);
     def->label = L("First layer");
-    def->full_label = L("First layer bed temperature");
+    def->full_label = L("First layer build plate temperature");
     def->tooltip = L("Heated build plate temperature for the first layer. Set this to zero to disable "
-                     "bed temperature control commands in the output.");
+                     "build plate temperature control commands in the output.");
     def->sidetext = L("°C");
-    def->max = 0;
+    def->min = 0;
     def->max = 300;
     def->set_default_value(new ConfigOptionInts{0});
 
@@ -2173,7 +2388,7 @@ void PrintConfigDef::init_fff_params()
     def->category = L("Fuzzy skin");
     def->tooltip = L("When enabled, fuzzy skin is applied to all layers including the first layer (layer 0). "
                      "When disabled, fuzzy skin is skipped on the first layer, giving a smooth bottom surface "
-                     "for better bed adhesion while maintaining the fuzzy texture on all other layers.");
+                     "for better build plate adhesion while maintaining the fuzzy texture on all other layers.");
     def->mode = comAdvanced;
     def->set_default_value(new ConfigOptionBool(false));
 
@@ -2213,7 +2428,7 @@ void PrintConfigDef::init_fff_params()
                      "Higher values create larger texture features. "
                      "Only applies to Perlin, Billow, Ridged, and Voronoi noise types.");
     def->sidetext = L("mm");
-    def->min = 0.1;
+    def->min = 0.1f;
     def->max = 100;
     def->mode = comAdvanced;
     def->set_default_value(new ConfigOptionFloat(3.0));
@@ -2351,9 +2566,8 @@ void PrintConfigDef::init_fff_params()
 
     def = this->add("gcode_comments", coBool);
     def->label = L("Verbose G-code");
-    def->tooltip = L("Enable this to get a commented G-code file, with each line explained by a descriptive text. "
-                     "If you print from SD card, the additional weight of the file could make your firmware "
-                     "slow down.");
+    def->tooltip = L("Adds a comment to each line of G-code that explains what it does. If you print from an SD card, "
+                     "this option could make your firmware slow down due to the larger file size.");
     def->mode = comExpert;
     def->set_default_value(new ConfigOptionBool(0));
 
@@ -2454,8 +2668,8 @@ void PrintConfigDef::init_fff_params()
 
     def = this->add("travel_short_distance_acceleration", coFloat);
     def->label = L("Travel short distance acceleration");
-    def->tooltip = L(
-        "Acceleration used for short travel moves. Short travel distance is determined by the retract_before_travel setting.");
+    def->tooltip = L("Acceleration used for short travel moves to an external perimeter. A travel is short when it is "
+                     "shorter than Minimum travel after retraction.");
     def->sidetext = L("mm/s²");
     def->min = 0;
     def->mode = comExpert;
@@ -2481,8 +2695,9 @@ void PrintConfigDef::init_fff_params()
         "Connect an infill line to an internal perimeter with a short segment of an additional perimeter. "
         "If expressed as percentage (example: 15%) it is calculated over infill extrusion width. "
         "preFlight tries to connect two close infill lines to a short perimeter segment. If no such perimeter segment "
-        "shorter than infill_anchor_max is found, the infill line is connected to a perimeter segment at just one side "
-        "and the length of the perimeter segment taken is limited to this parameter, but no longer than anchor_length_max. "
+        "shorter than Maximum length of the infill anchor is found, the infill line is connected to a perimeter segment "
+        "at just one side and the length of the perimeter segment taken is limited to this parameter, but no longer "
+        "than Maximum length of the infill anchor. "
         "Set this parameter to zero to disable anchoring perimeters connected to a single infill line.");
     def->sidetext = L("mm or %");
     def->ratio_over = "infill_extrusion_width";
@@ -2506,7 +2721,8 @@ void PrintConfigDef::init_fff_params()
         "If expressed as percentage (example: 15%) it is calculated over infill extrusion width. "
         "preFlight tries to connect two close infill lines to a short perimeter segment. If no such perimeter segment "
         "shorter than this parameter is found, the infill line is connected to a perimeter segment at just one side "
-        "and the length of the perimeter segment taken is limited to infill_anchor, but no longer than this parameter. "
+        "and the length of the perimeter segment taken is limited to Length of the infill anchor, but no longer than "
+        "this parameter. "
         "Set this parameter to zero to disable anchoring.");
     def->sidetext = def_infill_anchor_min->sidetext;
     def->ratio_over = def_infill_anchor_min->ratio_over;
@@ -2594,11 +2810,11 @@ void PrintConfigDef::init_fff_params()
     def = this->add("bridge_infill_overlap", coFloatOrPercent);
     def->label = L("Bridge infill overlap");
     def->category = L("Advanced");
-    def->tooltip = L("Controls overlap between adjacent bridge infill lines. "
-                     "At 0% (default), lines touch edge-to-edge. Positive values create overlap "
-                     "(lines print closer, may help lines support each other). Negative values "
-                     "create gaps between lines. "
-                     "The overlap amount is calculated from layer height.");
+    def->tooltip = L("Sets how much neighboring bridge infill lines overlap, as a percentage of their width. At 0% "
+                     "the lines touch edge to edge, a positive value prints them closer together, and a negative "
+                     "value leaves gaps between them. preFlight uses this as a target and adjusts the spacing on "
+                     "each bridge, and the line width on a narrow one, so the lines fill the whole bridge from wall "
+                     "to wall.");
     def->sidetext = L("mm or %");
     def->ratio_over = "layer_height";
     def->min = -100;
@@ -2611,12 +2827,12 @@ void PrintConfigDef::init_fff_params()
     def = this->add("bridge_infill_perimeter_overlap", coFloatOrPercent);
     def->label = L("Bridge infill/perimeters overlap");
     def->category = L("Advanced");
-    def->tooltip = L("Controls overlap between bridge infill and the innermost perimeter. "
-                     "Separate from 'Infill/perimeters overlap' which affects normal infill. "
-                     "Extruded beads have rounded edges that must overlap for proper bonding. "
-                     "The default 21.46% is derived from the geometric constant (1 - π/4), "
-                     "which accounts for the semicircular bead cross-section. The overlap amount "
-                     "is calculated from layer height. At 0%, edges touch. Negative values create gaps.");
+    def->tooltip = L("Sets how far bridge infill reaches into the innermost perimeter, as a percentage of that "
+                     "perimeter's width. Infill/perimeters overlap sets the same for other infill. The default of "
+                     "21.46% comes from the rounded shape of a bead (1 - π/4), so the edges overlap enough to bond. "
+                     "At 0% the edges touch, and a negative value leaves a gap. To avoid widening the lines of a "
+                     "narrow bridge, preFlight shortens their reach into the perimeter by up to half of this "
+                     "overlap.");
     def->sidetext = L("mm or %");
     def->ratio_over = "layer_height";
     def->min = -100;
@@ -2805,8 +3021,8 @@ void PrintConfigDef::init_fff_params()
     def = this->add("binary_gcode", coBool);
     def->label = L("Supports binary G-code");
     def->tooltip = L(
-        "Enable, if the firmware supports binary G-code format (bgcode). "
-        "To generate .bgcode files, make sure you have binary G-code enabled in Configuration->Preferences->Other.");
+        "Enable if the firmware supports the binary G-code format (bgcode). To generate .bgcode files, make sure "
+        "binary G-code is also enabled in Configuration > Preferences > Other.");
     def->mode = comExpert;
     def->set_default_value(new ConfigOptionBool(false));
 
@@ -2913,13 +3129,14 @@ void PrintConfigDef::init_fff_params()
     def->mode = comAdvanced;
     def->set_default_value(new ConfigOptionFloats{0., 0.});
 
-    // M205 J... [mm] - Junction Deviation for Marlin 2.x firmware
+    // Junction deviation [mm] for Marlin 2.x firmware: read by the time estimate only, no M205 J is written
     def = this->add("machine_max_junction_deviation", coFloats);
     def->full_label = L("Junction deviation");
     def->category = L("Machine limits");
     def->tooltip = L("Junction deviation for Marlin 2.x firmware (M205 J).\n\n"
-                     "When set to a value greater than 0, the slicer will use the junction deviation "
-                     "algorithm instead of classic jerk for time estimation and will output M205 J in the G-code.\n\n"
+                     "When set to a value greater than 0, preFlight uses the junction deviation "
+                     "algorithm instead of classic jerk for the time estimate. "
+                     "preFlight does not write M205 J to the G-code, so the printer keeps its own setting.\n\n"
                      "Junction deviation provides more accurate cornering speed calculations by allowing "
                      "the toolhead to deviate from the ideal path by this distance at corners.\n\n"
                      "Typical values: 0.01 - 0.08 mm\n"
@@ -2945,7 +3162,7 @@ void PrintConfigDef::init_fff_params()
     def->set_default_value(new ConfigOptionString("M566 X900 Y900 Z600 E300 P0"));
 
     def = this->add("machine_rrf_m201", coString);
-    def->label = L("M201 (Max Accel)");
+    def->label = L("M201 (Max accel)");
     def->category = L("Machine limits");
     def->tooltip = L("Enter your M201 command from config.g.\n\n"
                      "Sets maximum acceleration per axis in mm/s\u00B2.\n\n"
@@ -2954,7 +3171,7 @@ void PrintConfigDef::init_fff_params()
     def->set_default_value(new ConfigOptionString("M201 X1000 Y1000 Z200 E500"));
 
     def = this->add("machine_rrf_m203", coString);
-    def->label = L("M203 (Max Speed)");
+    def->label = L("M203 (Max speed)");
     def->category = L("Machine limits");
     def->tooltip = L("Enter your M203 command from config.g.\n\n"
                      "Sets maximum feedrate per axis in mm/min (NOT mm/sec!).\n\n"
@@ -3037,26 +3254,26 @@ void PrintConfigDef::init_fff_params()
                      "Can be changed mid-print with:\n"
                      "  SET_VELOCITY_LIMIT MINIMUM_CRUISE_RATIO=<value>");
     def->min = 0;
-    def->max = 0.99;
+    def->max = 0.99f;
     def->mode = comAdvanced;
     def->set_default_value(new ConfigOptionFloat(0.5));
 
     def = this->add("machine_time_compensation", coPercent);
-    def->label = L("Real-World Compensation");
+    def->label = L("Real-world compensation");
     def->category = L("Machine limits");
     def->tooltip = L("Adjusts time estimates to better match real-world print times.\n\n"
                      "Negative values increase the estimate (more conservative).\n"
                      "Positive values decrease the estimate (more aggressive).\n\n"
                      "Examples:\n"
-                     "  -15% = Estimate will be 15% longer (recommended starting point)\n"
-                     "  0% = No adjustment (pure physics calculation)\n"
-                     "  +10% = Estimate will be 10% shorter\n\n"
+                     "  0% = no adjustment (the default)\n"
+                     "  -15% = the estimate 15% longer\n"
+                     "  +10% = the estimate 10% shorter\n\n"
                      "Adjust based on how your actual prints compare to estimates.");
     def->sidetext = L("%");
     def->min = -50;
     def->max = 50;
     def->mode = comAdvanced;
-    def->set_default_value(new ConfigOptionPercent(-15));
+    def->set_default_value(new ConfigOptionPercent(0));
 
     // M204 P... [mm/sec^2]
     def = this->add("machine_max_acceleration_extruding", coFloats);
@@ -3090,8 +3307,10 @@ void PrintConfigDef::init_fff_params()
     def->set_default_value(new ConfigOptionFloats{1500., 1250.});
 
     def = this->add("max_fan_speed", coInts);
-    def->label = L("Max");
-    def->tooltip = L("This setting represents the maximum speed of your fan.");
+    def->label = L("Auto max");
+    def->tooltip = L("The fan speed automatic cooling reaches on the shortest layers; on a short layer the fan rises "
+                     "from Min toward this value. Bridge infill, the overhang fan bands and manual fan controls are "
+                     "not limited by it.");
     def->sidetext = L("%");
     def->min = 0;
     def->max = 100;
@@ -3100,6 +3319,7 @@ void PrintConfigDef::init_fff_params()
 
     def = this->add("max_layer_height", coFloats);
     def->label = L("Max");
+    def->full_label = L("Max layer height");
     def->tooltip = L("This is the highest printable layer height for this extruder, used to cap "
                      "the variable layer height and support layer height. Maximum recommended layer height "
                      "is 75% of the extrusion width to achieve reasonable inter-layer adhesion. "
@@ -3174,8 +3394,9 @@ void PrintConfigDef::init_fff_params()
     def->set_default_value(new ConfigOptionFloat(0));
 
     def = this->add("min_fan_speed", coInts);
-    def->label = L("Min");
-    def->tooltip = L("This setting represents the minimum PWM your fan needs to work.");
+    def->label = L("Auto min");
+    def->tooltip = L("The fan speed when the fan is kept always on, and the speed automatic cooling starts from on a "
+                     "short layer.");
     def->sidetext = L("%");
     def->min = 0;
     def->max = 100;
@@ -3184,6 +3405,7 @@ void PrintConfigDef::init_fff_params()
 
     def = this->add("min_layer_height", coFloats);
     def->label = L("Min");
+    def->full_label = L("Min layer height");
     def->tooltip = L("This is the lowest printable layer height for this extruder and limits "
                      "the resolution for variable layer height. Typical values are between 0.05 mm and 0.1 mm.");
     def->sidetext = L("mm");
@@ -3234,27 +3456,37 @@ void PrintConfigDef::init_fff_params()
     def->mode = comExpert;
     def->set_default_value(new ConfigOptionString(""));
 
-    def = this->add("print_nozzle_diameters", coFloats);
-    def->label = L("Print nozzle diameters");
-    def->tooltip = L(
-        "Nozzle diameters for this print profile. When set, these values override the printer's nozzle diameters.");
-    def->sidetext = L("mm");
-    def->min = 0.1;
-    def->max = 2;
-    def->mode = comAdvanced;
-    def->set_default_value(new ConfigOptionFloats{});
-
-    def = this->add("print_high_flow_nozzle", coBools);
-    def->label = L("High flow nozzle");
-    def->tooltip = L("Print preset-specific high flow nozzle settings");
-    def->mode = comAdvanced;
-    def->set_default_value(new ConfigOptionBools{});
+    // One record per tuned nozzle in the grammar of the printer's nozzle list, so a nozzle keeps its whole identity
+    def = this->add("print_nozzles", coStrings);
+    def->label = L("Tuned for nozzle");
+    def->tooltip = L("The nozzles this print profile was tuned on. Empty means any nozzle. Printing with a different "
+                     "nozzle shows a warning but still slices.");
+    def->set_default_value(new ConfigOptionStrings());
 
     def = this->add("nozzle_diameter", coFloats);
     def->label = L("Nozzle diameter");
     def->tooltip = L("This is the diameter of your extruder nozzle (for example: 0.5, 0.35 etc.)");
     def->sidetext = L("mm");
     def->set_default_value(new ConfigOptionFloats{0.4});
+
+    def = this->add("nozzles", coStrings);
+    def->label = L("Nozzles");
+    def->tooltip = L("The nozzles this printer has: a diameter, a high-flow flag, a hardened flag and an optional "
+                     "identifier each, in the order of the nozzle editor.");
+    def->cli = ConfigOptionDef::nocli;
+    def->set_default_value(new ConfigOptionStrings());
+
+    def = this->add("nozzle", coStrings);
+    def->label = L("Nozzle");
+    def->tooltip = L("The identifier of the nozzle installed on each extruder, empty for a nozzle without one. The "
+                     "editor sets it with the extruder's nozzle diameter and flags.");
+    def->set_default_value(new ConfigOptionStrings{""});
+
+    def = this->add("nozzle_hardened", coBools);
+    def->label = L("Hardened nozzle");
+    def->tooltip = L("Whether the nozzle installed on each extruder is marked hardened, safe for abrasive filament.");
+    def->cli = ConfigOptionDef::nocli;
+    def->set_default_value(new ConfigOptionBools{false});
 
     def = this->add("nozzle_width_warning_min", coPercents);
     def->label = L("Width warning min");
@@ -3278,6 +3510,27 @@ void PrintConfigDef::init_fff_params()
     def->min = 33;
     def->max = 500;
     def->set_default_value(new ConfigOptionPercents{150});
+
+    // The hot end's limit per extruder; the validation warns of a filament above it
+    def = this->add("nozzle_temperature_max", coInts);
+    def->label = L("Maximum nozzle temperature");
+    def->tooltip = L("Sets the maximum nozzle temperature for this extruder. Use the lower of your hot end's rating "
+                     "and your firmware's own maximum. preFlight warns you when you slice with a filament set hotter "
+                     "than this. Calibration tests that change the nozzle temperature require it. 0 means no maximum.");
+    def->sidetext = L("°C");
+    def->min = 0;
+    def->max = max_temp;
+    def->set_default_value(new ConfigOptionInts{0});
+
+    // A fact of each extruder's hardware; calibration tests read it to choose their default values
+    def = this->add("extruder_type", coEnums);
+    def->label = L("Extruder type");
+    def->tooltip = L("Sets whether this extruder is direct drive or Bowden. Calibration tests use it to choose their "
+                     "default values. It does not change your prints.");
+    def->set_enum<ExtruderType>(
+        std::initializer_list<std::pair<std::string_view, std::string_view>>{{"direct", L("Direct drive")},
+                                                                             {"bowden", L("Bowden")}});
+    def->set_default_value(new ConfigOptionEnums<ExtruderType>{ExtruderType::DirectDrive});
 
     def = this->add("host_type", coEnum);
     def->label = L("Host Type");
@@ -3349,8 +3602,8 @@ void PrintConfigDef::init_fff_params()
 
     def = this->add("multimaterial_purging", coFloat);
     def->label = L("Purging volume");
-    def->tooltip = L("Determines purging volume on the wipe tower. This can be modified in Filament Settings "
-                     "('filament_purge_multiplier') or overridden using project-specific settings.");
+    def->tooltip = L("Sets the purging volume on the wipe tower. Each filament can scale it with Purge volume "
+                     "multiplier in Filament Settings. A project can override it with its own values.");
     def->sidetext = L("mm³");
     def->mode = comAdvanced;
     def->set_default_value(new ConfigOptionFloat(140.));
@@ -3527,10 +3780,13 @@ void PrintConfigDef::init_fff_params()
     def = this->add("serpentine_solid_surfaces", coBool);
     def->label = L("Solid top/bottom surfaces");
     def->category = L("Layers and Perimeters");
-    def->tooltip = L("Print the visible portions of top and bottom surfaces as ordinary solid infill, "
-                     "using the solid layer counts from Horizontal shells. The boundary keeps the "
-                     "serpentine zigzag at its shortest depth so the side pattern stays continuous, and "
-                     "covered interior areas continue as serpentine.");
+    // TRN: Top and Bottom are the two settings under Horizontal shells, and Limit Serpentine depth is a setting's
+    // label: use their translations
+    def->tooltip = L("Prints the top and bottom faces as ordinary solid infill, two layers deep, instead of "
+                     "serpentine. To keep the top or bottom serpentine, set Top or Bottom under Horizontal "
+                     "shells to 0. Any other count gives the same two layers. Works only when Limit "
+                     "Serpentine depth is off. A narrow band of serpentine stays around the edge of each "
+                     "face, so the pattern on the sides is not broken.");
     def->set_default_value(new ConfigOptionBool(false));
 
     def = this->add("serpentine_ridges", coEnum);
@@ -3794,7 +4050,7 @@ void PrintConfigDef::init_fff_params()
     def = this->add("raft_first_layer_expansion", coFloat);
     def->label = L("First layer expansion");
     def->category = L("Support material");
-    def->tooltip = L("Expansion of the first raft or support layer to improve adhesion to print bed.");
+    def->tooltip = L("Expansion of the first raft or support layer to improve adhesion to the build plate.");
     def->sidetext = L("mm");
     def->min = 0;
     def->mode = comExpert;
@@ -3874,7 +4130,7 @@ void PrintConfigDef::init_fff_params()
 
     def = this->add("retract_length", coFloats);
     def->label = L("Retraction length");
-    def->full_label = L("Retraction Length");
+    def->full_label = L("Retraction length");
     def->tooltip = L("When retraction is triggered, filament is pulled back by the specified amount "
                      "(the length is measured on raw filament, before it enters the extruder).");
     def->sidetext = L("mm (zero to disable)");
@@ -3927,7 +4183,8 @@ void PrintConfigDef::init_fff_params()
     def = this->add("nozzle_high_flow", coBools);
     def->label = L("High flow nozzle");
     def->tooltip = L(
-        "High flow nozzles allow higher print speeds.\n\nNote: This value is controlled from Print Settings > Advanced > Tool Configuration");
+        "Whether the nozzle installed on each extruder is a high flow nozzle. The nozzle editor sets it with the "
+        "extruder's nozzle.");
     def->mode = comExpert;
     def->readonly = true;
     def->set_default_value(new ConfigOptionBools{false});
@@ -3977,25 +4234,37 @@ void PrintConfigDef::init_fff_params()
     def->set_default_value(new ConfigOptionFloats{0.});
 
     def = this->add("retract_speed", coFloats);
-    def->label = L("Retraction Speed");
-    def->full_label = L("Retraction Speed");
+    def->label = L("Retraction speed");
+    def->full_label = L("Retraction speed");
     def->tooltip = L("The speed for retractions (it only applies to the extruder motor).");
     def->sidetext = L("mm/s");
     def->mode = comAdvanced;
     def->set_default_value(new ConfigOptionFloats{40.});
 
     def = this->add("deretract_speed", coFloats);
-    def->label = L("Deretraction Speed");
-    def->full_label = L("Deretraction Speed");
+    def->label = L("Deretraction speed");
+    def->full_label = L("Deretraction speed");
     def->tooltip = L("The speed for loading of a filament into extruder after retraction "
                      "(it only applies to the extruder motor). If left to zero, the retraction speed is used.");
     def->sidetext = L("mm/s");
     def->mode = comAdvanced;
     def->set_default_value(new ConfigOptionFloats{0.});
 
+    def = this->add("external_seam_gap_distance", coFloatOrPercent);
+    def->label = L("External seam gap");
+    def->tooltip = L("The distance between the endpoints of the outer wall's loop. "
+                     "Positive values will shorten and interrupt the loop slightly to reduce the seam. "
+                     "Negative values will extend the loop, causing the endpoints to overlap slightly. "
+                     "When percents are used, the distance is derived from the nozzle diameter. "
+                     "Set to zero to disable this feature.");
+    def->sidetext = L("mm or %");
+    def->mode = comAdvanced;
+    def->set_default_value(new ConfigOptionFloatOrPercent{15., true});
+
     def = this->add("seam_gap_distance", coFloatOrPercent);
-    def->label = L("Seam gap distance");
-    def->tooltip = L("The distance between the endpoints of a closed loop perimeter. "
+    def->label = L("Internal seam gap");
+    def->tooltip = L("The distance between the endpoints of every other closed loop: the inner walls, and the "
+                     "loops of skirt, brim, support and concentric infill. "
                      "Positive values will shorten and interrupt the loop slightly to reduce the seam. "
                      "Negative values will extend the loop, causing the endpoints to overlap slightly. "
                      "When percents are used, the distance is derived from the nozzle diameter. "
@@ -4159,10 +4428,10 @@ void PrintConfigDef::init_fff_params()
     def = this->add("draft_shield", coEnum);
     def->label = L("Draft shield");
     def->tooltip = L(
-        "With draft shield active, the skirt will be printed skirt_distance from the object, possibly intersecting brim.\n"
+        "With draft shield active, Distance from brim/object is measured from the object. The skirt may cross the brim.\n"
         "Enabled = skirt is as tall as the highest printed object.\n"
-        "Limited = skirt is as tall as specified by skirt_height.\n"
-        "This is useful to protect an ABS or ASA print from warping and detaching from print bed due to wind draft.");
+        "Limited = skirt is as tall as Skirt height.\n"
+        "This is useful to protect an ABS or ASA print from warping and detaching from the build plate due to wind draft.");
     def->set_enum<DraftShield>(std::initializer_list<std::pair<std::string_view, std::string_view>>{
         {"disabled", L("Disabled")}, {"limited", L("Limited")}, {"enabled", L("Enabled")}});
     def->mode = comAdvanced;
@@ -4301,8 +4570,7 @@ void PrintConfigDef::init_fff_params()
     def->label = L("Temperature variation");
     // TRN PrintSettings : "Ooze prevention" > "Temperature variation"
     def->tooltip = L("Temperature difference to be applied when an extruder is not active. "
-                     "The value is not used when 'idle_temperature' in filament settings "
-                     "is defined.");
+                     "The value is not used when Idle temperature is set in Filament Settings.");
     def->sidetext = "∆°C";
     def->min = -max_temp;
     def->max = max_temp;
@@ -4312,15 +4580,15 @@ void PrintConfigDef::init_fff_params()
     def = this->add("autoemit_temperature_commands", coBool);
     def->label = L("Emit temperature commands automatically");
     def->tooltip = L("When enabled, preFlight will check whether your custom Start G-Code contains G-codes to set "
-                     "extruder, bed or chamber temperature (M104, M109, M140, M190, M141 and M191). "
+                     "extruder, build plate or chamber temperature (M104, M109, M140, M190, M141 and M191). "
                      "If so, the temperatures will not be emitted automatically so you're free to customize "
                      "the order of heating commands and other custom actions. Note that you can use "
                      "placeholder variables for all preFlight settings, so you can put "
                      "a \"M109 S[first_layer_temperature]\" command wherever you want.\n"
                      "If your custom Start G-Code does NOT contain these G-codes, "
                      "preFlight will execute the Start G-Code after heated chamber was set to its temperature, "
-                     "bed reached its target temperature and extruder just started heating.\n\n"
-                     "When disabled, preFlight will NOT emit commands to heat up extruder, bed or chamber, "
+                     "build plate reached its target temperature and extruder just started heating.\n\n"
+                     "When disabled, preFlight will NOT emit commands to heat up extruder, build plate or chamber, "
                      "leaving all to Custom Start G-Code.");
     def->mode = comExpert;
     def->set_default_value(new ConfigOptionBool(true));
@@ -4336,8 +4604,8 @@ void PrintConfigDef::init_fff_params()
 
     def = this->add("start_gcode", coString);
     def->label = L("Start G-code");
-    def->tooltip = L("This start procedure is inserted at the beginning, possibly prepended by "
-                     "temperature-changing commands. See 'autoemit_temperature_commands'.");
+    def->tooltip = L("This start procedure is inserted at the beginning. Temperature commands may be added before it "
+                     "when Emit temperature commands automatically is enabled.");
     def->multiline = true;
     def->full_width = true;
     def->height = 12;
@@ -4406,7 +4674,7 @@ void PrintConfigDef::init_fff_params()
     def = this->add("single_extruder_multi_material_priming", coBool);
     def->label = L("Prime all printing extruders");
     def->tooltip = L(
-        "If enabled, all printing extruders will be primed at the front edge of the print bed at the start of the print.");
+        "If enabled, all printing extruders will be primed at the front edge of the build plate at the start of the print.");
     def->mode = comAdvanced;
     def->set_default_value(new ConfigOptionBool(true));
 
@@ -4659,8 +4927,10 @@ void PrintConfigDef::init_fff_params()
     def = this->add("support_material_closing_radius", coFloat);
     def->label = L("Closing radius");
     def->category = L("Support material");
-    def->tooltip = L("For snug supports, the support regions will be merged using morphological closing operation."
-                     " Gaps smaller than the closing radius will be filled in.");
+    def->tooltip = L("Fills in small holes and gaps in the support. For Snug supports, support areas closer "
+                     "together than twice this are merged into one. For Organic and Baobab supports, a hole in "
+                     "the support interface is filled in when it is smaller than a circle of this radius, so larger "
+                     "values fill larger holes. Set to 0 to turn this off.");
     def->sidetext = L("mm");
     def->min = 0;
     def->mode = comAdvanced;
@@ -4823,11 +5093,10 @@ void PrintConfigDef::init_fff_params()
     def->label = L("Trunk consolidation");
     def->category = L("Support material");
     // TRN PrintSettings: "Baobab supports" > "Trunk consolidation"
-    def->tooltip = L("Fewer, larger trunks at higher values; more, slimmer trunks at lower values. A trunk is "
-                     "dropped when the interface it serves lies within this distance of another trunk's canopy, "
-                     "and the support layer directly under the interface bridges the difference. Set to 0 to "
-                     "build every trunk that serves any part of the interface; values larger than the support "
-                     "region collapse it to a single trunk where one canopy and the bridged layer can hold it.");
+    def->tooltip = L("Higher values let the support use fewer trunks. A trunk is only left out when the trunks around "
+                     "it can still fully support the area it would have held, so this never leaves part of the "
+                     "interface unsupported. On short supports the remaining trunks often can't reach that far, and "
+                     "this setting then has no effect. At 0, only trunks that support nothing are left out.");
     def->sidetext = L("mm");
     def->min = 0;
     def->max = 100.f;
@@ -5106,9 +5375,9 @@ void PrintConfigDef::init_fff_params()
     def = this->add("top_solid_min_thickness", coFloat);
     def->label = L_CONTEXT("Top", "Layers");
     def->category = L("Layers and Perimeters");
-    def->tooltip = L("The number of top solid layers is increased above top_solid_layers if necessary to satisfy "
-                     "minimum thickness of top shell."
-                     " This is useful to prevent pillowing effect when printing with variable layer height.");
+    def->tooltip = L("Sets the minimum thickness of the top shell. When Top solid layers is set too low to reach it, "
+                     "more top solid layers are added. This helps prevent pillowing when printing with variable layer "
+                     "height.");
     def->full_label = L("Minimum top shell thickness");
     def->sidetext = L("mm");
     def->min = 0;
@@ -5117,11 +5386,8 @@ void PrintConfigDef::init_fff_params()
     def = this->add("top_surface_flow_reduction", coPercent);
     def->label = L("Top surface flow reduction");
     def->category = L("Layers and Perimeters");
-    def->tooltip = L("Reduces extrusion flow for visible top surfaces (perimeters and solid infill). "
-                     "This helps prevent overextrusion artifacts on visible surfaces. "
-                     "The percentage is subtracted from 100% (e.g., 3% means 97% flow). "
-                     "Set to 0% to disable. Top solid infill always uses reduced flow when enabled; "
-                     "perimeters use visibility detection to only reduce flow on truly visible segments.");
+    def->tooltip = L("Lowers the flow of visible top surfaces for the best surface finish. At 3%, they print at 97% "
+                     "of their normal flow. Set it to 0% to disable it.");
     def->sidetext = L("%");
     def->min = 0;
     def->max = 20;
@@ -5262,7 +5528,7 @@ void PrintConfigDef::init_fff_params()
     def->label = L("Combine Z into first travel");
     def->tooltip = L("Merges the first Z move and XY move into a single XYZ travel at the start of a print and after "
                      "each tool change that occurs at a layer change. Warning: this changes how your machine "
-                     "approaches the print bed. Only enable it if your start and tool-change G-code leave the nozzle "
+                     "approaches the build plate. Only enable it if your start and tool-change G-code leave the nozzle "
                      "raised.");
     def->set_default_value(new ConfigOptionBool(false));
 
@@ -5370,18 +5636,6 @@ void PrintConfigDef::init_fff_params()
     def->mode = comAdvanced;
     def->set_default_value(new ConfigOptionInt(0));
 
-    def = this->add("solid_infill_every_layers", coInt);
-    def->label = L("Solid infill every");
-    def->category = L("Infill");
-    def->tooltip = L("This feature allows to force a solid layer every given number of layers. "
-                     "Zero to disable. You can set this to any value (for example 9999); "
-                     "preFlight will automatically choose the maximum possible number of layers "
-                     "to combine according to nozzle diameter and layer height.");
-    def->sidetext = L("layers");
-    def->min = 0;
-    def->mode = comExpert;
-    def->set_default_value(new ConfigOptionInt(0));
-
     def = this->add("xy_size_compensation", coFloat);
     def->label = L("XY Size Compensation");
     def->category = L("Advanced");
@@ -5392,14 +5646,39 @@ void PrintConfigDef::init_fff_params()
     def->mode = comExpert;
     def->set_default_value(new ConfigOptionFloat(0));
 
+    // Kept for files written before the bed types carried the offset, whose value moves into the first
+    // bed type when the printer loads. Beside a list it holds the installed plate's offset in a file,
+    // for versions without lists, and every load sets it to 0
     def = this->add("z_offset", coFloat);
     def->label = L("Z offset");
-    def->tooltip = L("This value will be added (or subtracted) from all the Z coordinates "
-                     "in the output G-code. It is used to compensate for bad Z endstop position: "
-                     "for example, if your endstop zero actually leaves the nozzle 0.3mm far "
-                     "from the print bed, set this to -0.3 (or fix your endstop).");
+    def->tooltip = L("This is the Z offset of the installed build plate. preFlight adds it to every Z height in the "
+                     "G-code.");
     def->sidetext = L("mm");
     def->mode = comAdvanced;
+    def->set_default_value(new ConfigOptionFloat(0));
+
+    // The printer's build plates, one JSON record per entry in the user's order with the default first,
+    // and the name of the installed one. bed_type_z_offset is resolved from the two at every engine
+    // config and is never a preset value.
+    def = this->add("bed_types", coStrings);
+    def->label = L("Build plates");
+    def->tooltip = L("The build plates this printer has: a name and a Z offset each, in the order of the Build plate "
+                     "dropdown. The first one is the default.");
+    def->set_default_value(new ConfigOptionStrings());
+
+    def = this->add("bed_type", coString);
+    def->label = L("Build plate");
+    def->tooltip = L("Sets which of the printer's build plates is installed and its associated Z offset. Custom "
+                     "G-code can use its name as bed_type.");
+    // The name an empty list resolves to, so a preset with no list and a project saved from it agree
+    def->set_default_value(new ConfigOptionString(kDefaultBedTypeName));
+
+    def = this->add("bed_type_z_offset", coFloat);
+    def->label = L("Build plate Z offset");
+    def->tooltip = L("This is the Z offset of the installed build plate. preFlight adds it to every Z height in the "
+                     "G-code.");
+    def->sidetext = L("mm");
+    def->cli = ConfigOptionDef::nocli;
     def->set_default_value(new ConfigOptionFloat(0));
 
     def = this->add("perimeter_generator", coEnum);
@@ -5479,11 +5758,10 @@ void PrintConfigDef::init_fff_params()
     def = this->add("min_wall_length", coFloatOrPercent);
     def->label = L("Minimum wall length");
     def->category = L("Advanced");
-    def->tooltip = L(
-        "A single thin wall (an unpaired bead between two features) shorter than this is not printed. "
-        "Expressed as a percentage, it is measured against that wall's own width; the default of 50% keeps "
-        "every wall longer than half its width. Raise it to drop the short stubs that drain nozzle pressure "
-        "before a longer wall. The first and topmost layers keep the default so their surfaces do not open gaps.");
+    def->tooltip = L("A thin wall shorter than this is not printed. As a percentage it is measured against that wall's "
+                     "own width. The default of 50% drops only the shortest stubs. Raise it to skip the short stubs "
+                     "that cost travel time and drain nozzle pressure before a longer wall. The first and topmost "
+                     "layers keep the default so their surfaces do not open gaps.");
     def->sidetext = L("mm or %");
     def->min = 0;
     def->set_default_value(new ConfigOptionFloatOrPercent(50, true));
@@ -5542,7 +5820,7 @@ void PrintConfigDef::init_fff_params()
 
     // Declare values for filament profile, overriding printer's profile.
     for (const char *opt_key : {// Floats or Percents
-                                "seam_gap_distance"})
+                                "external_seam_gap_distance", "seam_gap_distance"})
     {
         auto it_opt = options.find(opt_key);
         assert(it_opt != options.end());
@@ -5639,6 +5917,8 @@ void PrintConfigDef::init_scope_reasons()
                                "bed_custom_model",
                                "extruder_colour",
                                "extruder_offset",
+                               "extruder_type",
+                               "fan_lowest_speed",
                                "fan_spinup_time",
                                "fan_spinup_response_type",
                                "max_layer_height",
@@ -5646,9 +5926,16 @@ void PrintConfigDef::init_scope_reasons()
                                "max_print_height",
                                "nozzle_diameter",
                                "nozzle_high_flow",
+                               "nozzles",
+                               "nozzle",
+                               "nozzle_hardened",
+                               "nozzle_temperature_max",
                                "prefer_clockwise_movements",
                                "first_travel_combine_z",
                                "z_offset",
+                               "bed_types",
+                               "bed_type",
+                               "bed_type_z_offset",
                                "autoemit_temperature_commands",
                                "extrusion_axis",
                                "gcode_flavor",
@@ -5731,12 +6018,17 @@ void PrintConfigDef::init_scope_reasons()
                                 "filament_abrasive",
                                 "filament_cost",
                                 "filament_spool_weight",
+                                "filament_external_seam_gap_distance",
                                 "filament_seam_gap_distance",
                                 "filament_max_volumetric_flow",
                                 "filament_max_volumetric_speed",
                                 "filament_max_print_speed",
                                 "filament_infill_max_speed",
                                 "filament_infill_max_crossing_speed",
+                                "filament_max_volumetric_flow_high_flow",
+                                "filament_max_print_speed_high_flow",
+                                "filament_infill_max_speed_high_flow",
+                                "filament_infill_max_crossing_speed_high_flow",
                                 "filament_notes",
                                 "start_filament_gcode",
                                 "end_filament_gcode",
@@ -5820,14 +6112,15 @@ void PrintConfigDef::init_scope_reasons()
                            "multimaterial_purging"});
     // Editing-time checks, switches and preset identity; nothing generated depends on them
     set(ScopeReason::Editor,
-        {"nozzle_width_warning_min", "nozzle_width_warning_max", "print_nozzle_diameters", "print_high_flow_nozzle",
-         "automatic_extrusion_widths", "inherits", "compatible_printers", "compatible_printers_condition",
-         "compatible_prints", "compatible_prints_condition", "printer_technology", "printer_vendor", "printer_variant",
-         "filament_vendor", "default_print_profile", "default_filament_profile"});
+        {"nozzle_width_warning_min", "nozzle_width_warning_max", "print_nozzles", "automatic_extrusion_widths",
+         "inherits", "compatible_printers", "compatible_printers_condition", "compatible_prints",
+         "compatible_prints_condition", "printer_technology", "printer_vendor", "printer_variant", "filament_vendor",
+         "default_print_profile", "default_filament_profile"});
     // Physically per object, parked behind named engine work
     set(ScopeReason::Engine,
         {"first_layer_height", "first_layer_temperature", "spiral_vase", "temperature", "extrusion_multiplier",
-         "filament_enable_pressure_advance", "filament_pressure_advance", "filament_shrinkage_compensation_x",
+         "filament_enable_pressure_advance", "filament_pressure_advance", "filament_enable_pressure_advance_high_flow",
+         "filament_pressure_advance_high_flow", "filament_shrinkage_compensation_x",
          "filament_shrinkage_compensation_y", "filament_shrinkage_compensation_z"});
     // The fan family, waits for the toolpath IR
     set(ScopeReason::Ir, {"bridge_fan_speed",
@@ -5836,6 +6129,7 @@ void PrintConfigDef::init_scope_reasons()
                           "manual_fan_speed_internal_infill",
                           "manual_fan_speed_interlocking_perimeter",
                           "manual_fan_speed_ironing",
+                          "manual_fan_speed_overhang_external_perimeter",
                           "manual_fan_speed_overhang_perimeter",
                           "manual_fan_speed_perimeter",
                           "manual_fan_speed_serpentine",
@@ -5853,6 +6147,7 @@ void PrintConfigDef::init_scope_reasons()
                           "disable_fan_first_layers",
                           "fan_always_on",
                           "fan_spinup_bridge_infill",
+                          "fan_spinup_overhang_external_perimeter",
                           "fan_spinup_overhang_perimeter",
                           "fan_spinup_serpentine_overhang",
                           "full_fan_speed_layer",
@@ -5862,10 +6157,12 @@ void PrintConfigDef::init_scope_reasons()
 
 void PrintConfigDef::init_extruder_option_keys()
 {
-    // ConfigOptionFloats, ConfigOptionPercents, ConfigOptionBools, ConfigOptionStrings
+    // ConfigOptionFloats, ConfigOptionPercents, ConfigOptionInts, ConfigOptionEnums, ConfigOptionPoints,
+    // ConfigOptionBools, ConfigOptionStrings
     m_extruder_option_keys = {"nozzle_diameter",
                               "nozzle_width_warning_min",
                               "nozzle_width_warning_max",
+                              "fan_lowest_speed",
                               "fan_spinup_time",
                               "fan_spinup_response_type",
                               "min_layer_height",
@@ -5892,7 +6189,11 @@ void PrintConfigDef::init_extruder_option_keys()
                               "retract_restart_extra_toolchange",
                               "extruder_colour",
                               "default_filament_profile",
-                              "nozzle_high_flow"};
+                              "nozzle_high_flow",
+                              "nozzle",
+                              "nozzle_hardened",
+                              "nozzle_temperature_max",
+                              "extruder_type"};
 
     m_extruder_retract_keys = {"deretract_speed",
                                "retract_before_travel",
@@ -6058,15 +6359,6 @@ void PrintConfigDef::handle_legacy(t_config_option_key &opt_key, std::string &va
         oss << "0x0," << p.value(0) << "x0," << p.value(0) << "x" << p.value(1) << ",0x" << p.value(1);
         value = oss.str();
     }
-    else if ((opt_key == "perimeter_acceleration" && value == "25") ||
-             (opt_key == "infill_acceleration" && value == "50"))
-    {
-        /*  For historical reasons, the world's full of configs having these very low values;
-            to avoid unexpected behavior we need to ignore them. Banning these two hard-coded
-            values is a dirty hack and will need to be removed sometime in the future, but it
-            will avoid lots of complaints for now. */
-        value = "0";
-    }
     else if (opt_key == "support_material_pattern" && value == "pillars")
     {
         // The pillars pattern is not supported.
@@ -6124,6 +6416,16 @@ void PrintConfigDef::handle_legacy(t_config_option_key &opt_key, std::string &va
         // Key and value pass through: the definition is a shortcut that reads the value into the X and Y keys.
         DBG_COUNT_LOAD("SHRINKAGE_XY_SPLIT");
     }
+    else if (opt_key == "print_nozzle_diameters" || opt_key == "print_high_flow_nozzle")
+    {
+        // Legacy tuned nozzle pin. A DynamicPrintConfig holds both keys and reads them into print_nozzles once the
+        // whole config is loaded; a static config has nowhere to hold them, so here they are only removed.
+        // Counts a pin with a value read by a config that cannot hold it for migration; an empty one loses nothing.
+        if (value.find_first_not_of(" \t\r\n") != std::string::npos)
+            DBG_COUNT_LOAD("TUNED_NOZZLE_LEGACY_PIN_DROPPED");
+        opt_key = {};
+        return;
+    }
     else if (opt_key == "ensure_vertical_shell_thickness")
     {
         if (value == "1")
@@ -6151,8 +6453,9 @@ void PrintConfigDef::handle_legacy(t_config_option_key &opt_key, std::string &va
 
     // Old configs have float values like "0", "0.1", "0.2" or marker values like "-0.5", "-1"
     // Convert to new enum values.
-    // Positive values are actual gap distances and map to "custom" so the original
-    // distance (stored separately in support_material_contact_distance_custom) is used.
+    // Positive values are actual gap distances and map to "custom". The distance itself is not
+    // kept: the gap is support_material_contact_distance_custom as the config holds it, else its
+    // default of 0.2 mm.
     if (opt_key == "support_material_contact_distance")
     {
         try
@@ -6227,19 +6530,473 @@ void PrintConfigDef::handle_legacy(t_config_option_key &opt_key, std::string &va
     }
 }
 
+namespace
+{
+
+// The option a config laid over base ends with: its own when it carries the key, else base's
+const ConfigOption *option_over(const ConfigBase &config, const ConfigBase &base, const char *key)
+{
+    const ConfigOption *own = config.option(key);
+    return own != nullptr ? own : base.option(key);
+}
+
+template<typename T>
+const T *option_over(const ConfigBase &config, const ConfigBase &base, const char *key)
+{
+    const T *own = config.option<T>(key);
+    return own != nullptr ? own : base.option<T>(key);
+}
+
+// Raises the load counters by the numbers a hold moved to a limit, one count per number
+void count_loaded_held(const HeldNumbers &held)
+{
+    for (size_t i = 0; i < held.below_min; ++i)
+        DBG_COUNT_LOAD("LOADED_VALUE_BELOW_MIN");
+    for (size_t i = 0; i < held.above_max; ++i)
+        DBG_COUNT_LOAD("LOADED_VALUE_ABOVE_MAX");
+}
+
+// The keys whose "shrinks to" values the whole-config step converts before they are held
+bool is_shrinkage_key(const t_config_option_key &opt_key)
+{
+    return opt_key == "filament_shrinkage_compensation_x" || opt_key == "filament_shrinkage_compensation_y" ||
+           opt_key == "filament_shrinkage_compensation_z";
+}
+
+// Lists a changed loaded value in the load's substitutions, under the rules that report substitutions
+void record_loaded_held(const ConfigOptionDef &def, const std::string &loaded, const ConfigOption &option,
+                        ConfigSubstitutionContext &substitutions)
+{
+    if (substitutions.rule != ForwardCompatibilitySubstitutionRule::Enable &&
+        substitutions.rule != ForwardCompatibilitySubstitutionRule::EnableSystemSilent)
+        return;
+    ConfigSubstitution record;
+    record.opt_def = &def;
+    record.old_value = loaded;
+    record.new_value = ConfigOptionUniquePtr(option.clone());
+    substitutions.substitutions.emplace_back(std::move(record));
+}
+
+// The keys of the machine limit rows: every list of floats whose key starts with machine_max_ or machine_min_, found
+// once from the definitions
+const std::set<t_config_option_key> &machine_limit_row_keys()
+{
+    static const std::set<t_config_option_key> keys = []
+    {
+        std::set<t_config_option_key> out;
+        for (const auto &[key, def] : print_config_def.options)
+            if (def.type == coFloats &&
+                (boost::starts_with(key, "machine_max_") || boost::starts_with(key, "machine_min_")))
+                out.insert(key);
+        return out;
+    }();
+    return keys;
+}
+
+// Gives a machine limit row that holds no value the values of its definition's default, so that no reader meets an
+// empty row, which it would read past its end. Returns whether it did.
+bool fill_empty_machine_limit(const t_config_option_key &opt_key, const ConfigOptionDef &def, ConfigOption &option)
+{
+    auto *row = dynamic_cast<ConfigOptionFloats *>(&option);
+    if (row == nullptr || !row->values.empty() || !def.default_value || machine_limit_row_keys().count(opt_key) == 0)
+        return false;
+    row->set(def.default_value.get());
+    return true;
+}
+
+} // namespace
+
+void DynamicPrintConfig::hold_loaded_option(const t_config_option_key &opt_key, const ConfigOptionDef &def,
+                                            const std::string &loaded, ConfigOption &option,
+                                            ConfigSubstitutionContext &substitutions)
+{
+    if (fill_empty_machine_limit(opt_key, def, option))
+    {
+        DBG_COUNT_LOAD("LOADED_MACHINE_LIMIT_EMPTY");
+        BOOST_LOG_TRIVIAL(warning) << "Loaded " << opt_key << " = " << loaded
+                                   << " holds no value and takes its default: " << option.serialize();
+        record_loaded_held(def, loaded, option, substitutions);
+        return;
+    }
+    if (!declares_min(def) && !declares_max(def))
+        return;
+    // A hold here would come before the conversion, which tests the loaded value
+    if (is_shrinkage_key(opt_key))
+        return;
+    if (opt_key == "bridge_flow_ratio" && option.type() == coFloat && !option.nullable())
+    {
+        // A ratio above 20 and up to 200 was written as a percent. The ratio is read back through its
+        // serialized form, so the value in memory is the value a save and a reload give.
+        const double ratio = static_cast<const ConfigOptionFloat &>(option).value;
+        if (ratio > 20. && ratio <= 200.)
+        {
+            const ConfigOptionFloat percent(ratio / 100.);
+            option.deserialize(percent.serialize());
+            DBG_COUNT_LOAD("LOADED_BRIDGE_FLOW_AS_PERCENT");
+            BOOST_LOG_TRIVIAL(warning) << "Loaded " << opt_key << " = " << loaded
+                                       << " read as a percent: " << option.serialize();
+            record_loaded_held(def, loaded, option, substitutions);
+            return;
+        }
+    }
+    if (opt_key == "seam_notch_angle" && option.type() == coFloat && !option.nullable() && def.default_value)
+    {
+        // Above its maximum the angle is no corner threshold any more: the option's default stands in for it. A
+        // value within the tolerance of the maximum takes the maximum below, as every number does.
+        const double angle = static_cast<const ConfigOptionFloat &>(option).value;
+        if (const RangedNumber held = hold_to_range(def, angle);
+            held.range == NumberRange::Outside && angle > held.value)
+        {
+            option.set(def.default_value.get());
+            DBG_COUNT_LOAD("LOADED_SEAM_NOTCH_ANGLE_TO_DEFAULT");
+            BOOST_LOG_TRIVIAL(warning) << "Loaded " << opt_key << " = " << loaded
+                                       << " lies above its maximum and takes its default: " << option.serialize();
+            record_loaded_held(def, loaded, option, substitutions);
+            return;
+        }
+    }
+    const HeldNumbers held = hold_option_to_range(def, option);
+    count_loaded_held(held);
+    if (held.any())
+        BOOST_LOG_TRIVIAL(warning) << "Loaded " << opt_key << " = " << loaded
+                                   << " held to its range: " << option.serialize();
+    // A value within the tolerance of its limit takes the limit without a report
+    if (held.outside > 0)
+        record_loaded_held(def, loaded, option, substitutions);
+}
+
+void PrintConfigDef::hold_loaded_config(DynamicPrintConfig &config, ConfigSubstitutionContext &substitutions)
+{
+    // Judged on the config as loaded: a file that does not hold both settings is left as it is
+    const ConfigOption *flavor = config.option("gcode_flavor");
+    ConfigOption *usage = config.option("machine_limits_usage");
+    if (flavor == nullptr || usage == nullptr)
+        return;
+    const auto stored_usage = static_cast<MachineLimitsUsage>(usage->getInt());
+    const MachineLimitsUsage kept_usage = machine_limits_usage_for(static_cast<GCodeFlavor>(flavor->getInt()),
+                                                                   stored_usage);
+    if (kept_usage == stored_usage)
+        return;
+    const std::string stored_text = usage->serialize();
+    usage->setInt(static_cast<int>(kept_usage));
+    DBG_COUNT_LOAD("LOADED_MACHINE_LIMITS_EMIT_SWITCHED");
+    BOOST_LOG_TRIVIAL(warning) << "Loaded machine_limits_usage = " << stored_text
+                               << " is not kept with gcode_flavor = " << flavor->serialize()
+                               << " and takes: " << usage->serialize();
+    // Kept for a caller that saves the file again; no rule lists it
+    ConfigSubstitution record;
+    record.opt_def = print_config_def.get("machine_limits_usage");
+    record.old_value = stored_text;
+    record.new_value = ConfigOptionUniquePtr(usage->clone());
+    substitutions.quiet.emplace_back(std::move(record));
+}
+
+namespace
+{
+
+// A control byte a saved text cannot carry: a text read on Windows ends at 0x1A, a C string at 0x00, and the others
+// have no use in a setting. Tab is kept, and the writer escapes line feed and carriage return.
+bool is_unsavable_text_byte(char c)
+{
+    const unsigned char byte = static_cast<unsigned char>(c);
+    return (byte < 0x20 && byte != '\t' && byte != '\n' && byte != '\r') || byte == 0x7F;
+}
+
+// Removes those bytes and returns how many it removed
+size_t remove_unsavable_bytes(std::string &text)
+{
+    const size_t before = text.size();
+    text.erase(std::remove_if(text.begin(), text.end(), is_unsavable_text_byte), text.end());
+    return before - text.size();
+}
+
+// A number the writer refuses: one that is not finite, nil aside
+bool is_unsavable_number(double value, bool nullable)
+{
+    return !std::isfinite(value) && !(nullable && std::isnan(value));
+}
+
+// The text of a number as the writer would give it, with nan, inf or -inf for one it refuses
+std::string number_text(double value, bool nullable, bool percent)
+{
+    if (std::isnan(value))
+        return nullable ? "nil" : "nan";
+    if (std::isinf(value))
+        return value > 0 ? "inf" : "-inf";
+    std::ostringstream ss;
+    ss << value;
+    return ss.str() + (percent ? "%" : "");
+}
+
+// The element of the setting's default at the index, or the default's first, or 0 without a default
+double default_number_at(const ConfigOptionDef *def, size_t idx)
+{
+    const ConfigOption *dflt = def != nullptr ? def->default_value.get() : nullptr;
+    if (dflt == nullptr)
+        return 0.;
+    if (const auto *numbers = dynamic_cast<const ConfigOptionVector<double> *>(dflt))
+        return numbers->values.empty() ? 0. : numbers->values[idx < numbers->values.size() ? idx : 0];
+    if (const auto *numbers = dynamic_cast<const ConfigOptionVector<FloatOrPercent> *>(dflt))
+        return numbers->values.empty() ? 0. : numbers->values[idx < numbers->values.size() ? idx : 0].value;
+    if (dflt->type() == coFloat)
+        return dflt->getFloat();
+    return 0.;
+}
+
+bool default_percent_at(const ConfigOptionDef *def, size_t idx)
+{
+    const ConfigOption *dflt = def != nullptr ? def->default_value.get() : nullptr;
+    if (const auto *numbers = dynamic_cast<const ConfigOptionVector<FloatOrPercent> *>(dflt))
+        return !numbers->values.empty() && numbers->values[idx < numbers->values.size() ? idx : 0].percent;
+    return false;
+}
+
+} // namespace
+
+size_t DynamicPrintConfig::repair_for_saving(ConfigSubstitutions &listed)
+{
+    size_t changed = 0;
+    for (const t_config_option_key &key : this->keys())
+    {
+        ConfigOption *option = this->optptr(key);
+        if (option == nullptr)
+            continue;
+        const ConfigOptionDef *def = this->def() != nullptr ? this->def()->get(key) : nullptr;
+        const bool nullable = option->nullable();
+
+        // Texts
+        size_t removed = 0;
+        if (option->type() == coString)
+            removed = remove_unsavable_bytes(static_cast<ConfigOptionString *>(option)->value);
+        else if (option->type() == coStrings)
+            for (std::string &text : static_cast<ConfigOptionStrings *>(option)->values)
+                removed += remove_unsavable_bytes(text);
+        if (removed > 0)
+        {
+            ++changed;
+            DBG_COUNT_LOAD("PROFILE_TEXT_REPAIRED");
+            BOOST_LOG_TRIVIAL(warning) << "Profile store: PROFILE_TEXT_REPAIRED key=" << key << " removed=" << removed;
+            continue;
+        }
+
+        // Numbers the writer refuses take the setting's default. The text before is built first, element by
+        // element, as the writer would give it.
+        std::string before;
+        bool repaired = false;
+        // The single number, nullable or not
+        double *single = nullptr;
+        if (option->type() == coFloat)
+        {
+            if (auto *number = dynamic_cast<ConfigOptionFloat *>(option))
+                single = &number->value;
+            else if (auto *number_or_nil = dynamic_cast<ConfigOptionFloatNullable *>(option))
+                single = &number_or_nil->value;
+        }
+        auto *numbers = option->type() == coFloats || option->type() == coPercents
+                            ? dynamic_cast<ConfigOptionVector<double> *>(option)
+                            : nullptr;
+        auto *numbers_or_percents = option->type() == coFloatsOrPercents
+                                        ? dynamic_cast<ConfigOptionVector<FloatOrPercent> *>(option)
+                                        : nullptr;
+        if (single != nullptr && is_unsavable_number(*single, nullable))
+        {
+            before = number_text(*single, nullable, false);
+            *single = default_number_at(def, 0);
+            repaired = true;
+        }
+        else if (numbers != nullptr &&
+                 std::any_of(numbers->values.begin(), numbers->values.end(),
+                             [nullable](double value) { return is_unsavable_number(value, nullable); }))
+        {
+            const bool percent = option->type() == coPercents;
+            for (size_t idx = 0; idx < numbers->values.size(); ++idx)
+            {
+                double &value = numbers->values[idx];
+                before += (idx == 0 ? "" : ",") + number_text(value, nullable, percent);
+                if (is_unsavable_number(value, nullable))
+                    value = default_number_at(def, idx);
+            }
+            repaired = true;
+        }
+        else if (numbers_or_percents != nullptr &&
+                 std::any_of(numbers_or_percents->values.begin(), numbers_or_percents->values.end(),
+                             [nullable](const FloatOrPercent &value)
+                             { return is_unsavable_number(value.value, nullable); }))
+        {
+            for (size_t idx = 0; idx < numbers_or_percents->values.size(); ++idx)
+            {
+                FloatOrPercent &value = numbers_or_percents->values[idx];
+                before += (idx == 0 ? "" : ",") + number_text(value.value, nullable, value.percent);
+                if (is_unsavable_number(value.value, nullable))
+                    value = {default_number_at(def, idx), default_percent_at(def, idx)};
+            }
+            repaired = true;
+        }
+        if (!repaired)
+            continue;
+        ++changed;
+        DBG_COUNT_LOAD("PROFILE_NUMBER_REPAIRED");
+        BOOST_LOG_TRIVIAL(warning) << "Profile store: PROFILE_NUMBER_REPAIRED key=" << key;
+        if (def != nullptr)
+        {
+            ConfigSubstitution record;
+            record.opt_def = def;
+            record.old_value = std::move(before);
+            record.new_value = ConfigOptionUniquePtr(option->clone());
+            listed.emplace_back(std::move(record));
+        }
+    }
+    return changed;
+}
+
+namespace
+{
+
+// A number or a list of numbers, whose changed saved text the read-back lists
+bool is_number_option(ConfigOptionType type)
+{
+    switch (type)
+    {
+    case coFloat:
+    case coFloats:
+    case coInt:
+    case coInts:
+    case coPercent:
+    case coPercents:
+    case coFloatOrPercent:
+    case coFloatsOrPercents:
+        return true;
+    default:
+        return false;
+    }
+}
+
+// Counts a refused read-back and logs its fixed phrase, with the key when there is one. An exception's own text is
+// never logged: the loader's message can hold a setting's whole text.
+bool refuse_read_back(const char *reason, const std::string &key)
+{
+    try
+    {
+        DBG_COUNT_LOAD("SAVED_TEXT_RELOAD_REFUSED");
+        if (key.empty())
+            BOOST_LOG_TRIVIAL(error) << "Profile read-back: SAVED_TEXT_RELOAD_REFUSED reason=" << reason;
+        else
+            BOOST_LOG_TRIVIAL(error) << "Profile read-back: SAVED_TEXT_RELOAD_REFUSED reason=" << reason
+                                     << " key=" << key;
+    }
+    catch (...)
+    {
+        // A count or a log line that throws leaves the refusal as it is
+    }
+    return false;
+}
+
+} // namespace
+
+bool DynamicPrintConfig::reload_from_saved_text(ConfigSubstitutions &listed)
+{
+    try
+    {
+        // Each value's saved text before; a value with none is refused before anything is written
+        std::map<t_config_option_key, std::string> before;
+        for (const t_config_option_key &key : this->keys())
+        {
+            const ConfigOption *option = this->option(key);
+            if (option == nullptr)
+                continue;
+            std::string text;
+            try
+            {
+                text = option->serialize();
+            }
+            catch (...)
+            {
+                return refuse_read_back("no_saved_text", key);
+            }
+            before.emplace(key, std::move(text));
+        }
+
+        // The text a save writes, read by the load into a new config
+        std::ostringstream saved;
+        this->write_ini(saved);
+        DynamicPrintConfig loaded;
+        ConfigSubstitutions records;
+        try
+        {
+            records = loaded.load_from_ini_string(saved.str(), ForwardCompatibilitySubstitutionRule::Enable);
+        }
+        catch (...)
+        {
+            return refuse_read_back("text_does_not_load", std::string());
+        }
+
+        // Each number whose saved text the load changed without listing it: a shrinkage the whole-config step
+        // converted or held, a value the legacy step rewrote, a number held within the tolerance of its limit
+        std::set<t_config_option_key> listed_by_load;
+        for (const ConfigSubstitution &record : records)
+            if (record.opt_def != nullptr)
+                listed_by_load.insert(record.opt_def->opt_key);
+        ConfigSubstitutions changed;
+        for (const t_config_option_key &key : loaded.keys())
+        {
+            const auto it = before.find(key);
+            const ConfigOption *option = loaded.option(key);
+            if (it == before.end() || option == nullptr || !is_number_option(option->type()) ||
+                listed_by_load.count(key) > 0 || option->serialize() == it->second)
+                continue;
+            const ConfigOptionDef *def = this->def()->get(key);
+            if (def == nullptr)
+                continue;
+            ConfigSubstitution record;
+            record.opt_def = def;
+            record.old_value = it->second;
+            record.new_value = ConfigOptionUniquePtr(option->clone());
+            changed.emplace_back(std::move(record));
+        }
+
+        // Nothing has changed until here. With the room reserved, the moves below cannot throw.
+        listed.reserve(listed.size() + records.size() + changed.size());
+        for (ConfigSubstitution &record : records)
+            listed.emplace_back(std::move(record));
+        for (ConfigSubstitution &record : changed)
+            listed.emplace_back(std::move(record));
+        *this = std::move(loaded);
+        return true;
+    }
+    catch (...)
+    {
+        // Any other failure leaves the config and the list as they were, as a text that does not load does
+        return refuse_read_back("text_does_not_load", std::string());
+    }
+}
+
+std::string DynamicPrintConfig::opt_saved_text(const t_config_option_key &opt_key) const
+{
+    if (opt_key == "z_offset")
+        if (const std::optional<double> copy = z_offset_copy(*this); copy.has_value())
+            return ConfigOptionFloat(*copy).serialize();
+    return ConfigBase::opt_saved_text(opt_key);
+}
+
 // Called after a config is loaded as a whole.
 // Perform composite conversions, for example merging multiple keys into one key.
 // Don't convert single options here, implement such conversion in PrintConfigDef::handle_legacy() instead.
 void PrintConfigDef::handle_legacy_composite(DynamicPrintConfig &config)
 {
+    PrintConfigDef::handle_legacy_composite(config, DynamicPrintConfig());
+}
+
+void PrintConfigDef::handle_legacy_composite(DynamicPrintConfig &config, const ConfigBase &base)
+{
     if (config.has("thumbnails"))
     {
         std::string extention;
-        if (config.has("thumbnails_format"))
+        if (const ConfigOption *format_option = option_over(config, base, "thumbnails_format");
+            format_option != nullptr)
         {
             if (const ConfigOptionDef *opt = config.def()->get("thumbnails_format"))
             {
-                auto label = opt->enum_def->enum_to_label(config.option("thumbnails_format")->getInt());
+                auto label = opt->enum_def->enum_to_label(format_option->getInt());
                 if (label.has_value())
                     extention = *label;
             }
@@ -6282,28 +7039,22 @@ void PrintConfigDef::handle_legacy_composite(DynamicPrintConfig &config)
             }
             if (changed)
                 BOOST_LOG_TRIVIAL(warning) << "Auto-converted Orca-format shrinkage value for " << key;
+            // The converted value takes its range here, as every other loaded number takes it when it is read
+            if (const ConfigOptionDef *def = config.def()->get(key); def != nullptr)
+            {
+                const HeldNumbers held = hold_option_to_range(*def, *opt);
+                count_loaded_held(held);
+                if (held.any())
+                    BOOST_LOG_TRIVIAL(warning) << "Loaded " << key << " held to its range: " << opt->serialize();
+            }
         }
     }
 
-    // When an old-format float support_material_contact_distance was converted to the "custom"
-    // enum, ensure the custom gap field is populated with the original distance value.
-    if (auto *opt_enum = config.opt<ConfigOptionEnum<SupportTopContactGap>>("support_material_contact_distance");
-        opt_enum && opt_enum->value == stcgCustom)
+    if (config.has("wiping_volumes_matrix") && option_over(config, base, "wiping_volumes_use_custom_matrix") == nullptr)
     {
-        if (!config.has("support_material_contact_distance_custom") ||
-            config.opt_float("support_material_contact_distance_custom") == 0.0)
-        {
-            // The custom field wasn't set - use a safe default gap
-            config.set_key_value("support_material_contact_distance_custom", new ConfigOptionFloat(0.2));
-        }
-    }
-
-    if (config.has("wiping_volumes_matrix") && !config.has("wiping_volumes_use_custom_matrix"))
-    {
-        // This is apparently some pre-2.7.3 config, where the wiping_volumes_matrix was always used.
-        // The 2.7.3 introduced an option to use defaults derived from config. In case the matrix
-        // contains only default values, switch it to default behaviour. The default values
-        // were zeros on the diagonal and 140 otherwise.
+        // A configuration that predates wiping_volumes_use_custom_matrix, where the wiping_volumes_matrix was always
+        // used. The key selects between that matrix and defaults derived from the config: a matrix that holds only
+        // the old default values (zeros on the diagonal and 140 otherwise) switches to the derived defaults.
         std::vector<double> matrix = config.opt<ConfigOptionFloats>("wiping_volumes_matrix")->values;
         int num_of_extruders = int(std::sqrt(matrix.size()) + 0.5);
         int i = -1;
@@ -6320,6 +7071,302 @@ void PrintConfigDef::handle_legacy_composite(DynamicPrintConfig &config)
         }
         config.set_key_value("wiping_volumes_use_custom_matrix", new ConfigOptionBool(custom));
     }
+
+    // A row whose keys base carries is closed: base's values stand
+    PrintConfigDef::handle_legacy_overhang_roles(config, PrintConfigDef::overhang_roles_gate(&base));
+
+    // The legacy tuned nozzle pin held by DynamicPrintConfig::handle_legacy, read into print_nozzles so a profile
+    // pinned to one nozzle still warns on another. A pin the file also carries in the current form keeps that form,
+    // and so does a pin base carries in that form; the second case is counted when the legacy pin names a nozzle.
+    // Taken here, so a second pass over the same config reads nothing.
+    if (const std::unique_ptr<DynamicPrintConfig::LegacyNozzlePin> legacy = std::move(config.m_legacy_nozzle_pin);
+        legacy != nullptr)
+    {
+        const LegacyPinNozzles pin = legacy_pin_tuned_nozzles(legacy->diameters.value_or(std::string()),
+                                                              legacy->high_flow.value_or(std::string()));
+        const ConfigOptionStrings *current = option_over<ConfigOptionStrings>(config, base, "print_nozzles");
+        if (current == nullptr || current->values.empty())
+        {
+            for (size_t i = 0; i < pin.rejected; ++i)
+                DBG_COUNT_LOAD("TUNED_NOZZLE_LEGACY_PIN_VALUE_REJECTED");
+            if (!pin.nozzles.empty())
+            {
+                config.set_key_value("print_nozzles", new ConfigOptionStrings(serialize_nozzles(pin.nozzles)));
+                DBG_COUNT_LOAD("TUNED_NOZZLE_LEGACY_PIN_MIGRATED");
+            }
+        }
+        else if (config.option("print_nozzles") == nullptr && !pin.nozzles.empty())
+            DBG_COUNT_LOAD("TUNED_NOZZLE_LEGACY_PIN_BASE_KEPT");
+    }
+
+    // Beside the config's own build plate list, z_offset holds the installed plate's offset for versions without
+    // lists. It is set to 0 here, on every file, so the offset is never added twice. A z_offset that is not that copy
+    // is counted and the plate's offset prints; the file is not rewritten.
+    if (ConfigOptionFloat *z_offset = config.option<ConfigOptionFloat>("z_offset"); z_offset != nullptr)
+    {
+        const double as_read = z_offset->value;
+        const ConfigOptionString *installed = option_over<ConfigOptionString>(config, base, "bed_type");
+        const std::string_view installed_name = installed != nullptr ? std::string_view(installed->value)
+                                                                     : std::string_view();
+        const ZOffsetBesideList beside = zero_z_offset_beside_list(config, installed_name);
+        if (beside.not_the_copy)
+        {
+            DBG_COUNT_LOAD("Z_OFFSET_COPY_MISMATCH");
+            // The first plate prints, where a version without lists prints at the copy
+            if (beside.installed_missing)
+            {
+                DBG_COUNT_LOAD("Z_OFFSET_COPY_OF_MISSING_BED_TYPE");
+                const BedType first =
+                    parse_bed_types(config.option<ConfigOptionStrings>("bed_types")->values).types.front();
+                const ConfigOptionString *printer = config.option<ConfigOptionString>("printer_settings_id");
+                BOOST_LOG_TRIVIAL(warning)
+                    << "Z offset copy beside a build plate list"
+                    << (printer != nullptr && !printer->value.empty() ? " of printer \"" + printer->value + "\""
+                                                                      : std::string())
+                    << ": the installed build plate \"" << std::string(installed_name) << "\" is not in the list, so \""
+                    << first.name << "\" at " << first.z_offset << " mm prints instead of the copy " << as_read
+                    << " mm";
+            }
+        }
+    }
+}
+
+void DynamicPrintConfig::handle_legacy(t_config_option_key &opt_key, std::string &value) const
+{
+    // The legacy tuned nozzle pin's two keys are read together (handle_legacy_composite), so each is held as written
+    if (opt_key == "print_nozzle_diameters" || opt_key == "print_high_flow_nozzle")
+    {
+        if (m_legacy_nozzle_pin == nullptr)
+            m_legacy_nozzle_pin = std::make_unique<LegacyNozzlePin>();
+        if (opt_key == "print_nozzle_diameters")
+            m_legacy_nozzle_pin->diameters = value;
+        else
+            m_legacy_nozzle_pin->high_flow = value;
+        opt_key = {};
+        return;
+    }
+    PrintConfigDef::handle_legacy(opt_key, value);
+}
+
+namespace
+{
+
+// Both overhang perimeter speeds take the bridge speed as an absolute value, which is what the
+// overhanging walls printed at before they had settings of their own
+void write_overhang_speeds_from_bridge(DynamicPrintConfig &out, double bridge_speed)
+{
+    out.set_key_value("overhang_perimeter_speed", new ConfigOptionFloatOrPercent(bridge_speed, false));
+    out.set_key_value("overhang_external_perimeter_speed", new ConfigOptionFloatOrPercent(bridge_speed, false));
+}
+
+// Both overhang perimeter accelerations take the bridge acceleration as it is: a 0 there already sent
+// the overhanging walls to their wall's acceleration, which is what 0 means in the new keys
+void write_overhang_accelerations_from_bridge(DynamicPrintConfig &out, double bridge_acceleration)
+{
+    out.set_key_value("overhang_perimeter_acceleration", new ConfigOptionFloat(bridge_acceleration));
+    out.set_key_value("overhang_external_perimeter_acceleration", new ConfigOptionFloat(bridge_acceleration));
+}
+
+bool lacks_overhang_speeds(const ConfigBase &config)
+{
+    return config.option("overhang_perimeter_speed") == nullptr &&
+           config.option("overhang_external_perimeter_speed") == nullptr;
+}
+
+bool lacks_overhang_accelerations(const ConfigBase &config)
+{
+    return config.option("overhang_perimeter_acceleration") == nullptr &&
+           config.option("overhang_external_perimeter_acceleration") == nullptr;
+}
+
+bool lacks_overhang_external_fan(const ConfigBase &config)
+{
+    return config.option("manual_fan_speed_overhang_external_perimeter") == nullptr;
+}
+
+bool lacks_overhang_external_spinup(const ConfigBase &config)
+{
+    return config.option("fan_spinup_overhang_external_perimeter") == nullptr;
+}
+
+// The external overhang row takes a copy of the inner one, every extruder's value: one row served both
+// wall kinds before the external row existed
+void copy_overhang_row(const ConfigBase &config, DynamicPrintConfig &out, const char *inner_key,
+                       const char *external_key)
+{
+    if (const ConfigOption *inner = config.option(inner_key); inner != nullptr)
+        out.set_key_value(external_key, inner->clone());
+}
+
+// The dynamic overhang speed bands, the inner set and the external set, band by band
+constexpr const char *inner_overhang_band_keys[] = {"overhang_speed_0", "overhang_speed_1", "overhang_speed_2",
+                                                    "overhang_speed_3"};
+constexpr const char *external_overhang_band_keys[] = {"external_overhang_speed_0", "external_overhang_speed_1",
+                                                       "external_overhang_speed_2", "external_overhang_speed_3"};
+
+bool lacks_external_overhang_bands(const ConfigBase &config)
+{
+    for (const char *key : external_overhang_band_keys)
+        if (config.option(key) != nullptr)
+            return false;
+    return true;
+}
+
+// Each external band the config lacks takes a copy of its inner band as written, mm/s or %: one set of
+// bands served both wall kinds before the external set existed. A band the config lacks on the inner
+// side, or already carries on the external side, is left as it is.
+void copy_overhang_bands(const ConfigBase &config, DynamicPrintConfig &out, bool only_missing)
+{
+    for (size_t band = 0; band < std::size(inner_overhang_band_keys); ++band)
+        if (!only_missing || config.option(external_overhang_band_keys[band]) == nullptr)
+            copy_overhang_row(config, out, inner_overhang_band_keys[band], external_overhang_band_keys[band]);
+}
+
+// One count per row a config took, each row on its own counter, so every loader counts on the same rows
+void count_overhang_rows(const ConfigBase &writes)
+{
+    if (writes.option("overhang_perimeter_speed") != nullptr)
+        DBG_COUNT_LOAD("OVERHANG_SPEED_FROM_BRIDGE");
+    if (writes.option("overhang_perimeter_acceleration") != nullptr)
+        DBG_COUNT_LOAD("OVERHANG_ACCEL_FROM_BRIDGE");
+    if (writes.option("manual_fan_speed_overhang_external_perimeter") != nullptr)
+        DBG_COUNT_LOAD("OVERHANG_FAN_FROM_OVERHANG");
+    if (writes.option("fan_spinup_overhang_external_perimeter") != nullptr)
+        DBG_COUNT_LOAD("OVERHANG_SPINUP_FROM_OVERHANG");
+    if (!lacks_external_overhang_bands(writes))
+        DBG_COUNT_LOAD("OVERHANG_BANDS_TO_EXTERNAL");
+    if (writes.option("external_seam_gap_distance") != nullptr)
+        DBG_COUNT_LOAD("SEAM_GAP_EXTERNAL_FROM_INNER");
+    if (writes.option("filament_external_seam_gap_distance") != nullptr)
+        DBG_COUNT_LOAD("SEAM_GAP_FILAMENT_EXTERNAL_FROM_INNER");
+}
+
+bool lacks_external_seam_gap(const ConfigBase &config)
+{
+    return config.option("external_seam_gap_distance") == nullptr;
+}
+
+// The external seam gap and its filament override, each copied as written from the seam gap that served
+// every loop before the outer wall had one of its own (every extruder's override, nil kept nil)
+void copy_seam_gap_rows(const ConfigBase &config, DynamicPrintConfig &out)
+{
+    if (lacks_external_seam_gap(config))
+        copy_overhang_row(config, out, "seam_gap_distance", "external_seam_gap_distance");
+    if (config.option("filament_external_seam_gap_distance") == nullptr)
+        copy_overhang_row(config, out, "filament_seam_gap_distance", "filament_external_seam_gap_distance");
+}
+
+// How many seam gap rows the config would take that the gate closed
+size_t withheld_seam_gap_rows(const ConfigBase &config, const PrintConfigDef::OverhangRolesGate &gate)
+{
+    if (gate.seam_gap)
+        return 0;
+    DynamicPrintConfig would_write;
+    copy_seam_gap_rows(config, would_write);
+    return would_write.keys().size();
+}
+
+// The upgrade's rows, each opened or closed by the gate
+DynamicPrintConfig legacy_overhang_rows(const ConfigBase &config, const PrintConfigDef::OverhangRolesGate &gate)
+{
+    DynamicPrintConfig out;
+    if (gate.speed && lacks_overhang_speeds(config))
+        if (const auto *bridge = config.option<ConfigOptionFloat>("bridge_speed"); bridge != nullptr)
+            write_overhang_speeds_from_bridge(out, bridge->value);
+    if (gate.accel && lacks_overhang_accelerations(config))
+        if (const auto *bridge = config.option<ConfigOptionFloat>("bridge_acceleration"); bridge != nullptr)
+            write_overhang_accelerations_from_bridge(out, bridge->value);
+    if (gate.fan && lacks_overhang_external_fan(config))
+        copy_overhang_row(config, out, "manual_fan_speed_overhang_perimeter",
+                          "manual_fan_speed_overhang_external_perimeter");
+    if (gate.spinup && lacks_overhang_external_spinup(config))
+        copy_overhang_row(config, out, "fan_spinup_overhang_perimeter", "fan_spinup_overhang_external_perimeter");
+    if (gate.bands)
+        copy_overhang_bands(config, out, true);
+    if (gate.seam_gap)
+        copy_seam_gap_rows(config, out);
+    return out;
+}
+
+} // namespace
+
+DynamicPrintConfig PrintConfigDef::legacy_overhang_roles(const ConfigBase &config)
+{
+    return legacy_overhang_rows(config, OverhangRolesGate{});
+}
+
+bool PrintConfigDef::handle_legacy_overhang_roles(DynamicPrintConfig &config)
+{
+    const DynamicPrintConfig writes = legacy_overhang_roles(config);
+    if (writes.empty())
+        return false;
+    config.apply(writes);
+    count_overhang_rows(writes);
+    return true;
+}
+
+PrintConfigDef::OverhangRolesGate PrintConfigDef::overhang_roles_gate(const ConfigBase *project_config_as_read)
+{
+    OverhangRolesGate gate;
+    if (project_config_as_read != nullptr)
+    {
+        gate.speed = lacks_overhang_speeds(*project_config_as_read);
+        gate.accel = lacks_overhang_accelerations(*project_config_as_read);
+        gate.fan = lacks_overhang_external_fan(*project_config_as_read);
+        gate.spinup = lacks_overhang_external_spinup(*project_config_as_read);
+        gate.bands = lacks_external_overhang_bands(*project_config_as_read);
+        gate.seam_gap = lacks_external_seam_gap(*project_config_as_read);
+    }
+    return gate;
+}
+
+bool PrintConfigDef::handle_legacy_overhang_roles(ModelConfig &config, const OverhangRolesGate &gate)
+{
+    // A partial config's seam gap row is closed by the project config of its file
+    for (size_t i = withheld_seam_gap_rows(config.get(), gate); i > 0; --i)
+        DBG_COUNT_LOAD("SEAM_GAP_EXTERNAL_WITHHELD_PROJECT");
+    const DynamicPrintConfig writes = legacy_overhang_rows(config.get(), gate);
+    if (writes.empty())
+        return false;
+    config.apply(writes);
+    count_overhang_rows(writes);
+    return true;
+}
+
+bool PrintConfigDef::handle_legacy_overhang_roles(DynamicPrintConfig &config, const OverhangRolesGate &gate)
+{
+    // A whole config's seam gap row is closed by the config it is laid over
+    for (size_t i = withheld_seam_gap_rows(config, gate); i > 0; --i)
+        DBG_COUNT_LOAD("SEAM_GAP_EXTERNAL_WITHHELD_BASE");
+    const DynamicPrintConfig writes = legacy_overhang_rows(config, gate);
+    if (writes.empty())
+        return false;
+    config.apply(writes);
+    count_overhang_rows(writes);
+    return true;
+}
+
+void PrintConfigDef::overhang_roles_from_bridge(DynamicPrintConfig &config)
+{
+    DynamicPrintConfig writes;
+    if (const auto *bridge = config.option<ConfigOptionFloat>("bridge_speed"); bridge != nullptr)
+        write_overhang_speeds_from_bridge(writes, bridge->value);
+    if (const auto *bridge = config.option<ConfigOptionFloat>("bridge_acceleration"); bridge != nullptr)
+        write_overhang_accelerations_from_bridge(writes, bridge->value);
+    if (writes.empty())
+        return;
+    config.apply(writes);
+    count_overhang_rows(writes);
+}
+
+void PrintConfigDef::overhang_bands_to_external(DynamicPrintConfig &config)
+{
+    DynamicPrintConfig writes;
+    copy_overhang_bands(config, writes, false);
+    if (writes.empty())
+        return;
+    config.apply(writes);
+    count_overhang_rows(writes);
 }
 
 const PrintConfigDef print_config_def;
@@ -6359,7 +7406,28 @@ double min_object_distance(const ConfigBase &cfg)
     return ret;
 }
 
+namespace
+{
+
+// A per-extruder option a config is about to change, seeded with base's values when the config lacks it, so the
+// change keeps base's extruder count
+template<typename T>
+T *option_seeded_from(DynamicPrintConfig &config, const ConfigBase &base, const char *key)
+{
+    if (!config.has(key))
+        if (const auto *under = dynamic_cast<const T *>(base.option(key)); under != nullptr)
+            config.set_key_value(key, under->clone());
+    return config.opt<T>(key, true);
+}
+
+} // namespace
+
 void DynamicPrintConfig::normalize_fdm()
+{
+    this->normalize_fdm(DynamicPrintConfig());
+}
+
+void DynamicPrintConfig::normalize_fdm(const ConfigBase &base)
 {
     if (this->has("extruder"))
     {
@@ -6404,7 +7472,7 @@ void DynamicPrintConfig::normalize_fdm()
         const int extruder = this->opt<ConfigOptionInt>("bed_temperature_extruder")->value;
 
         // Replace invalid values with 0.
-        if (extruder < 0 || extruder > num_extruders)
+        if (extruder < 0 || size_t(extruder) > num_extruders)
         {
             this->option("bed_temperature_extruder")->setInt(0);
         }
@@ -6414,10 +7482,10 @@ void DynamicPrintConfig::normalize_fdm()
     {
         {
             // this should be actually done only on the spiral layers instead of all
-            auto *opt = this->opt<ConfigOptionBools>("retract_layer_change", true);
+            auto *opt = option_seeded_from<ConfigOptionBools>(*this, base, "retract_layer_change");
             opt->values.assign(opt->values.size(), false); // set all values to false
             // Disable retract on layer change also for filament overrides.
-            auto *opt_n = this->opt<ConfigOptionBoolsNullable>("filament_retract_layer_change", true);
+            auto *opt_n = option_seeded_from<ConfigOptionBoolsNullable>(*this, base, "filament_retract_layer_change");
             opt_n->values.assign(opt_n->values.size(), false); // Set all values to false.
         }
         {
@@ -6436,6 +7504,13 @@ void DynamicPrintConfig::normalize_fdm()
     if (auto *opt_wall_transition_length = this->opt<ConfigOptionFloat>("wall_transition_length", false);
         opt_wall_transition_length)
         opt_wall_transition_length->value = std::max(opt_wall_transition_length->value, 0.001);
+
+    // A machine limit row the config holds with no value takes its default, wherever the config came from
+    for (const t_config_option_key &key : machine_limit_row_keys())
+        if (ConfigOption *row = this->option(key); row != nullptr)
+            if (const ConfigOptionDef *def = print_config_def.get(key);
+                def != nullptr && fill_empty_machine_limit(key, *def, *row))
+                DBG_COUNT_LOAD("MACHINE_LIMIT_EMPTY_FILLED");
 }
 
 void DynamicPrintConfig::set_num_extruders(unsigned int num_extruders)
@@ -6535,67 +7610,107 @@ std::string DynamicPrintConfig::validate()
     return Luminary::validate(fpc);
 }
 
+// Whether a floating point value lies outside an option's limits. Each limit is read both as its float and as the
+// decimal its definition wrote, and a value is out of range only when it is outside both readings: a value set to
+// a written limit such as 0.1 passes, and every value the float reading accepts is still accepted.
+static bool float_outside_limits(double value, const ConfigOptionDef &optdef)
+{
+    const LimitVerdict verdict = limit_verdict(value, optdef.min, optdef.max);
+    if (verdict == LimitVerdict::InsideDecimalOnly)
+        DBG_COUNT_LOAD("CONFIG_LIMIT_DECIMAL_READ");
+    return verdict == LimitVerdict::Outside;
+}
+
+// A number as a message shows it: a whole number without decimals, any other with the fewest significant digits
+// (six at least) that read back as the same number, so a value just past a limit never prints as the limit. The
+// decimal separator is a point in every language.
+static std::string number_text(double value)
+{
+    if (std::abs(value) < 1e15 && value == std::floor(value))
+        return std::to_string((long long) value);
+    std::string text;
+    for (int precision = 6; precision <= 17; ++precision)
+    {
+        std::ostringstream out;
+        out.imbue(std::locale::classic());
+        out << std::setprecision(precision) << value;
+        text = out.str();
+        std::istringstream in(text);
+        in.imbue(std::locale::classic());
+        double read = 0.;
+        if (in >> read && read == value)
+            break;
+    }
+    return text;
+}
+
+// A setting by the name the user sees
+static std::string setting_name(const ConfigOptionDef &def)
+{
+    return I18N::translate(def.full_label.empty() ? def.label : def.full_label);
+}
+
 // Callers show the returned message to the user as it is, so each message is translated here.
 std::string validate(const FullPrintConfig &cfg)
 {
     // --layer-height
     if (cfg.get_abs_value("layer_height") <= 0)
-        return _u8L("Invalid value for --layer-height");
+        return _u8L("Layer height must be above 0.");
     if (fabs(fmod(cfg.get_abs_value("layer_height"), SCALING_FACTOR)) > 1e-4)
-        return _u8L("--layer-height must be a multiple of print resolution");
+        return _u8L("Layer height must be a multiple of the print resolution.");
 
     // --first-layer-height
     if (cfg.first_layer_height.value <= 0)
-        return _u8L("Invalid value for --first-layer-height");
+        return _u8L("First layer height must be above 0.");
 
     // --filament-diameter
     for (double fd : cfg.filament_diameter.values)
         if (fd < 1)
-            return _u8L("Invalid value for --filament-diameter");
+            return _u8L("Filament diameter must be at least 1 mm.");
 
     // --nozzle-diameter
     for (double nd : cfg.nozzle_diameter.values)
         if (nd < 0.005)
-            return _u8L("Invalid value for --nozzle-diameter");
+            return _u8L("Nozzle diameter must be at least 0.005 mm.");
 
     // --perimeters
     if (cfg.perimeters.value < 0)
-        return _u8L("Invalid value for --perimeters");
+        return _u8L("Perimeters cannot be negative.");
 
     // --solid-layers
     if (cfg.top_solid_layers < 0)
-        return _u8L("Invalid value for --top-solid-layers");
+        return _u8L("Top solid layers cannot be negative.");
     if (cfg.bottom_solid_layers < 0)
-        return _u8L("Invalid value for --bottom-solid-layers");
+        return _u8L("Bottom solid layers cannot be negative.");
 
     if (cfg.use_firmware_retraction.value && cfg.gcode_flavor.value != gcfSmoothie &&
         cfg.gcode_flavor.value != gcfRapid && cfg.gcode_flavor.value != gcfRepRapSprinter &&
         cfg.gcode_flavor.value != gcfRepRapFirmware && cfg.gcode_flavor.value != gcfMarlinLegacy &&
         cfg.gcode_flavor.value != gcfMarlinFirmware && cfg.gcode_flavor.value != gcfMachinekit &&
         cfg.gcode_flavor.value != gcfRepetier && cfg.gcode_flavor.value != gcfKlipper)
-        return _u8L("--use-firmware-retraction is only supported by oozeBot Rapid, Marlin, Klipper, Smoothie, "
-                    "RepRapFirmware, Repetier and Machinekit firmware");
+        return _u8L("Firmware retraction is only supported by oozeBot Rapid, Marlin, Klipper, Smoothie, "
+                    "RepRapFirmware, Repetier and Machinekit firmware.");
 
     if (cfg.use_firmware_retraction.value)
         for (unsigned char wipe : cfg.wipe.values)
             if (wipe)
-                return _u8L("--use-firmware-retraction is not compatible with --wipe");
+                return _u8L("Firmware retraction cannot be used with Wipe while retracting.");
 
     // --gcode-flavor
     if (!print_config_def.get("gcode_flavor")->has_enum_value(cfg.gcode_flavor.serialize()))
-        return _u8L("Invalid value for --gcode-flavor");
+        return _u8L("G-code flavor is set to a value this version of preFlight does not recognize.");
 
     // --fill-pattern
     if (!print_config_def.get("fill_pattern")->has_enum_value(cfg.fill_pattern.serialize()))
-        return _u8L("Invalid value for --fill-pattern");
+        return _u8L("Sparse fill pattern is set to a value this version of preFlight does not recognize.");
 
     // --top-fill-pattern
     if (!print_config_def.get("top_fill_pattern")->has_enum_value(cfg.top_fill_pattern.serialize()))
-        return _u8L("Invalid value for --top-fill-pattern");
+        return _u8L("Top solid fill pattern is set to a value this version of preFlight does not recognize.");
 
     // --bottom-fill-pattern
     if (!print_config_def.get("bottom_fill_pattern")->has_enum_value(cfg.bottom_fill_pattern.serialize()))
-        return _u8L("Invalid value for --bottom-fill-pattern");
+        return _u8L("Bottom solid fill pattern is set to a value this version of preFlight does not recognize.");
 
     // --fill-density
     if (fabs(cfg.fill_density.value - 100.) < EPSILON &&
@@ -6604,26 +7719,26 @@ std::string validate(const FullPrintConfig &cfg)
 
     // --infill-every-layers
     if (cfg.infill_every_layers < 1)
-        return _u8L("Invalid value for --infill-every-layers");
+        return _u8L("Combine infill every n layers must be at least 1.");
 
     // --skirt-height
     if (cfg.skirt_height < 0)
-        return _u8L("Invalid value for --skirt-height");
+        return _u8L("Skirt height cannot be negative.");
 
     // --bridge-flow-ratio
     if (cfg.bridge_flow_ratio <= 0)
-        return _u8L("Invalid value for --bridge-flow-ratio");
+        return _u8L("Bridge flow ratio must be above 0.");
 
     // extruder clearance
     if (cfg.extruder_clearance_radius <= 0)
-        return _u8L("Invalid value for --extruder-clearance-radius");
+        return _u8L("Extruder clearance radius must be above 0.");
     if (cfg.extruder_clearance_height <= 0)
-        return _u8L("Invalid value for --extruder-clearance-height");
+        return _u8L("Extruder clearance height must be above 0.");
 
     // --extrusion-multiplier
     for (double em : cfg.extrusion_multiplier.values)
         if (em <= 0)
-            return _u8L("Invalid value for --extrusion-multiplier");
+            return _u8L("Extrusion multiplier must be above 0.");
 
     // The following test was commented out.
     // The backend should now handle this case correctly. I.e., zero default_acceleration behaves as if all others
@@ -6658,14 +7773,22 @@ std::string validate(const FullPrintConfig &cfg)
         double max_nozzle_diameter = 0.;
         for (double dmr : cfg.nozzle_diameter.values)
             max_nozzle_diameter = std::max(max_nozzle_diameter, dmr);
-        const char *widths[] = {"external_perimeter", "perimeter",        "infill",     "solid_infill",
-                                "top_infill",         "support_material", "first_layer"};
-        for (size_t i = 0; i < sizeof(widths) / sizeof(widths[i]); ++i)
+        // Each width with the name the extrusion width question uses for it
+        const std::pair<const char *, const char *> widths[] = {
+            {"external_perimeter_extrusion_width", L("External perimeter extrusion width")},
+            {"perimeter_extrusion_width", L("Perimeter extrusion width")},
+            {"infill_extrusion_width", L("Infill extrusion width")},
+            {"solid_infill_extrusion_width", L("Solid infill extrusion width")},
+            {"top_infill_extrusion_width", L("Top infill extrusion width")},
+            {"support_material_extrusion_width", L("Support material extrusion width")},
+            {"first_layer_extrusion_width", L("First layer extrusion width")}};
+        for (const auto &[key, name] : widths)
         {
-            std::string key(widths[i]);
-            key += "_extrusion_width";
-            if (cfg.get_abs_value(key, max_nozzle_diameter) > 10. * max_nozzle_diameter)
-                return format(_u8L("Invalid extrusion width (too large): %1%"), key);
+            const double width = cfg.get_abs_value(key, max_nozzle_diameter);
+            if (width > 10. * max_nozzle_diameter)
+                // TRN %1% = an extrusion width setting, %2% = its width, %3% = the largest nozzle diameter
+                return format(_u8L("%1% is set to %2% mm, which is more than 10 times the nozzle diameter of %3% mm."),
+                              I18N::translate(name), number_text(width), number_text(max_nozzle_diameter));
         }
     }
 
@@ -6684,6 +7807,11 @@ std::string validate(const FullPrintConfig &cfg)
         }
 
         bool out_of_range = false;
+        // Which limit the value is past, and the value as the message shows it
+        bool below = false;
+        std::string shown;
+        // A percentage's value and limit show the percent sign
+        const bool percent = opt->type() == coPercent || opt->type() == coPercents;
         switch (opt->type())
         {
         case coFloat:
@@ -6691,7 +7819,11 @@ std::string validate(const FullPrintConfig &cfg)
         case coFloatOrPercent:
         {
             auto *fopt = static_cast<const ConfigOptionFloat *>(opt);
-            out_of_range = fopt->value < optdef->min || fopt->value > optdef->max;
+            out_of_range = float_outside_limits(fopt->value, *optdef);
+            below = fopt->value < optdef->min;
+            const bool value_percent = percent || (opt->type() == coFloatOrPercent &&
+                                                   static_cast<const ConfigOptionFloatOrPercent *>(opt)->percent);
+            shown = number_text(fopt->value) + (value_percent ? "%" : "");
             break;
         }
         case coFloats:
@@ -6703,9 +7835,11 @@ std::string validate(const FullPrintConfig &cfg)
                 if (vec->is_nil(i))
                     continue;
                 double v = vec->values[i];
-                if (v < optdef->min || v > optdef->max)
+                if (float_outside_limits(v, *optdef))
                 {
                     out_of_range = true;
+                    below = v < optdef->min;
+                    shown = number_text(v) + (percent ? "%" : "");
                     break;
                 }
             }
@@ -6715,6 +7849,8 @@ std::string validate(const FullPrintConfig &cfg)
         {
             auto *iopt = static_cast<const ConfigOptionInt *>(opt);
             out_of_range = iopt->value < optdef->min || iopt->value > optdef->max;
+            below = iopt->value < optdef->min;
+            shown = std::to_string(iopt->value);
             break;
         }
         case coInts:
@@ -6728,6 +7864,8 @@ std::string validate(const FullPrintConfig &cfg)
                 if (v < optdef->min || v > optdef->max)
                 {
                     out_of_range = true;
+                    below = v < optdef->min;
+                    shown = std::to_string(v);
                     break;
                 }
             }
@@ -6736,7 +7874,14 @@ std::string validate(const FullPrintConfig &cfg)
         default:;
         }
         if (out_of_range)
-            return format(_u8L("Value out of range: %1%"), opt_key);
+        {
+            const std::string limit = number_text(decimal_limit(below ? optdef->min : optdef->max)) +
+                                      (percent ? "%" : "");
+            return below ? format(_u8L("%1% is set to %2%, which is below the minimum of %3%."), setting_name(*optdef),
+                                  shown, limit)
+                         : format(_u8L("%1% is set to %2%, which is above the maximum of %3%."), setting_name(*optdef),
+                                  shown, limit);
+        }
     }
 
     // The configuration is valid.
@@ -6785,6 +7930,42 @@ CLIInputConfigDef::CLIInputConfigDef()
     def->label = ("Material preset name(s)");
     def->tooltip = ("Name(s) of the filament preset(s) used for slicing.");
     def->set_default_value(new ConfigOptionStrings());
+
+    // The calibration options: a calibration file is read by its own reader, and the plate is the test it builds
+    def = this->add("calibration", coString);
+    def->label = L("Calibration file");
+    def->tooltip = L("Load a calibration file and run an action on it, such as --export-gcode. An action is required, "
+                     "and no other input file is allowed.");
+
+    def = this->add("cal_set", coStrings);
+    def->label = L("Calibration value");
+    def->tooltip = L("Set one field of the calibration test as if it were typed into the window: "
+                     "--cal-set <parameter>=<value>. Use flow_limit for Max flow, flow_floor for Min flow and rotation "
+                     "for Rotation. It can be given more than once. Needs --calibration.");
+
+    def = this->add("cal_variant", coString);
+    def->label = L("Calibration variant");
+    def->tooltip = L("Choose a variant of the calibration test by its id. Needs --calibration.");
+
+    def = this->add("cal_extruder", coInt);
+    def->label = L("Calibration extruder");
+    def->tooltip = L("Choose the extruder the calibration test prints with, counted from 1. Needs --calibration.");
+    def->min = 1;
+
+    // The firmware build a calibration test with a Firmware cornering choice is set for
+    def = this->add("cal_build", coString);
+    // TRN: The label of the console option --cal-build. Firmware cornering is the label of a choice in the
+    // calibration window.
+    def->label = L("Calibration firmware cornering");
+    // TRN: The help of the console option --cal-build. junction_deviation, classic_jerk and --calibration are typed
+    // as they are and are not translated.
+    def->tooltip = L("Sets Firmware cornering for the calibration test. Use junction_deviation or classic_jerk. "
+                     "Without it, Firmware cornering follows your printer settings. Needs --calibration.");
+
+    def = this->add("fixtures", coString);
+    def->label = L("Calibration fixtures folder");
+    def->tooltip = L("The folder with the machine fixtures that --check-calibration uses to run each calibration "
+                     "file's self-tests.");
 }
 
 CLIActionsConfigDef::CLIActionsConfigDef()
@@ -6888,6 +8069,25 @@ CLIActionsConfigDef::CLIActionsConfigDef()
                    "recorded reason to have none; prints each violation and exits with their count.";
     def->cli = "check-settings-spec";
     def->set_default_value(new ConfigOptionBool(false));
+
+    // How an author checks a calibration file: the same reader the application uses, and its self-tests
+    def = this->add("check_calibration", coString);
+    def->label = L("Check calibration files");
+    def->tooltip = L("Check a calibration file, or every calibration file in a folder, for its format, its limits "
+                     "and the settings it may change. With --fixtures, also run each file's self-tests on the "
+                     "fixtures they name. Prints one line per check, then the overall result.");
+    def->cli = "check-calibration";
+    def->set_default_value(new ConfigOptionString());
+
+#if defined(PREFLIGHT_TEST_HOOKS)
+    // A test hook for the harness, left out of the help and not translated
+    def = this->add("import_orca_bundle", coString);
+    def->label = "Import an OrcaSlicer bundle";
+    def->tooltip = "Import the profiles of an OrcaSlicer bundle into the data folder given with --datadir, keeping "
+                   "both profiles whenever a name is already taken, and print what was imported as JSON to stdout.";
+    def->cli = "import-orca-bundle";
+    def->set_default_value(new ConfigOptionString());
+#endif
 }
 
 CLITransformConfigDef::CLITransformConfigDef()
@@ -6915,9 +8115,9 @@ CLITransformConfigDef::CLITransformConfigDef()
     def->tooltip = L("Do not rearrange the given models before merging and keep their original XY coordinates.");
 
     def = this->add("ensure_on_bed", coBool);
-    def->label = L("Ensure on bed");
+    def->label = L("Ensure on build plate");
     def->tooltip = L(
-        "Lift the object above the bed when it is partially below. Enabled by default, use --no-ensure-on-bed to disable.");
+        "Lift the object above the build plate when it is partially below. Enabled by default, use --no-ensure-on-bed to disable.");
     def->set_default_value(new ConfigOptionBool(true));
 
     def = this->add("duplicate", coInt);
@@ -7030,6 +8230,14 @@ CLIMiscConfigDef::CLIMiscConfigDef()
     def->min = 0;
     def->set_default_value(new ConfigOptionFloat(5.0));
 
+    def = this->add("export-to-script", coBool);
+    def->label = "Run the export script";
+    def->tooltip = "After the G-code is written, hand its text to the export script of the print settings "
+                   "(export_script_enabled, export_script), as Export to Script does in the application. Needs "
+                   "--allow-scripts. The console still writes its own file; a script that fails fails the run.";
+    def->cli = "export-to-script";
+    def->set_default_value(new ConfigOptionBool(false));
+
     def = this->add("debug", coString);
     def->label = L("Debug output categories");
     // Developer-facing diagnostic switch; deliberately not translated.
@@ -7115,6 +8323,20 @@ CLIMiscConfigDef::CLIMiscConfigDef()
     def = this->add("single_instance_on_url", coBool);
     def->label = "Single instance mode for preflight url"; // Not translated on purpose - for internal use only.
     def->tooltip = "Works as single_instance but only if preflight url is present.";
+
+    // Passed by the restart after a crash: the restarted instance acts on the notice file and never
+    // restarts again.
+    def = this->add("show_crash_report", coString);
+    def->label = "Show crash report"; // Not translated on purpose - for internal use only.
+    def->tooltip = "The restart notice file written by a crashed preFlight. The restarted instance writes the "
+                   "crashed process's dump, ends that process and shows the crash report.";
+
+    // Passed by a crashed preFlight whose recovery would need its damaged heap: this instance only writes that
+    // process's dump and ends it, without a window. One value, so no part of it is read as an input file.
+    def = this->add("write_crash_dump", coString);
+    def->label = "Write crash dump"; // Not translated on purpose - for internal use only.
+    def->tooltip = "\"<pid> <start time> <thread> <exception pointers> <dump path>\" of a crashed preFlight. This "
+                   "instance writes that process's dump, ends that process and exits without a window.";
 
 #endif // PREFLIGHT_GUI
 }
@@ -7318,15 +8540,15 @@ DimensionsConfigDef::DimensionsConfigDef()
     def->tooltip = bb_size_tooltip;
 
     def = this->add("print_bed_min", coFloats);
-    def->label = L("Bottom-left corner of print bed bounding box");
+    def->label = L("Bottom-left corner of the build plate bounding box");
     def->tooltip = point_tooltip;
 
     def = this->add("print_bed_max", coFloats);
-    def->label = L("Top-right corner of print bed bounding box");
+    def->label = L("Top-right corner of the build plate bounding box");
     def->tooltip = point_tooltip;
 
     def = this->add("print_bed_size", coFloats);
-    def->label = L("Size of the print bed bounding box");
+    def->label = L("Size of the build plate bounding box");
     def->tooltip = bb_size_tooltip;
 }
 
@@ -7409,11 +8631,11 @@ CustomGcodeSpecificConfigDef::CustomGcodeSpecificConfigDef()
 
     def = this->add("layer_z", coFloat);
     def->label = L("Layer Z");
-    def->tooltip = L("Height of the current layer above the print bed, measured to the top of the layer.");
+    def->tooltip = L("Height of the current layer above the build plate, measured to the top of the layer.");
 
     def = this->add("max_layer_z", coFloat);
     def->label = L("Maximal layer Z");
-    def->tooltip = L("Height of the last layer above the print bed.");
+    def->tooltip = L("Height of the last layer above the build plate.");
 
     def = this->add("filament_extruder_id", coInt);
     def->label = L("Current extruder index");
@@ -7432,7 +8654,7 @@ CustomGcodeSpecificConfigDef::CustomGcodeSpecificConfigDef()
     def = this->add("toolchange_z", coFloat);
     def->label = L("Toolchange Z");
     def->tooltip = L(
-        "Height above the print bed when the toolchange takes place. Usually the same as layer_z, but can be different.");
+        "Height above the build plate when the toolchange takes place. Usually the same as layer_z, but can be different.");
 
     def = this->add("color_change_extruder", coInt);
     // TRN: This is a label in custom g-code editor dialog, belonging to color_change_extruder. Denoted index of the extruder for which color change is performed.
@@ -7475,9 +8697,10 @@ Points get_bed_shape(const PrintConfig &cfg)
     return to_points(cfg.bed_shape.values);
 }
 
+// The keywords an XL profile carries in its printer notes
 static bool is_XL_printer(const std::string &printer_notes)
 {
-    return boost::algorithm::contains(printer_notes, "PRINTER_VENDOR_OOZEBOT") &&
+    return boost::algorithm::contains(printer_notes, "PRINTER_VENDOR_PRUSA3D") &&
            boost::algorithm::contains(printer_notes, "PRINTER_MODEL_XL");
 }
 

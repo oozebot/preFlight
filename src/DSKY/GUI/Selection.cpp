@@ -26,6 +26,8 @@
 #include "luminary/presets/bundle/PresetBundle.hpp"
 #include "luminary/model/build_volume/BuildVolume.hpp"
 #include "luminary/model/beds/MultipleBeds.hpp"
+// The crash report's breadcrumb for Scale To Fit
+#include "luminary/platform/crash/CrashReport.hpp"
 
 #include <glad/gl.h>
 
@@ -1205,6 +1207,8 @@ void Selection::scale(const Vec3d &scale, TransformationType transformation_type
 
 void Selection::scale_to_fit_print_volume(const BuildVolume &volume)
 {
+    // A scale in the crash report's user actions; the snapshot it takes is not noted again
+    Plater::CrashActionNote crash_note(Luminary::crash::Action::Scale);
     auto fit = [this](double s, Vec3d offset, bool undoredo_snapshot)
     {
         if (s <= 0.0 || s == 1.0)

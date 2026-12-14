@@ -25,6 +25,14 @@ class GCodeGenerator;
 namespace GCode
 {
 
+// What a calibration test that sets a retraction by band asks of the wipe
+struct WipeOfTest
+{
+    double longest_retraction = 0.;     // mm: the longest retraction any layer has; 0 for the configuration's
+    double slowest_retraction = 0.;     // mm/s: the slowest retraction any layer has; 0 for the configuration's
+    std::optional<double> longest_path; // mm: no wipe along a wall runs farther than this; none for no limit
+};
+
 class Wipe
 {
 public:
@@ -32,7 +40,7 @@ public:
 
     Wipe() = default;
 
-    void init(const PrintConfig &config, const std::vector<unsigned int> &extruders);
+    void init(const PrintConfig &config, const std::vector<unsigned int> &extruders, const WipeOfTest &test = {});
     void enable(double wipe_len_max)
     {
         m_enabled = true;
@@ -71,20 +79,25 @@ public:
 
     std::string wipe(GCodeGenerator &gcodegen, bool toolchange);
 
+    // The wipe moves at this share of the travel speed, and retracts at most this share of the retraction speed
+    static constexpr double TRAVEL_SHARE = 0.8;
+    static constexpr double RETRACTION_SHARE = 0.95;
     // Reduce feedrate a bit; travel speed is often too high to move on existing material.
     // Too fast = ripping of existing material; too slow = short wipe path, thus more blob.
-    static double calc_wipe_speed(const GCodeConfig &config) { return config.travel_speed.value * 0.8; }
+    static double calc_wipe_speed(const GCodeConfig &config) { return config.travel_speed.value * TRAVEL_SHARE; }
     // Reduce retraction length a bit so the effective retraction speed does not exceed the
-    // configured one after rounding.
-    static double calc_xy_to_e_ratio(const GCodeConfig &config, unsigned int extruder_id)
+    // configured one after rounding. retract_speed is already rounded, as the extruder gives it.
+    static double calc_xy_to_e_ratio(const GCodeConfig &config, double retract_speed)
     {
-        return 0.95 * floor(config.retract_speed.get_at(extruder_id) + 0.5) / calc_wipe_speed(config);
+        return RETRACTION_SHARE * retract_speed / calc_wipe_speed(config);
     }
 
 private:
     bool m_enabled{false};
     // Maximum length of a path to accumulate. Only wipes shorter than this threshold will be requested.
     double m_wipe_len_max{0.};
+    // mm: no wipe along a wall runs farther than this, for a calibration test that limits it; none for no limit
+    std::optional<double> m_longest_path;
     Path m_path;
     // Offset from m_path to the current PrintObject active.
     Point m_offset{Point::Zero()};

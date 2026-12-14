@@ -12,7 +12,12 @@
 
 #include <LocalesUtils.hpp>
 
+#include <algorithm>
+#include <exception>
 #include <string>
+#include <vector>
+
+#include <wx/utils.h>
 
 #include <boost/algorithm/string.hpp>
 #include <boost/algorithm/string/predicate.hpp>
@@ -40,6 +45,8 @@
 // data_dir, which this file reached transitively until Slicing.hpp stopped carrying the Utils.hpp
 // umbrella.
 #include "luminary/platform/paths/Paths.hpp"
+#include "luminary/core/diagnostics/DebugCounters.hpp"
+#include "DSKY/Config/Snapshot.hpp"
 
 namespace Luminary
 {
@@ -167,6 +174,16 @@ static wxString bold_string(const wxString &str)
     return wxString::Format("<b>\"%s\"</b>", str);
 };
 
+// A text read from a profile or a file, its "&", "<" and ">" written so the notice's markup shows it as it is
+static wxString escaped_for_markup(const wxString &text)
+{
+    wxString out = text;
+    out.Replace("&", "&amp;");
+    out.Replace("<", "&lt;");
+    out.Replace(">", "&gt;");
+    return out;
+}
+
 static void add_config_substitutions(const ConfigSubstitutions &conf_substitutions, wxString &changes)
 {
     changes += "<table>";
@@ -204,12 +221,14 @@ static void add_config_substitutions(const ConfigSubstitutions &conf_substitutio
                 new_val.erase(new_val.begin() + new_val.size() - 2, new_val.end());
             break;
         default:
-            assert(false);
+            // A number held to its option's limits, and any other type, as the option serializes it
+            new_val = escaped_for_markup(from_u8(conf_substitution.new_value->serialize()));
+            break;
         }
 
         changes += format_wxstr("<tr><td><b>\"%1%\" (%2%)</b></td><td>: ", def->opt_key, _(def->label)) +
-                   format_wxstr(_L("%1% was substituted with %2%"), bold_string(conf_substitution.old_value),
-                                bold(new_val)) +
+                   format_wxstr(_L("%1% was substituted with %2%"),
+                                bold_string(escaped_for_markup(from_u8(conf_substitution.old_value))), bold(new_val)) +
                    "</td></tr>";
     }
     changes += "</table>";
@@ -220,6 +239,82 @@ static wxString substitution_message(const wxString &changes)
     return _L("This configuration was likely produced by another slicer or by an older version of preFlight.") + " " +
            _L("The following values were substituted:") + "\n" + changes + "\n\n" +
            _L("Review the substitutions and adjust them if needed.");
+}
+
+// What the error box after Accept says of a profile file the rewrite left as it was
+static wxString profile_rewrite_phrase(ProfileRewrite outcome)
+{
+    switch (outcome)
+    {
+    case ProfileRewrite::Unreadable:
+        return _L("the file could not be read");
+    case ProfileRewrite::Changed:
+        return _L("the file has changed since it was listed");
+    case ProfileRewrite::NotWritten:
+        return _L("the file cannot be written or is a link, or the new file could not be written");
+    case ProfileRewrite::Unstable:
+        return _L("a setting of the file does not load back as it is saved");
+    case ProfileRewrite::NotReplaced:
+        return _L("the new file could not replace the old one");
+    case ProfileRewrite::Written:
+    case ProfileRewrite::Clean:
+        break;
+    }
+    return wxString();
+}
+
+// Accept on the substitution notice: a configuration snapshot first, then each listed profile file saved as this
+// version reads it. Nothing is written when the snapshot fails; a file left as it was is named in one error box.
+static void accept_substituted_profile_files(const std::vector<const PresetConfigSubstitutions *> &entries)
+{
+    std::vector<ProfileRewriteResult> results;
+    bool snapshot_failed = false;
+    wxString snapshot_error;
+    {
+        // The busy cursor ends before any dialog is shown
+        wxBusyCursor busy;
+        try
+        {
+            Config::SnapshotDB::singleton().take_snapshot(
+                *wxGetApp().app_config, Config::Snapshot::SNAPSHOT_USER,
+                format(_u8L("Before accepting substituted values (profile files: %1%)"), entries.size()));
+        }
+        catch (const std::exception &err)
+        {
+            snapshot_failed = true;
+            snapshot_error = from_u8(err.what());
+        }
+        if (!snapshot_failed)
+        {
+            results.reserve(entries.size());
+            for (const PresetConfigSubstitutions *entry : entries)
+                results.push_back(rewrite_profile_file(*entry));
+        }
+    }
+
+    if (snapshot_failed)
+    {
+        DBG_COUNT_LOAD("SUBSTITUTIONS_SNAPSHOT_FAILED");
+        show_error(nullptr, _L("Taking a configuration snapshot failed.") + "\n\n" +
+                                escaped_for_markup(snapshot_error) + "\n\n" + _L("No profile file was changed."));
+        return;
+    }
+
+    // One line per file left as it was; the reason is the rewrite's own English text
+    wxString not_updated;
+    for (size_t i = 0; i < entries.size(); ++i)
+    {
+        const ProfileRewriteResult &result = results[i];
+        if (result.outcome == ProfileRewrite::Written || result.outcome == ProfileRewrite::Clean)
+            continue;
+        // The error box is marked, so the path and the reason are escaped to show as they are
+        not_updated += "\n" + escaped_for_markup(from_u8(entries[i]->preset_file)) + ": " +
+                       profile_rewrite_phrase(result.outcome);
+        if (!result.reason.empty())
+            not_updated += " (" + escaped_for_markup(from_u8(result.reason)) + ")";
+    }
+    if (!not_updated.empty())
+        show_error(nullptr, _L("The following profile files were not updated:") + "\n" + not_updated);
 }
 
 void show_substitutions_info(const PresetsConfigSubstitutions &presets_config_substitutions)
@@ -247,17 +342,49 @@ void show_substitutions_info(const PresetsConfigSubstitutions &presets_config_su
     for (const PresetConfigSubstitutions &substitution : presets_config_substitutions)
     {
         changes += "\n\n" + format_wxstr("%1% : %2%", preset_type_name(substitution.preset_type),
-                                         bold_string(from_u8(substitution.preset_name)));
+                                         bold_string(escaped_for_markup(from_u8(substitution.preset_name))));
         if (!substitution.preset_file.empty())
-            changes += format_wxstr(" (%1%)", substitution.preset_file);
+            changes += format_wxstr(" (%1%)", escaped_for_markup(from_u8(substitution.preset_file)));
 
         add_config_substitutions(substitution.substitutions, changes);
     }
 
-    InfoDialog msg(nullptr,
-                   _L("Configuration bundle was loaded, however some configuration values were not recognized."),
-                   substitution_message(changes), true);
-    msg.ShowModal();
+    // A listing that names profile files of the user offers to save them as this version reads them
+    const std::vector<const PresetConfigSubstitutions *> profile_files = substituted_profile_files(
+        presets_config_substitutions);
+    if (profile_files.empty())
+    {
+        InfoDialog msg(nullptr,
+                       _L("Configuration bundle was loaded, however some configuration values were not recognized."),
+                       substitution_message(changes), true);
+        msg.ShowModal();
+        return;
+    }
+
+    wxString note = _L("The substituted values are already in use, whichever button you press.") + "\n\n" +
+                    _L("Accept first saves a backup of all profiles (menu item Configuration Snapshots), then saves "
+                       "each listed profile file as this version of preFlight reads it. Settings this version does "
+                       "not know are removed from those files.") +
+                    "\n\n" +
+                    _L("Postpone leaves the files as they are. This notice is shown again the next time they are "
+                       "loaded.") +
+                    "\n\n" + format_wxstr(_L("Profile files listed: %1%"), profile_files.size());
+    // An entry without a file is a built-in profile, which Accept does not change
+    if (std::any_of(presets_config_substitutions.begin(), presets_config_substitutions.end(),
+                    [](const PresetConfigSubstitutions &entry) { return entry.preset_file.empty(); }))
+        note += "\n" + _L("Entries without a file are built-in profiles. Accept does not change them.");
+
+    int answer = wxID_OK;
+    {
+        // The notice is gone before Accept writes or shows anything
+        InfoDialog msg(nullptr,
+                       _L("Configuration bundle was loaded, however some configuration values were not recognized."),
+                       substitution_message(changes), true, note, _L("Accept"), _L("Postpone"));
+        answer = msg.ShowModal();
+    }
+    // Only Accept writes; every other way of closing the notice writes nothing
+    if (answer == wxID_APPLY)
+        accept_substituted_profile_files(profile_files);
 }
 
 void show_substitutions_info(const ConfigSubstitutions &config_substitutions, const std::string &filename)
@@ -267,8 +394,9 @@ void show_substitutions_info(const ConfigSubstitutions &config_substitutions, co
 
     InfoDialog msg(
         nullptr,
+        // The headline is a label, which would read an "&" in the file's name as a keyboard shortcut
         format_wxstr(_L("Configuration file \"%1%\" was loaded, however some configuration values were not recognized."),
-                     from_u8(filename)),
+                     wxControl::EscapeMnemonics(from_u8(filename))),
         substitution_message(changes), true);
     msg.ShowModal();
 }
@@ -326,10 +454,14 @@ void desktop_open_folder(const boost::filesystem::path &path)
     const wchar_t *argv[] = {L"explorer", widepath.GetData(), nullptr};
     ::wxExecute(const_cast<wchar_t **>(argv), wxEXEC_ASYNC, nullptr);
 #elif __APPLE__
-    const char *argv[] = {"open", path.string().c_str(), nullptr};
+    // The path text must outlive the argument array; a temporary would be gone before the execute.
+    const std::string narrow = path.string();
+    const char *argv[] = {"open", narrow.c_str(), nullptr};
     ::wxExecute(const_cast<char **>(argv), wxEXEC_ASYNC, nullptr);
 #else
-    const char *argv[] = {"xdg-open", path.string().c_str(), nullptr};
+    // The path text must outlive the argument array; a temporary would be gone before the execute.
+    const std::string narrow = path.string();
+    const char *argv[] = {"xdg-open", narrow.c_str(), nullptr};
     desktop_execute(argv);
 #endif
 }

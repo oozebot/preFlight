@@ -25,13 +25,13 @@
 #include <boost/bind/bind.hpp>
 #include <boost/nowide/convert.hpp>
 
+#include <cstdlib>
 #include <iostream>
 
 #include <wx/glcanvas.h>
 
 // Base values - multiply by get_style_scaling() when using
 static constexpr float GAP_WIDTH_BASE = 10.0f;
-static constexpr float SPACE_RIGHT_PANEL_BASE = 10.0f;
 static constexpr float FADING_OUT_DURATION = 2.0f;
 // Time in Miliseconds after next render when fading out is requested
 static constexpr int FADING_OUT_TIMEOUT = 100;
@@ -171,8 +171,6 @@ void NotificationManager::PopNotification::render(GLCanvas3D &canvas, float init
 
     Size cnv_size = canvas.get_canvas_size();
     ImVec2 mouse_pos = ImGui::GetMousePos();
-    float right_gap = SPACE_RIGHT_PANEL_BASE * wxGetApp().imgui()->get_style_scaling() +
-                      (move_from_overlay ? overlay_width + m_line_height * 5 : 0);
     bool fading_pop = false;
 
     if (m_line_height != ImGui::CalcTextSize("A").y)
@@ -240,10 +238,15 @@ void NotificationManager::PopNotification::render(GLCanvas3D &canvas, float init
 
         render_left_sign();
         render_text(win_size.x, win_size.y, win_pos.x, win_pos.y);
-        render_close_button(win_size.x, win_size.y, win_pos.x, win_pos.y);
+        // A notification the user cannot close draws neither the close button nor the minimise button
+        const bool closable = user_can_close();
+        if (closable)
+            render_close_button(win_size.x, win_size.y, win_pos.x, win_pos.y);
         m_minimize_b_visible = false;
-        if (m_multiline && m_lines_count > 3)
+        if (closable && m_multiline && m_lines_count > 3)
             render_minimize_button(win_pos.x, win_pos.y);
+        m_close_drawn = closable;
+        m_minimise_drawn = m_minimize_b_visible;
     }
     ImGuiPureWrap::end();
 
@@ -621,10 +624,8 @@ void NotificationManager::PopNotification::render_hypertext(const float text_x, 
             on_more_hypertext_click();
             set_next_window_size();
         }
-        else if (on_text_click())
-        {
-            close();
-        }
+        else
+            click_link();
     }
     ImGui::PopStyleColor(3);
 
@@ -2659,6 +2660,97 @@ void NotificationManager::close_plater_warning_notification(const std::string &t
         }
     }
 }
+
+std::string NotificationManager::calibration_error_text(const std::string &text)
+{
+    return _u8L("ERROR:") + "\n" + text;
+}
+
+void NotificationManager::push_calibration_error_notification(const std::string &text, const std::string &link_text,
+                                                              std::function<bool(wxEvtHandler *)> callback)
+{
+    const NotificationData data{NotificationType::CalibrationError,
+                                NotificationLevel::ErrorNotificationLevel,
+                                0,
+                                calibration_error_text(text),
+                                link_text,
+                                callback};
+    std::unique_ptr<PopNotification> notification;
+#ifdef PREFLIGHT_TEST_HOOKS
+    // PREFLIGHT_CAL_ERROR_PLANT=closable raises it as a plain notification, which the user can close: the gate's
+    // control for the one the user cannot close
+    if (const char *plant = std::getenv("PREFLIGHT_CAL_ERROR_PLANT");
+        plant != nullptr && std::string(plant) == "closable")
+        notification = std::make_unique<PopNotification>(data, m_id_provider, m_evt_handler, true);
+#endif
+    if (notification == nullptr)
+        notification = std::make_unique<CalibrationErrorNotification>(data, m_id_provider, m_evt_handler);
+    push_notification_data(std::move(notification), 0);
+}
+
+void NotificationManager::close_calibration_error_notification(const std::string &text)
+{
+    const std::string composed = calibration_error_text(text);
+    for (std::unique_ptr<PopNotification> &notification : m_pop_notifications)
+    {
+        if (notification->get_type() == NotificationType::CalibrationError && notification->compare_text(composed))
+            notification->close();
+    }
+}
+
+#ifdef PREFLIGHT_TEST_HOOKS
+NotificationManager::PopNotification *NotificationManager::calibration_error_at(size_t index)
+{
+    for (std::unique_ptr<PopNotification> &notification : m_pop_notifications)
+    {
+        if (notification->get_type() != NotificationType::CalibrationError || notification->is_finished())
+            continue;
+        if (index == 0)
+            return notification.get();
+        --index;
+    }
+    return nullptr;
+}
+
+std::vector<NotificationManager::CalibrationErrorShown> NotificationManager::calibration_errors_shown() const
+{
+    const std::string heading = calibration_error_text(std::string());
+    std::vector<CalibrationErrorShown> shown;
+    for (const std::unique_ptr<PopNotification> &notification : m_pop_notifications)
+    {
+        if (notification->get_type() != NotificationType::CalibrationError || notification->is_finished())
+            continue;
+        const std::string &text = notification->shown_text();
+        CalibrationErrorShown entry;
+        entry.text = text.compare(0, heading.size(), heading) == 0 ? text.substr(heading.size()) : text;
+        entry.link_text = notification->shown_hypertext();
+        entry.state = notification->get_state() == PopNotification::EState::Hidden ? "hidden" : "shown";
+        entry.close_drawn = notification->close_drawn();
+        entry.minimise_drawn = notification->minimise_drawn();
+        shown.push_back(std::move(entry));
+    }
+    return shown;
+}
+
+bool NotificationManager::click_calibration_error_link(size_t index)
+{
+    PopNotification *notification = calibration_error_at(index);
+    if (notification == nullptr)
+        return false;
+    notification->click_link();
+    return true;
+}
+
+bool NotificationManager::close_calibration_error_as_user(size_t index)
+{
+    PopNotification *notification = calibration_error_at(index);
+    if (notification == nullptr)
+        return false;
+    notification->user_close();
+    return true;
+}
+#endif
+
 void NotificationManager::set_all_slicing_errors_gray(bool g)
 {
     for (std::unique_ptr<PopNotification> &notification : m_pop_notifications)
@@ -3764,6 +3856,17 @@ size_t NotificationManager::get_notification_count() const
             ret++;
     }
     return ret;
+}
+
+bool NotificationManager::is_notification_shown(NotificationType type) const
+{
+    // A closed notification stays in the queue until the next frame is drawn
+    return std::any_of(m_pop_notifications.begin(), m_pop_notifications.end(),
+                       [type](const std::unique_ptr<PopNotification> &notification)
+                       {
+                           return notification->get_type() == type && !notification->is_finished() &&
+                                  notification->get_state() != PopNotification::EState::Hidden;
+                       });
 }
 
 } //namespace DSKY

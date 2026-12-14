@@ -127,6 +127,8 @@ const std::unordered_map<std::string, std::string> &orca_gcode_aliases()
         {"bed_temperature_initial_layer_single", "first_layer_bed_temperature"},
         {"bed_temperature_initial_layer",        "first_layer_bed_temperature"},
         {"overall_chamber_temperature",          "chamber_temperature"},
+        // The installed build plate's name; Orca's start G-code tests the plate with it
+        {"curr_bed_type",                        "bed_type"},
     };
     // clang-format on
     return aliases;

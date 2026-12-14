@@ -182,20 +182,9 @@ static constexpr int64_t DBG_FLUSH_INTERVAL_MS = 250;
 class DbgFlusher
 {
 public:
-    void start()
-    {
-        if (m_started.exchange(true))
-            return; // start once
-        m_thread = std::thread(
-            [this]
-            {
-                while (!m_stop.load(std::memory_order_relaxed))
-                {
-                    std::this_thread::sleep_for(std::chrono::milliseconds(DBG_FLUSH_INTERVAL_MS));
-                    std::fflush(stdout);
-                }
-            });
-    }
+    // Starts the flusher once. Defined in DebugOutput.cpp, which includes the thread starter's headers so that this
+    // header, included all over the engine, does not.
+    void start();
     ~DbgFlusher()
     {
         m_stop.store(true, std::memory_order_relaxed);

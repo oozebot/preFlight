@@ -29,6 +29,7 @@
 #include "SceneRaycaster.hpp"
 #include "GUI_Utils.hpp"
 #include "RenderDiagnostics.hpp"
+#include "ViewButton.hpp"
 
 #include <luminary/arrange/scene/ArrangeSettingsDb_AppCfg.hpp>
 #include "ArrangeSettingsDialogImgui.hpp"
@@ -187,6 +188,9 @@ class GLCanvas3D
 public:
     using ShaderGetterFn = std::function<GLShaderProgram *(const std::string &)>;
     using CurrentShaderGetterFn = std::function<GLShaderProgram *()>;
+    // The rectangle's corners in logical canvas pixels, and whether it removes from the selection (Alt) rather
+    // than selects (Shift).
+    using PreviewRectangleSelectFn = std::function<void(const Vec2d &, const Vec2d &, bool)>;
 
 private:
     class LayersEditing
@@ -581,6 +585,9 @@ private:
 
     std::unique_ptr<ITimer> m_render_timer;
 
+    // The button in a lower corner that picks a flat view
+    ViewButton m_view_button;
+
     Selection m_selection;
     const DynamicPrintConfig *m_config;
     Model *m_model;
@@ -610,6 +617,9 @@ private:
     CursorType m_cursor_type;
     GLSelectionRectangle m_rectangle_selection;
     std::vector<int> m_hover_volume_idxs;
+    // Where the last picking pass looked; reset when the scene is reloaded, since the hovered indices refer to the
+    // volumes of that pass
+    Vec2d m_picked_position{DBL_MAX, DBL_MAX};
 
     bool m_reload_delayed;
 
@@ -641,6 +651,8 @@ private:
 
     // Returns the right margin width (e.g., layers slider width in Preview mode)
     std::function<float()> m_right_margin_fn;
+    // Where the Preview's moves slider is drawn
+    std::function<std::optional<ViewButton::SliderRect>(const GLCanvas3D &)> m_moves_slider_rect_fn;
     // Width of the strip reserved on the sidebar's side: the Preview's legend or floating sidebar, or the slot
     // of Prepare's collapsed sidebar. The scene is framed beside it in both views.
     std::function<float()> m_strip_width_fn;
@@ -650,6 +662,8 @@ private:
     // The selection whose bounding box the Preview draws. The Preview keeps none of its own: the object list and
     // clicks on its shells select into the Prepare canvas's selection, and the Preview shows that one.
     std::function<Selection *()> m_shown_selection_fn;
+    // A Shift or Alt drag over the Preview's shells: the plater selects into the Prepare canvas's selection.
+    PreviewRectangleSelectFn m_preview_rectangle_select_fn;
 
 public:
     struct ContoursList
@@ -759,9 +773,14 @@ public:
 #endif
     CanvasRole canvas_role() const { return m_canvas_role; }
     void set_right_margin_fn(std::function<float()> fn) { m_right_margin_fn = std::move(fn); }
+    void set_moves_slider_rect_fn(std::function<std::optional<ViewButton::SliderRect>(const GLCanvas3D &)> fn)
+    {
+        m_moves_slider_rect_fn = std::move(fn);
+    }
     void set_strip_width_fn(std::function<float()> fn) { m_strip_width_fn = std::move(fn); }
     void set_strip_hidden_fn(std::function<bool()> fn) { m_strip_hidden_fn = std::move(fn); }
     void set_shown_selection_fn(std::function<Selection *()> fn) { m_shown_selection_fn = std::move(fn); }
+    void set_preview_rectangle_select_fn(PreviewRectangleSelectFn fn) { m_preview_rectangle_select_fn = std::move(fn); }
     // Canvas pixels of the strip on each side (one of them is zero); the scene is framed beside it and the
     // overlays anchored on that side keep clear of it.
     float get_left_inset() const;
@@ -771,6 +790,9 @@ public:
     // panel use these, overlays that keep the framing use the insets.
     float get_shown_left_panel() const { return is_strip_hidden() ? 0.0f : get_left_inset(); }
     float get_shown_right_panel() const { return is_strip_hidden() ? 0.0f : get_right_inset(); }
+    // A canvas position (pixels, origin top left) in the normalized device coordinates of the scene viewport,
+    // which the strip insets from the canvas; overlays drawn with an identity projection land on the scene.
+    Vec2d canvas_to_scene_ndc(const Vec2d &pos) const;
     void set_camera(Camera *camera)
     {
         m_camera = camera;
@@ -1278,6 +1300,9 @@ public:
     }
 
     void render();
+    // Presents a frame of the background alone. A hidden canvas keeps its last frame, and Windows shows that frame
+    // again when the canvas is shown, until the next one is presented.
+    void present_background_frame();
     // printable_only == false -> render also non printable volumes as grayed
     // parts_only == false -> render also sla support and pad
     void render_thumbnail(ThumbnailData &thumbnail_data, unsigned int w, unsigned int h,
@@ -1315,7 +1340,7 @@ public:
                             const std::vector<std::string> &str_color_print_colors,
                             std::shared_ptr<PreparedPreview> prepared = nullptr,
                             const std::string &unprepared_reason = std::string());
-    void set_shell_progress_height(double height) { m_gcode_viewer.set_shell_progress_height(height); }
+    void set_shell_progress(double progress) { m_gcode_viewer.set_shell_progress(progress); }
     void set_gcode_view_type(libvgcode::EViewType type) { return m_gcode_viewer.set_view_type(type); }
     libvgcode::EViewType get_gcode_view_type() const { return m_gcode_viewer.get_view_type(); }
     void enable_gcode_view_type_cache_load(bool enable) { m_gcode_viewer.enable_view_type_cache_load(enable); }
@@ -1527,10 +1552,19 @@ private:
     void _render_collapse_toolbar() const;
     void _render_view_toolbar() const;
     void _render_sidebar_toggle_imgui();
+    // Where the view button can go, from the panels, the legend, the layer height bar and the moves slider
+    ViewButton::Placement _view_button_placement() const;
+    // True when the view button keeps the mouse event from the gizmos and the scene
+    bool _view_button_on_mouse(const MouseInput &mouse, bool imgui_took);
     // Offset of the center of the canvas beside the shown panel from the canvas center, in canvas pixels.
     float _shown_panel_offset() const;
     // Canvas position inside the scene viewport, outside the strip reserved for the legend or the sidebar.
     bool _is_in_scene_viewport(const Vec2d &pos) const;
+    // Shift and Alt drags draw a selection rectangle: in Prepare over the picked volumes, in the editor's Preview
+    // over the shells.
+    bool _rectangle_selection_enabled() const;
+    // A left click over the Preview's scene, handed to the plater to resolve against the shells.
+    void _post_preview_left_click(const Point &pos, bool shift);
 #if ENABLE_SHOW_CAMERA_TARGET
     void _render_camera_target();
     void _render_camera_target_validation_box();

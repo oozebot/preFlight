@@ -47,6 +47,14 @@ using t_back_to_init = std::function<void(const std::string &)>;
 
 wxString double_to_string(double const value, const int max_precision = 4);
 
+// The text double_to_string shows for value (ten decimals below 0.0001, else max_precision, trailing
+// zeros dropped) with a decimal point in every language: the serialized form of what a field shows
+std::string shown_number_text(double const value, const int max_precision = 4);
+
+// The number a field showing value through double_to_string displays: value rounded as
+// shown_number_text rounds it. A typed number is stored as this, so the stored value is the one shown.
+double shown_number(double const value, const int max_precision = 4);
+
 class UndoValueUIManager
 {
     struct UndoValueUI
@@ -246,6 +254,8 @@ public:
     virtual void set_value(const boost::any &value, bool change_event) = 0;
     virtual void set_last_meaningful_value() {}
     virtual void set_na_value() {}
+    // The value set_last_meaningful_value() restores, as the field holds it (a text field holds its text)
+    const boost::any &last_meaningful_value() const { return m_last_meaningful_value; }
 
     /// Gets a boost::any representing this control.
     /// subclasses should overload with a specific version
@@ -512,6 +522,9 @@ public:
     bool m_is_dropped{false};
     bool m_suppress_scroll{false};
     int m_last_selected{wxNOT_FOUND};
+    // The text the last set_value() or set_selection() left in the field, cleared by a commit: a number
+    // field still showing it was not edited, and losing the focus commits nothing
+    wxString m_shown_text;
 
     void set_selection();
     void set_value(const std::string &value, bool change_event = false);

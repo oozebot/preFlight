@@ -1,0 +1,50 @@
+--- a/src/tbbmalloc_proxy/proxy.cpp
++++ b/src/tbbmalloc_proxy/proxy.cpp
+@@ -561,30 +561,10 @@
+     bool        doFuncReplacement; // do replacement in the DLL
+ };
+ 
++// Only ucrtbase.dll is replaced: an older runtime loaded in the process keeps its own allocator whole
+ Module modules_to_replace[] = {
+-    {"msvcr100d.dll", true},
+-    {"msvcr100.dll", true},
+-    {"msvcr110d.dll", true},
+-    {"msvcr110.dll", true},
+-    {"msvcr120d.dll", true},
+-    {"msvcr120.dll", true},
+     {"ucrtbase.dll", true},
+ //    "ucrtbased.dll" is not supported because of problems with _dbg functions
+-#if __TBB_OVERLOAD_OLD_MSVCR
+-    {"msvcr90d.dll", true},
+-    {"msvcr90.dll", true},
+-    {"msvcr80d.dll", true},
+-    {"msvcr80.dll", true},
+-    {"msvcr70d.dll", true},
+-    {"msvcr70.dll", true},
+-    {"msvcr71d.dll", true},
+-    {"msvcr71.dll", true},
+-#endif
+-#if __TBB_TODO
+-    // TODO: Try enabling replacement for non-versioned system binaries below
+-    {"msvcrtd.dll", true},
+-    {"msvcrt.dll", true},
+-#endif
+     };
+ 
+ /*
+@@ -845,15 +825,6 @@
+ void doMallocReplacement()
+ {
+     // Replace functions and keep backup of original code (separate for each runtime)
+-#if __TBB_OVERLOAD_OLD_MSVCR
+-    __TBB_ORIG_ALLOCATOR_REPLACEMENT_CALL(msvcr70)
+-    __TBB_ORIG_ALLOCATOR_REPLACEMENT_CALL(msvcr71)
+-    __TBB_ORIG_ALLOCATOR_REPLACEMENT_CALL(msvcr80)
+-    __TBB_ORIG_ALLOCATOR_REPLACEMENT_CALL(msvcr90)
+-#endif
+-    __TBB_ORIG_ALLOCATOR_REPLACEMENT_CALL(msvcr100)
+-    __TBB_ORIG_ALLOCATOR_REPLACEMENT_CALL(msvcr110)
+-    __TBB_ORIG_ALLOCATOR_REPLACEMENT_CALL(msvcr120)
+     __TBB_ORIG_ALLOCATOR_REPLACEMENT_CALL_RELEASE(ucrtbase)
+ 
+     // Replace functions without storing original code

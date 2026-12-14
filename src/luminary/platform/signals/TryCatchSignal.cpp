@@ -9,8 +9,12 @@
 
 #include <windows.h>
 
-static int signal_seh_filter(int sigcnt, const Luminary::SignalT *sigs, unsigned long seh_code)
+// A fault this guard handles is still written as a crash report.
+#include "luminary/platform/crash/CrashReport.hpp"
+
+static int signal_seh_filter(int sigcnt, const Luminary::SignalT *sigs, EXCEPTION_POINTERS *info)
 {
+    const unsigned long seh_code = info->ExceptionRecord->ExceptionCode;
     int ret = EXCEPTION_CONTINUE_SEARCH;
 
     for (int s = 0; s < sigcnt && ret != EXCEPTION_EXECUTE_HANDLER; ++s)
@@ -33,6 +37,11 @@ static int signal_seh_filter(int sigcnt, const Luminary::SignalT *sigs, unsigned
             ret = EXCEPTION_CONTINUE_SEARCH;
         }
 
+    // A handled fault leaves a report flagged as handled by this guard; the guard still recovers, so
+    // the filter's own verdict is kept whatever the report returns.
+    if (ret == EXCEPTION_EXECUTE_HANDLER)
+        Luminary::crash::guard_filter(info);
+
     return ret;
 }
 
@@ -43,8 +52,11 @@ void Luminary::detail::try_catch_signal_seh(int sigcnt, const SignalT *sigs, std
     {
         fn();
     }
-    __except (signal_seh_filter(sigcnt, sigs, GetExceptionCode()))
+    __except (signal_seh_filter(sigcnt, sigs, GetExceptionInformation()))
     {
+        // The guard has recovered: its report goes into the crash folder as a flagged file, and the pending
+        // file reads as a bare session marker again
+        Luminary::crash::flush_guard_report();
         cfn();
     }
 }

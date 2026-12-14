@@ -57,6 +57,8 @@
 #include "luminary/core/Prelude.hpp"
 #include "luminary/toolpath/ordering/ShortestPath.hpp"
 #include "luminary/core/diagnostics/PerfTiming.hpp"
+#include "luminary/core/diagnostics/DebugCounters.hpp"
+#include "luminary/fill/orchestration/FillIslandMatch.hpp"
 
 namespace Luminary
 {
@@ -106,6 +108,10 @@ struct SurfaceFillParams
     // 1000mm is roughly the maximum length line that fits into a 32bit coord_t.
     float anchor_length = 1000.f;
     float anchor_length_max = 1000.f;
+
+    // The region's Flow ratio in percent. The export prints a merged fill at the ratio of the region
+    // that stores it, so regions whose ratios differ keep their fills apart.
+    double flow_ratio = 100.;
 
     // width, height of extrusion, nozzle diameter, is bridge
     // For the output, for fill generator.
@@ -160,6 +166,7 @@ struct SurfaceFillParams
         RETURN_COMPARE_NON_EQUAL(flow.height());
         RETURN_COMPARE_NON_EQUAL(flow.nozzle_diameter());
         RETURN_COMPARE_NON_EQUAL_TYPED(unsigned, bridge);
+        RETURN_COMPARE_NON_EQUAL(flow_ratio);
         return this->extrusion_role.lower(rhs.extrusion_role);
     }
 
@@ -171,7 +178,8 @@ struct SurfaceFillParams
                this->density == rhs.density &&
                //				this->dont_adjust   	== rhs.dont_adjust 		&&
                this->anchor_length == rhs.anchor_length && this->anchor_length_max == rhs.anchor_length_max &&
-               this->flow == rhs.flow && this->extrusion_role == rhs.extrusion_role;
+               this->flow_ratio == rhs.flow_ratio && this->flow == rhs.flow &&
+               this->extrusion_role == rhs.extrusion_role;
     }
 };
 
@@ -426,6 +434,7 @@ std::vector<SurfaceFill> group_fills(const Layer &layer)
                                                            : (surface.is_solid() ? frSolidInfill : frInfill);
                 bool is_bridge = layer.id() > 0 && surface.is_bridge();
                 params.extruder = layerm.region().extruder(extrusion_role);
+                params.flow_ratio = region_config.print_flow_ratio.value;
                 params.pattern = region_config.fill_pattern.value;
                 params.density = float(region_config.fill_density);
 
@@ -549,7 +558,8 @@ std::vector<SurfaceFill> group_fills(const Layer &layer)
                 {
                     if (is_bridge)
                     {
-                        float bridge_diameter = params.flow.width(); // For bridges, width == height == diameter
+                        // The bridging flow's width. Its bead is flat, so the width is not its height.
+                        float bridge_diameter = params.flow.width();
 
                         // Line-to-line spacing (bridge_infill_overlap setting)
                         float line_overlap_percent;
@@ -880,7 +890,7 @@ std::vector<SurfaceFill> group_fills(const Layer &layer)
         {
             // Grow SOB slightly to detect touching/near-touching InternalSolid.
             // 0.1mm bridges classification micro-gaps without reaching distant pieces.
-            Polygons sob_grown = offset(to_polygons(sob_fill->expolygons), scale_(0.1));
+            Polygons sob_grown = offset(to_polygons(sob_fill->expolygons), float(scale_(0.1)));
 
             bool merged = false;
             for (SurfaceFill &sf : surface_fills)
@@ -1205,14 +1215,12 @@ std::vector<SurfaceFill> group_fills(const Layer &layer)
         for (auto &[primary_idx, group] : angle_groups)
         {
             SurfaceFill &primary = surface_fills[primary_idx];
-            bool merged = false;
             for (size_t gi : group)
             {
                 if (gi == primary_idx)
                     continue;
                 append(primary.expolygons, std::move(surface_fills[gi].expolygons));
                 surface_fills[gi].expolygons.clear();
-                merged = true;
             }
 
             // Grow/union/shrink to bridge micro-gaps between fragments
@@ -1347,6 +1355,7 @@ std::vector<SurfaceFill> group_fills(const Layer &layer)
             {
                 // Produce another solid fill.
                 params.extruder = layerm.region().extruder(frSolidInfill);
+                params.flow_ratio = layerm.region().config().print_flow_ratio.value;
                 params.pattern = layerm.region().config().solid_fill_pattern.value;
                 params.density = 100.f;
                 params.extrusion_role = ExtrusionRole::InternalInfill;
@@ -1705,6 +1714,63 @@ void Layer::clear_ironing()
         }
 }
 
+IslandFillAssignment assign_fill_to_island(size_t fill_region_id, uint32_t island_fill_region_id,
+                                           bool island_fill_composite)
+{
+    // A fill created without a region is taken by no island.
+    if (fill_region_id == size_t(-1))
+        return {IslandFillMatch::Skip, 0};
+    // A composite island takes every fill by geometry, stored under the fill's region.
+    if (island_fill_composite)
+        return {IslandFillMatch::Own, uint32_t(fill_region_id)};
+    if (fill_region_id == island_fill_region_id)
+        return {IslandFillMatch::Own, island_fill_region_id};
+    // A fill filed under another region.
+    return {IslandFillMatch::Rematch, island_fill_region_id};
+}
+
+ExPolygons expolygons_meeting_box(const ExPolygons &expolygons, const BoundingBoxes &boxes, const BoundingBox &box)
+{
+    ExPolygons out;
+    const size_t n = std::min(expolygons.size(), boxes.size());
+    for (size_t i = 0; i < n; ++i)
+        if (boxes[i].overlap(box))
+            out.push_back(expolygons[i]);
+    return out;
+}
+
+ExPolygons rematch_geometry(const ExPolygons &fill, const ExPolygon &island_slice, const ExPolygons &island_fill_area,
+                            double &slice_area)
+{
+    slice_area = 0.;
+    ExPolygons in_slice = intersection_ex(fill, ExPolygons{island_slice});
+    for (const ExPolygon &ep : in_slice)
+        slice_area += std::abs(ep.area());
+    if (in_slice.empty())
+        return {};
+    // Only the part already inside this island is clipped to its fill area, so the cost follows the island.
+    return intersection_ex(in_slice, island_fill_area);
+}
+
+// Appends the body of every path under entity, each path by its own width, with the body's box.
+static void append_wall_bodies(const ExtrusionEntity &entity, std::vector<std::pair<BoundingBox, Polygons>> &out)
+{
+    if (const auto *collection = dynamic_cast<const ExtrusionEntityCollection *>(&entity))
+    {
+        for (const ExtrusionEntity *child : collection->entities)
+            if (child != nullptr)
+                append_wall_bodies(*child, out);
+        return;
+    }
+    Polygons body;
+    entity.polygons_covered_by_width(body, 0.f);
+    if (!body.empty())
+    {
+        const BoundingBox box = get_extents(body);
+        out.emplace_back(box, std::move(body));
+    }
+}
+
 void Layer::make_fills(FillAdaptive::Octree *adaptive_fill_octree, FillAdaptive::Octree *support_fill_octree,
                        FillLightning::Generator *lightning_generator)
 {
@@ -1743,6 +1809,57 @@ void Layer::make_fills(FillAdaptive::Octree *adaptive_fill_octree, FillAdaptive:
     // Each island's infill is generated and filled completely before moving to the next island,
     // eliminating chaotic back-and-forth travel caused by global generation + spatial division.
 
+    // A fill created without a region is taken by no island: count it and say where it was.
+    for (size_t fill_idx = 0; fill_idx < surface_fills.size(); ++fill_idx)
+    {
+        const SurfaceFill &surface_fill = surface_fills[fill_idx];
+        if (surface_fill.region_id != size_t(-1) || surface_fill.expolygons.empty())
+            continue;
+        DBG_COUNT("FILL_NO_REGION_DROPPED");
+        if (Luminary::debug_enabled(Luminary::DBG_FILL))
+        {
+            double dropped_area = 0.;
+            for (const ExPolygon &ep : surface_fill.expolygons)
+                dropped_area += std::abs(ep.area());
+            dbg_log(Luminary::DBG_FILL, this->print_z, "FILL",
+                    "FILL_NO_REGION_DROPPED layer=%zu fill=%zu ep=%zu area=%.4f", this->id(), fill_idx,
+                    surface_fill.expolygons.size(), dropped_area * 1e-12);
+        }
+    }
+
+    // Boxes of each fill's expolygons, built on the first island that takes the fill from another region.
+    // The fills' expolygons are not modified below, so the boxes hold for the whole layer.
+    std::vector<BoundingBoxes> fill_boxes(surface_fills.size());
+    // One counting site for a rematched fill that stores nothing, whichever way it ends.
+    const auto count_rematch_empty = []()
+    {
+        DBG_COUNT("FILL_ISLAND_REMATCH_EMPTY");
+    };
+
+    // The bodies of the layer's walls, the perimeters and thin fills of every region, each path by its own width. They
+    // are built on the first bridge surface that measures its reach into its walls, and the function hands a bridge's
+    // filler those that touch a box.
+    std::vector<std::pair<BoundingBox, Polygons>> wall_bodies;
+    bool wall_bodies_built = false;
+    const std::function<Polygons(const BoundingBox &)> walls_near =
+        [this, &wall_bodies, &wall_bodies_built](const BoundingBox &box)
+    {
+        if (!wall_bodies_built)
+        {
+            for (const LayerRegion *region : m_regions)
+            {
+                append_wall_bodies(region->perimeters(), wall_bodies);
+                append_wall_bodies(region->thin_fills(), wall_bodies);
+            }
+            wall_bodies_built = true;
+        }
+        Polygons touching;
+        for (const auto &[body_box, body] : wall_bodies)
+            if (body_box.overlap(box))
+                append(touching, body);
+        return touching;
+    };
+
     for (LayerSlice &lslice : this->lslices_ex)
     {
         for (LayerIsland &island : lslice.islands)
@@ -1753,26 +1870,107 @@ void Layer::make_fills(FillAdaptive::Octree *adaptive_fill_octree, FillAdaptive:
             const uint32_t perim_region_id = island.perimeters.region();
             LayerRegion *perim_layerm = this->get_region(perim_region_id);
 
-            // Process each surface type for THIS island
-            for (SurfaceFill &surface_fill : surface_fills)
-            {
-                // Match the fill to this island by its fill-owning region, or by geometry alone
-                // when the island's fill is composite (split across regions). Keying on the
-                // perimeter region instead would drop the lower-density part's infill wherever it
-                // shares layers with a merged, higher-density part.
-                if (!island.fill_expolygons_composite() && surface_fill.region_id != island.fill_region_id)
-                    continue;
+            // Box and fill area of this island, built on its first fill taken from another region.
+            BoundingBox island_box;
+            ExPolygons island_fill_area;
+            bool island_rematch_ready = false;
 
-                // The fill is generated, stored, and attributed to its own region.
-                const uint32_t region_id = surface_fill.region_id;
+            // Process each surface type for THIS island
+            for (size_t fill_idx = 0; fill_idx < surface_fills.size(); ++fill_idx)
+            {
+                SurfaceFill &surface_fill = surface_fills[fill_idx];
+
+                // A composite island (fill split across regions) takes every fill by geometry, under the
+                // fill's region. Any other island takes a fill of its own fill region whole within its
+                // slice, and a fill filed under another region within its slice and its own fill area,
+                // generated and stored under the island's fill region. A fill without a region is taken
+                // by no island.
+                const IslandFillAssignment assignment = assign_fill_to_island(surface_fill.region_id,
+                                                                              island.fill_region_id,
+                                                                              island.fill_expolygons_composite());
+                if (assignment.match == IslandFillMatch::Skip)
+                    continue;
+                const bool rematched = assignment.match == IslandFillMatch::Rematch;
+                const uint32_t region_id = assignment.region_id;
                 LayerRegion *layerm = this->get_region(region_id);
 
                 // Intersect surface fill with island boundary
                 auto ti0 = std::chrono::steady_clock::now();
-                ExPolygons island_expolygons = intersection_ex(surface_fill.expolygons, ExPolygons{island.boundary});
+                ExPolygons island_expolygons;
+                double rematch_slice_area = 0.;
+                if (!rematched)
+                    island_expolygons = intersection_ex(surface_fill.expolygons, ExPolygons{island.boundary});
+                else
+                {
+                    BoundingBoxes &boxes = fill_boxes[fill_idx];
+                    if (boxes.empty() && !surface_fill.expolygons.empty())
+                    {
+                        boxes.reserve(surface_fill.expolygons.size());
+                        for (const ExPolygon &ep : surface_fill.expolygons)
+                            boxes.push_back(get_extents(ep));
+                    }
+                    if (!island_rematch_ready)
+                    {
+                        island_box = get_extents(island.boundary);
+                        // A non-composite island's fill area is the range of its fill region's fill expolygons.
+                        if (island.fill_region_id < m_regions.size())
+                        {
+                            const ExPolygons &region_fill = m_regions[island.fill_region_id]->fill_expolygons();
+                            island_fill_area.reserve(island.fill_expolygons.size());
+                            for (uint32_t idx : island.fill_expolygons)
+                                if (idx < region_fill.size())
+                                    island_fill_area.push_back(region_fill[idx]);
+                        }
+                        island_rematch_ready = true;
+                    }
+                    const ExPolygons near_island = expolygons_meeting_box(surface_fill.expolygons, boxes, island_box);
+                    if (!near_island.empty())
+                        island_expolygons = rematch_geometry(near_island, island.boundary, island_fill_area,
+                                                             rematch_slice_area);
+                }
                 {
                     extern Luminary::PerfAccumTimer g_mf_intersection;
                     g_mf_intersection.add(ti0, std::chrono::steady_clock::now());
+                }
+
+                // Extruder the storing region gives this fill's role, for a rematched fill.
+                int rematch_island_extruder = 0;
+                if (rematched)
+                {
+                    // Nothing of the fill lies in this island's slice.
+                    if (rematch_slice_area <= 0.)
+                        continue;
+                    double rematch_area = 0.;
+                    for (const ExPolygon &ep : island_expolygons)
+                        rematch_area += std::abs(ep.area());
+                    const double slice_area_mm2 = rematch_slice_area * 1e-12;
+                    const double area_mm2 = rematch_area * 1e-12;
+                    const PrintRegionConfig &island_config = layerm->region().config();
+                    rematch_island_extruder = surface_fill.params.extrusion_role.is_solid_infill()
+                                                  ? island_config.solid_infill_extruder.value
+                                                  : island_config.infill_extruder.value;
+                    if (slice_area_mm2 - area_mm2 > 0.05)
+                        DBG_COUNT("FILL_ISLAND_REMATCH_TRIMMED");
+                    if (Luminary::debug_enabled(Luminary::DBG_FILL))
+                    {
+                        // The box of what goes to the filler, or of the island's slice when nothing does.
+                        const BoundingBox rbb = island_expolygons.empty() ? island_box : get_extents(island_expolygons);
+                        dbg_log(Luminary::DBG_FILL, this->print_z, "FILL",
+                                "FILL_ISLAND_REMATCH layer=%zu type=%s fill=%zu fill_region=%zu island_region=%u "
+                                "fill_extruder=%u island_extruder=%d ep=%zu slice_area=%.4f area=%.4f trimmed=%.4f "
+                                "bbox=(%.2f,%.2f)-(%.2f,%.2f)",
+                                this->id(), dbg_stype(surface_fill.surface.surface_type), fill_idx,
+                                surface_fill.region_id, unsigned(region_id), surface_fill.params.extruder,
+                                rematch_island_extruder, island_expolygons.size(), slice_area_mm2, area_mm2,
+                                slice_area_mm2 - area_mm2, unscaled<double>(rbb.min.x()), unscaled<double>(rbb.min.y()),
+                                unscaled<double>(rbb.max.x()), unscaled<double>(rbb.max.y()));
+                    }
+                    // All of it lay on the island's walls.
+                    if (island_expolygons.empty())
+                    {
+                        count_rematch_empty();
+                        continue;
+                    }
                 }
 
                 if (island_expolygons.empty())
@@ -1833,7 +2031,7 @@ void Layer::make_fills(FillAdaptive::Octree *adaptive_fill_octree, FillAdaptive:
                 f->z = this->print_z;
                 f->angle = surface_fill.params.angle;
                 f->overlap = surface_fill.params.overlap;
-                f->perimeter_width = m_regions[surface_fill.region_id]->flow(frPerimeter).width();
+                f->perimeter_width = layerm->flow(frPerimeter).width();
                 f->adapt_fill_octree = (surface_fill.params.pattern == ipSupportCubic) ? support_fill_octree
                                                                                        : adaptive_fill_octree;
                 f->print_config = &this->object()->print()->config();
@@ -1954,6 +2152,16 @@ void Layer::make_fills(FillAdaptive::Octree *adaptive_fill_octree, FillAdaptive:
                         // For bridges: use original flow width so boundary offset is independent of line spacing
                         f->bounding_width = surface_fill.params.bridge ? surface_fill.params.flow.width()
                                                                        : surface_fill.params.spacing;
+                        // Only a surface filled as Bridge infill gets the strand width and the walls, not a
+                        // pattern that merely uses the bridging flow. The fit's results are reset before every
+                        // call, because the filler can return before it writes them.
+                        const bool is_bridge_infill = surface_fill.params.extrusion_role == ExtrusionRole::BridgeInfill;
+                        f->bridge_strand_width = is_bridge_infill ? surface_fill.params.flow.width() : 0.;
+                        f->bridge_walls_near = is_bridge_infill ? walls_near
+                                                                : std::function<Polygons(const BoundingBox &)>();
+                        f->bridge_fitted_width = 0.;
+                        f->bridge_flow_factor = 1.;
+                        f->bridge_fit_short = false;
                         params.start_near = have_last_pos ? last_fill_pos : expoly.contour.centroid();
 
                         // Override fill direction for counterbore bridges to match corridor angle.
@@ -1997,12 +2205,19 @@ void Layer::make_fills(FillAdaptive::Octree *adaptive_fill_octree, FillAdaptive:
                         }
 
                         // Bridge gap fill: detect uncovered regions between bridge lines
-                        // and the fill boundary, generate variable-width beads to fill them
+                        // and the fill boundary, generate variable-width beads to fill them.
+                        // A bridge whose fitted strands stop short of its edges on purpose gets none.
                         ThickPolylines bridge_gap_fills;
-                        if (surface_fill.params.bridge && !polylines.empty())
+                        if (surface_fill.params.bridge && !polylines.empty() && !f->bridge_fit_short)
                         {
                             const float bridge_width = surface_fill.params.flow.width();
-                            const float half_width_scaled = float(scale_(bridge_width / 2.0));
+                            // A bridge that kept its fit is covered by its fitted width, or by its fitted pitch
+                            // where that is wider, so no bead is laid between strands spaced apart. The pass's
+                            // own limits stay on the bridging flow's width.
+                            const double cover_width = f->bridge_fitted_width > 0.
+                                                           ? std::max(f->bridge_fitted_width, f->spacing)
+                                                           : double(bridge_width);
+                            const float half_width_scaled = float(scale_(cover_width / 2.0));
                             const float nozzle_dia = surface_fill.params.flow.nozzle_diameter();
                             const double min_w = double(nozzle_dia) / 3.0;
                             const double max_w = double(bridge_width);
@@ -2070,6 +2285,13 @@ void Layer::make_fills(FillAdaptive::Octree *adaptive_fill_octree, FillAdaptive:
                             double flow_width = surface_fill.params.flow.width();
                             if (using_internal_flow || surface_fill.params.bridge)
                             {
+                                // A bridge that kept its fit is drawn at the fitted width, and its flow is scaled
+                                // by the fit's factor, which is 1 unless the strands are widened with their flow.
+                                if (f->bridge_fitted_width > 0.)
+                                {
+                                    flow_width = f->bridge_fitted_width;
+                                    flow_mm3_per_mm *= f->bridge_flow_factor;
+                                }
                             }
                             else
                             {
@@ -2127,6 +2349,10 @@ void Layer::make_fills(FillAdaptive::Octree *adaptive_fill_octree, FillAdaptive:
                                         nominal > 0. && !surface_fill.params.extrusion_role.is_bridge() &&
                                         !surface_fill.params.extrusion_role.has(ExtrusionRoleModifier::Interlocking))
                                         fill_attrs.flow_ratio = float(std::max(1., flow_mm3_per_mm / nominal));
+                                    // A bridge strand widened with its flow carries the fit's factor, so export
+                                    // holds its volumetric rate as it does for every other widened bead.
+                                    if (f->bridge_fitted_width > 0. && f->bridge_flow_factor > 1.)
+                                        fill_attrs.flow_ratio = float(f->bridge_flow_factor);
                                     fill_attrs.region_area_mm2 = ep_area_mm2;
                                     fill_attrs.fill_pattern = fill_pattern_id;
                                     extrusion_entities_append_paths(eec->entities, std::move(polylines), fill_attrs,
@@ -2155,6 +2381,8 @@ void Layer::make_fills(FillAdaptive::Octree *adaptive_fill_octree, FillAdaptive:
                                         p.attributes().fill_pattern = fill_pattern_id;
                                     }
                                     eec->entities.emplace_back(new ExtrusionMultiPath(std::move(multi_path)));
+                                    // Counts each bead the gap pass lays.
+                                    DBG_COUNT("BRIDGE_GAP_BEAD");
                                 }
                             }
                         }
@@ -2191,6 +2419,13 @@ void Layer::make_fills(FillAdaptive::Octree *adaptive_fill_octree, FillAdaptive:
                         // For bridges: use original flow width so boundary offset is independent of line spacing
                         f->bounding_width = surface_fill.params.bridge ? surface_fill.params.flow.width()
                                                                        : surface_fill.params.spacing;
+                        // Bridge infill is monotonic and is filled on the path above, which draws a fitted bridge's
+                        // strands. This path does not, so its filler is given no strand width and fits nothing.
+                        f->bridge_strand_width = 0.;
+                        f->bridge_walls_near = std::function<Polygons(const BoundingBox &)>();
+                        f->bridge_fitted_width = 0.;
+                        f->bridge_flow_factor = 1.;
+                        f->bridge_fit_short = false;
                         params.start_near = have_last_pos ? last_fill_pos : expoly.contour.centroid();
 
                         surface_fill.surface.expolygon = std::move(expoly);
@@ -2250,7 +2485,7 @@ void Layer::make_fills(FillAdaptive::Octree *adaptive_fill_octree, FillAdaptive:
                         if (Luminary::debug_enabled(Luminary::DBG_FILL))
                         {
                             size_t degen = 0;
-                            double degen_len = 0, good_len = 0;
+                            double good_len = 0;
                             for (size_t i = 0; i < chained.size(); ++i)
                                 if (chained[i].size() < 2)
                                     ++degen;
@@ -2288,6 +2523,13 @@ void Layer::make_fills(FillAdaptive::Octree *adaptive_fill_octree, FillAdaptive:
                     dbg_log(Luminary::DBG_FILL, this->print_z, "FILL", "FILL_OK type=%-18s entities=%zu",
                             dbg_stype(surface_fill.surface.surface_type), eec->entities.size());
                     layerm->m_fills.entities.push_back(eec);
+                    if (rematched)
+                    {
+                        DBG_COUNT("FILL_ISLAND_REMATCH");
+                        // Planned for another extruder: printed with the island's tool and the fill's flow.
+                        if (int(surface_fill.params.extruder) != rematch_island_extruder)
+                            DBG_COUNT("FILL_ISLAND_REMATCH_OTHER_EXTRUDER");
+                    }
                 }
                 else
                 {
@@ -2295,6 +2537,8 @@ void Layer::make_fills(FillAdaptive::Octree *adaptive_fill_octree, FillAdaptive:
                             "FILL_EMPTY type=%-18s (no extrusions generated)",
                             dbg_stype(surface_fill.surface.surface_type));
                     delete eec;
+                    if (rematched)
+                        count_rematch_empty();
                 }
 
                 uint32_t fill_end = uint32_t(layerm->m_fills.entities.size());
@@ -2528,6 +2772,8 @@ void Layer::make_ironing()
         double height;
         double speed;
         double angle;
+        // The region's Flow ratio in percent, so regions whose ratios differ are ironed apart
+        double flow_ratio = 100.;
 
         bool operator<(const IroningParams &rhs) const
         {
@@ -2555,6 +2801,10 @@ void Layer::make_ironing()
                 return true;
             if (this->angle > rhs.angle)
                 return false;
+            if (this->flow_ratio < rhs.flow_ratio)
+                return true;
+            if (this->flow_ratio > rhs.flow_ratio)
+                return false;
             return false;
         }
 
@@ -2562,7 +2812,7 @@ void Layer::make_ironing()
         {
             return this->extruder == rhs.extruder && this->just_infill == rhs.just_infill &&
                    this->line_spacing == rhs.line_spacing && this->height == rhs.height && this->speed == rhs.speed &&
-                   this->angle == rhs.angle;
+                   this->angle == rhs.angle && this->flow_ratio == rhs.flow_ratio;
         }
 
         LayerRegion *layerm;
@@ -2615,6 +2865,7 @@ void Layer::make_ironing()
                 ironing_params.height = default_layer_height * 0.01 * config.ironing_flowrate;
                 ironing_params.speed = config.ironing_speed;
                 ironing_params.angle = config.fill_angle * M_PI / 180.;
+                ironing_params.flow_ratio = config.print_flow_ratio.value;
                 ironing_params.layerm = layerm;
                 ironing_params.region_id = region_id;
                 by_extruder.emplace_back(ironing_params);

@@ -9,15 +9,26 @@
 #include "luminary/presets/preset/Preset.hpp"
 #include "luminary/presets/app_config/AppConfig.hpp"
 #include "luminary/core/enum_bitmask.hpp"
+#include "luminary/config/bed_types/BedTypes.hpp"
 
 #include <memory>
+#include <optional>
 #include <set>
 #include <unordered_map>
+#include <utility>
 #include <array>
 #include <boost/filesystem/path.hpp>
 
 namespace Luminary
 {
+
+// How the filament the filament collection edits relates to an extruder's slot
+enum class EditedFilamentAt
+{
+    NoSuchExtruder, // a negative number, or no slot of that number
+    SameFilament,   // the slot names the edited filament
+    OtherFilament   // the slot names another filament
+};
 
 // Bundle of Print + Filament + Printer presets.
 class PresetBundle
@@ -60,6 +71,10 @@ public:
     std::vector<ExtruderFilaments> extruders_filaments;
     void cache_extruder_filaments_names();
     void reset_extruder_filaments();
+    // A filament preset got a new name: every extruder slot whose cached name is the old one, and every parked
+    // slot naming it, names the new one. Called between cache_extruder_filaments_names() and
+    // reset_extruder_filaments(). Returns the number of slots changed.
+    size_t rename_cached_extruder_filament(const std::string &old_name, const std::string &new_name);
 
     // Returns a vector of values of a given config option for all currently used filaments.
     // Modified value is returned for modified preset.
@@ -108,6 +123,11 @@ public:
     ObsoletePresets obsolete_presets;
 
     std::set<std::string> tmp_installed_presets;
+
+    // What the last project, config file or G-code that was laid over a printer did to that printer's installed build
+    // plate. Empty when the plate is the one the printer showed before, and for a printer the file brought or made
+    // visible. Every load empties it as it starts and the call empties it, so a load is told once, under its own file.
+    std::optional<BedTypeInstalledByFile> take_bed_type_installed_by_file();
 
     bool has_defauls_only() const
     {
@@ -180,6 +200,23 @@ public:
     // update size and content of filament_presets.
     void update_multi_material_filament_presets();
 
+    EditedFilamentAt edited_filament_at(int extruder) const;
+
+    // Keeps the edited filament on an extruder that exists. extruder is the extruder whose filament the
+    // collection edits, zero based. While its slot exists, or it is negative (not known), nothing changes
+    // and it is returned. Otherwise the lowest slot that names the edited filament is returned, nothing
+    // else changes and unsaved edits stay. When no slot names it, 0 is returned: the collection selects
+    // slot 0's filament and the unsaved edits of the filament whose extruder is gone are dropped. With no
+    // slot at all nothing changes and -1 is returned.
+    int realign_edited_filament(int extruder);
+
+    // Whether cutting the filament slots to slot_count would drop unsaved filament edits. extruder is the
+    // extruder whose filament the collection edits, zero based. True only when the cut removes slots, the
+    // extruder is not negative and is at or above slot_count, the edited filament has unsaved edits and no
+    // slot below slot_count names it: the state in which realign_edited_filament, after the cut, selects
+    // slot 0's filament. Changes nothing.
+    bool cut_drops_filament_edits(int extruder, size_t slot_count) const;
+
     // Update the is_compatible flag of all print and filament presets depending on whether they are marked
     // as compatible with the currently selected printer (and print in case of filament presets).
     // Also updates the is_visible flag of each preset.
@@ -202,10 +239,19 @@ public:
     const std::string &get_preset_name_by_alias_invisible(const Preset::Type &preset_type,
                                                           const std::string &alias) const;
 
-    // Save current preset of a provided type under a new name. If the name is different from the old one,
-    // Unselected option would be reverted to the beginning values
+    // Reverts the options left out of a save to the saved preset's values, in the edited preset of the type. A
+    // key is a comparison key (PresetCollection::dirty_options): an option, or "name#i" for one element.
+    // "extruders_count" is the unsaved-changes dialog's row for a printer's extruder count and not a config key:
+    // it restores the saved count, with the saved values of the extruders that come back. A key naming no
+    // defined option is skipped. Returns whether the extruder count was restored; the caller then brings the
+    // filament slots to the count (update_multi_material_filament_presets).
+    bool revert_unselected_options(Preset::Type type, std::vector<std::string> unselected_options);
+
+    // Saves the current preset of the type under new_name, with the unselected options reverted first.
+    // filament_extruder is the extruder whose filament the filament collection is editing, zero based: the saved
+    // filament goes on that extruder's slot when the slot held the edited filament, and on no slot otherwise.
     void save_changes_for_preset(const std::string &new_name, Preset::Type type,
-                                 const std::vector<std::string> &unselected_options);
+                                 const std::vector<std::string> &unselected_options, size_t filament_extruder);
     // Transfer options form preset_from_name preset to preset_to_name preset and save preset_to_name preset as new new_name preset
     // Return false, if new preset wasn't saved
     bool transfer_and_save(Preset::Type type, const std::string &preset_from_name, const std::string &preset_to_name,
@@ -223,6 +269,9 @@ private:
     // printer with more nozzles restores the project's assignment. Cleared when a project or a
     // config bundle establishes a new assignment.
     std::vector<std::string> m_parked_extruder_filaments;
+    // What the last load did to a printer's installed build plate, for take_bed_type_installed_by_file. Not copied
+    // with the bundle: it belongs to the load that made it.
+    std::optional<BedTypeInstalledByFile> m_bed_type_installed_by_file;
 
     std::pair<PresetsConfigSubstitutions, std::string> load_system_presets(
         ForwardCompatibilitySubstitutionRule compatibility_rule, const std::set<std::string> &installed_models = {});

@@ -19,6 +19,7 @@
 #include "luminary/core/diagnostics/DebugCounters.hpp"
 
 #include "FuzzySkin.hpp"
+#include "FuzzySkinValues.hpp"
 #include "ExtrusionLineSplits.hpp"
 
 #include <thread>
@@ -89,6 +90,14 @@ FuzzySkinConfig make_fuzzy_config(const PrintRegionConfig &config)
         cfg.visibility_detection_interval = 8.0;
         break;
     }
+    // A region with fuzzy skin on whose point distance or thickness is below the minimum prints its
+    // walls without fuzzy skin
+    if (cfg.type != FuzzySkinType::None &&
+        !fuzzy_skin_values_reach_minimum(config.fuzzy_skin_point_dist.value, config.fuzzy_skin_thickness.value))
+    {
+        DBG_COUNT("FUZZY_SKIN_VALUES_UNUSABLE");
+        cfg.type = FuzzySkinType::None;
+    }
     // max_perimeter_idx is set separately when processing painted segments,
     // NOT here in make_fuzzy_config. This ensures global fuzzy skin uses the
     // fuzzy_skin type setting (External/All/AllWalls) and is not affected by
@@ -121,11 +130,27 @@ void set_painted_perimeter_limit(FuzzySkinConfig &cfg, const PrintRegionConfig &
     }
 }
 
+bool fuzzy_skin_step_is_taken(const double scaled_point_distance)
+{
+    return scaled_point_distance >= scaled<double>(fuzzy_skin_min_point_dist);
+}
+
+// True, with a count, when a step function must return its line unchanged
+static bool step_refused(const double scaled_point_distance)
+{
+    if (fuzzy_skin_step_is_taken(scaled_point_distance))
+        return false;
+    DBG_COUNT("FUZZY_SKIN_STEP_REFUSED");
+    return true;
+}
+
 // Legacy fuzzy_polyline implementation (random noise only)
 void fuzzy_polyline(Points &poly, const bool closed, const double fuzzy_skin_thickness,
                     const double fuzzy_skin_point_distance)
 {
     if (poly.size() < 2)
+        return;
+    if (step_refused(fuzzy_skin_point_distance))
         return;
 
     const double min_dist_between_points =
@@ -176,112 +201,6 @@ void fuzzy_polyline(Points &poly, const bool closed, const double fuzzy_skin_thi
     {
         poly = std::move(out);
     }
-}
-
-// Shape-following fuzzy_polyline implementation
-// This algorithm preserves corner vertices for better accuracy at larger point distances
-static void fuzzy_polyline_shape_following(Points &points, const bool closed, const double fuzzy_skin_thickness,
-                                           const double fuzzy_skin_point_dist)
-{
-    if (points.size() < 2)
-        return;
-
-    Points out;
-
-    const double line_unit_length = 2. / 3. * fuzzy_skin_point_dist;
-    const double point_min_delta = 2e-1 * line_unit_length;
-    const int n_point = static_cast<int>(points.size());
-    int n_seg = n_point;
-
-    // Reduce segments by 1 for open lines or pre-closed loops
-    if (!closed || (closed && (points[0] == points[n_seg - 1])))
-        --n_seg;
-
-    double total_length = 0;
-    for (int i = 0; i < n_seg; ++i)
-    {
-        total_length += (points[(i + 1) % n_point] - points[i]).cast<double>().norm();
-    }
-
-    out.reserve(n_seg + static_cast<size_t>(std::ceil(total_length / line_unit_length)));
-
-    // Fuzzification loop variable initialization
-    Vec2d seg_dir;
-    Vec2d seg_perp = closed ? perp((points[0] - points[(n_seg - 1 + n_point) % n_point]).cast<double>().normalized())
-                            : perp((points[1] - points[0]).cast<double>().normalized());
-    Point p_ref = points[0];
-
-    double x_prev = 0;
-    double x_next = total_length < (2. * line_unit_length)
-                        ? total_length
-                        : line_unit_length +
-                              random_value() * std::min(line_unit_length, total_length - 2 * line_unit_length);
-
-    double x_prev_corner = 0;
-    double x_next_corner = 0;
-    int corner_idx = 0;
-
-    double y_0 = (2. * random_value() - 1.) * fuzzy_skin_thickness;
-    double y_prev = y_0;
-    double y_next = (2. * random_value() - 1.) * fuzzy_skin_thickness;
-
-    // Fuzzification loop
-    while (x_prev < total_length)
-    {
-        // Add any interim corner points from the original line
-        while (x_next_corner <= x_next)
-        {
-            if (corner_idx == n_seg)
-                break;
-            double y = lerp(y_prev, y_next, (x_next_corner - x_prev) / (x_next - x_prev));
-            Vec2d prev_perp = seg_perp;
-
-            p_ref = points[corner_idx];
-            Vec2d seg = (points[(corner_idx + 1) % n_point] - p_ref).cast<double>();
-            double seg_length = seg.norm();
-            if (seg_length <= 0.)
-            {
-                // A duplicate junction has no direction; keep the previous segment's frame.
-                ++corner_idx;
-                continue;
-            }
-            seg_dir = seg.normalized();
-            seg_perp = perp(seg_dir);
-
-            Vec2d corner_perp = seg_perp.dot(prev_perp) > -0.99 ? Vec2d((seg_perp + prev_perp).normalized()) : seg_dir;
-            out.emplace_back(p_ref + (y * corner_perp).cast<coord_t>());
-
-            x_prev_corner = x_next_corner;
-            x_next_corner += seg_length;
-            ++corner_idx;
-        }
-        // Add the next mid-segment fuzzy point
-        // Only add if not too close to an existing corner point
-        if (!((x_next - x_prev_corner) < point_min_delta || (x_next_corner - x_next) < point_min_delta))
-            out.emplace_back(p_ref + ((x_next - x_prev_corner) * seg_dir + y_next * seg_perp).cast<coord_t>());
-
-        x_prev = x_next;
-        x_next = x_prev > total_length - (2. * line_unit_length)
-                     ? total_length
-                     : x_prev + line_unit_length +
-                           random_value() * std::min(line_unit_length, total_length - x_prev - 2. * line_unit_length);
-
-        y_prev = y_next;
-        y_next = (closed && x_next == total_length) ? y_0 : (2. * random_value() - 1.) * fuzzy_skin_thickness;
-    }
-
-    // Add the closing corner
-    if (closed)
-    {
-        // A degenerate input can leave the loop without a point to close on.
-        if (!out.empty())
-            out.emplace_back(out[0]);
-    }
-    else
-        out.emplace_back(points[n_seg] + (y_next * seg_perp).cast<coord_t>());
-
-    out.shrink_to_fit();
-    points = std::move(out);
 }
 
 // Shape-following with structured noise support
@@ -405,6 +324,8 @@ void fuzzy_polyline(Points &poly, const bool closed, const double slice_z, const
 {
     if (poly.size() < 2)
         return;
+    if (step_refused(cfg.point_distance))
+        return;
 
     if (cfg.point_placement == FuzzySkinPointPlacement::ShapeFollowing)
     {
@@ -472,6 +393,8 @@ void fuzzy_extrusion_line(Arachne::ExtrusionLine &ext_lines, const double fuzzy_
                           const double fuzzy_skin_point_distance)
 {
     if (ext_lines.size() < 2)
+        return;
+    if (step_refused(fuzzy_skin_point_distance))
         return;
 
     const double min_dist_between_points =
@@ -688,6 +611,8 @@ static void fuzzy_extrusion_line_shape_following(Arachne::ExtrusionLine &ext_lin
 void fuzzy_extrusion_line(Arachne::ExtrusionLine &ext_lines, const double slice_z, const FuzzySkinConfig &cfg)
 {
     if (ext_lines.size() < 2)
+        return;
+    if (step_refused(cfg.point_distance))
         return;
 
     if (cfg.point_placement == FuzzySkinPointPlacement::ShapeFollowing)
@@ -1059,6 +984,8 @@ void fuzzy_extrusion_line(Athena::ExtrusionLine &ext_lines, const double fuzzy_s
 {
     if (ext_lines.size() < 2)
         return;
+    if (step_refused(fuzzy_skin_point_distance))
+        return;
 
     const double min_dist_between_points =
         fuzzy_skin_point_distance * 3. /
@@ -1275,6 +1202,8 @@ static void fuzzy_extrusion_line_shape_following(Athena::ExtrusionLine &ext_line
 void fuzzy_extrusion_line(Athena::ExtrusionLine &ext_lines, const double slice_z, const FuzzySkinConfig &cfg)
 {
     if (ext_lines.size() < 2)
+        return;
+    if (step_refused(cfg.point_distance))
         return;
 
     // Dispatch based on point placement algorithm

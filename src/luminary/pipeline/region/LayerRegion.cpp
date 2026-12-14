@@ -16,6 +16,7 @@
 #include <utility>
 #include <vector>
 #include <cstddef>
+#include <cstdio>
 
 #include "luminary/geometry/contours/ExPolygon.hpp"
 #include "luminary/fill/contract/FillBase.hpp"
@@ -31,6 +32,7 @@
 #include "luminary/geometry/diagnostics/SVG.hpp"
 #include "luminary/geometry/region_expansion/RegionExpansion.hpp"
 #include "luminary/core/diagnostics/DebugCounters.hpp"
+#include "luminary/geometry/diagnostics/DebugGeom.hpp"
 #include "luminary/toolpath/extrusion/ExtrusionEntity.hpp"
 #include "luminary/geometry/primitives/Line.hpp"
 #include "luminary/slice/mm_segmentation/MultiMaterialSegmentation.hpp"
@@ -316,8 +318,8 @@ std::vector<Bridge> get_grouped_bridges(ExPolygons &&bridge_expolygons,
 }
 
 Surfaces merge_bridges(std::vector<Bridge> &bridges, const std::vector<Algorithm::RegionExpansionEx> &bridge_expansions,
-                       const float closing_radius, const bool use_air_floating = false,
-                       const ExPolygons *lower_slices = nullptr, const double dbg_print_z = 0.)
+                       const float closing_radius, const ExPolygons *lower_slices = nullptr,
+                       const double dbg_print_z = 0.)
 {
     for (auto it = bridge_expansions.begin(); it != bridge_expansions.end();)
     {
@@ -328,15 +330,19 @@ Surfaces merge_bridges(std::vector<Bridge> &bridges, const std::vector<Algorithm
     }
 
     Surfaces result;
-    // The air-support reference is loop-invariant and the lower layer can be large; expand it
-    // once for every bridge group on this layer region.
+    // The lower layer's slices are loop-invariant and can be large; expand them once for every
+    // bridge group on this layer region.
     std::optional<Polygons> lower_expanded_storage;
     const Polygons *lower_expanded = nullptr;
-    if (use_air_floating && lower_slices != nullptr)
+    if (lower_slices != nullptr)
     {
         lower_expanded_storage = expand(to_polygons(*lower_slices), float(SCALED_EPSILON));
         lower_expanded = &*lower_expanded_storage;
     }
+    // Floating edges come from the lower slices whenever there is a lower layer; the
+    // expansion-based set is used only without one.
+    const bool air_input = lower_expanded != nullptr;
+    const bool dbg_fill = Luminary::debug_enabled(Luminary::DBG_FILL);
     for (uint32_t bridge_id = 0; bridge_id < uint32_t(bridges.size()); ++bridge_id)
     {
         if (group_id(bridges, bridge_id) == bridge_id)
@@ -365,23 +371,53 @@ Surfaces merge_bridges(std::vector<Bridge> &bridges, const std::vector<Algorithm
             // without safety offset, artifacts are generated
             // union_safety_offset_ex(acc)
 
-            // Loop-invariant of the direction vote below (only read without air input).
-            const bool air_input = use_air_floating && lower_expanded != nullptr;
-            const Polygons expansions_expanded = air_input ? Polygons{} : expand(expansions, float(SCALED_EPSILON));
+            // Loop-invariant of the direction vote below. Read by the vote without a lower layer,
+            // and by the debug comparison with one; expanding it costs an offset per group, so it is
+            // skipped otherwise.
+            const Polygons expansions_expanded = (!air_input || dbg_fill) ? expand(expansions, float(SCALED_EPSILON))
+                                                                          : Polygons{};
 
             for (ExPolygon &bridge_expolygon : merged_bridges)
             {
-                // Floating edges drive the direction vote. With interlocking the expansions can
-                // claim essentially the whole boundary (the shell band leaves no fill surfaces to
-                // stop at), reducing the floating set to orientation noise, so there the floating
-                // edges come from slice truth instead: boundary segments over air per the lower
-                // slices.
+                // Floating edges drive the direction vote: the boundary segments over air per the
+                // lower slices. The anchor expansions can wrap the free edge of a narrow bridge and
+                // leave no floating set, so the boundary minus the expansions is the vote's input
+                // only when there is no lower layer.
                 const Lines lines{air_input ? to_lines(diff_pl(to_polylines(bridge_expolygon), *lower_expanded))
                                             : to_lines(diff_pl(to_polylines(bridge_expolygon), expansions_expanded))};
-                auto [bridging_dir, unsupported_dist] = detect_bridging_direction(lines, to_polygons(bridge_expolygon));
+                if (!air_input)
+                    DBG_COUNT("BRIDGE_DIR_NO_LOWER_SLICES");
+                // A bridge none of whose boundary lies over air takes the anchored rule, read before the expolygon
+                // moves into the surface.
+                const bool anchored = air_input && lines.empty();
+                const bool anchored_holes = anchored && !bridge_expolygon.holes.empty();
+                AnchoredBridgeDirection anchored_dir;
+                double bridge_angle = 0.;
+                double unsupported_dist = 0.;
+                if (anchored)
+                {
+                    anchored_dir = anchored_bridge_direction(bridge_expolygon, *lower_expanded);
+                    bridge_angle = anchored_dir.angle;
+                }
+                else
+                {
+                    const auto [bridging_dir, floating_cost] = detect_bridging_direction(lines,
+                                                                                         to_polygons(bridge_expolygon));
+                    bridge_angle = M_PI + std::atan2(bridging_dir.y(), bridging_dir.x());
+                    unsupported_dist = floating_cost;
+                }
+                // A bridge with a hole and air under it takes the rule; one with a hole and no air keeps the
+                // principal direction.
+                if (anchored_holes)
+                {
+                    if (anchored_dir.ring)
+                        DBG_COUNT("BRIDGE_DIR_RING");
+                    else
+                        DBG_COUNT("BRIDGE_DIR_RING_NO_AIR");
+                }
                 Surface surface{stBottomBridge, std::move(bridge_expolygon)};
-                surface.bridge_angle = M_PI + std::atan2(bridging_dir.y(), bridging_dir.x());
-                if (Luminary::debug_enabled(Luminary::DBG_FILL))
+                surface.bridge_angle = bridge_angle;
+                if (dbg_fill)
                 {
                     double floating_len = 0;
                     for (const Line &l : lines)
@@ -392,30 +428,78 @@ Surfaces merge_bridges(std::vector<Bridge> &bridges, const std::vector<Algorithm
                     const BoundingBox bb = get_extents(surface.expolygon);
                     dbg_log(Luminary::DBG_FILL, dbg_print_z, "FILL",
                             "BRIDGE_DIR src=merge input=%s area=%.2fmm2 boundary=%.2fmm floating=%.2fmm "
-                            "floating_segs=%zu angle=%.3frad unsupported=%.2f bbox=(%.2f,%.2f)-(%.2f,%.2f)",
+                            "floating_segs=%zu angle=%.6frad unsupported=%.2f bbox=(%.2f,%.2f)-(%.2f,%.2f)",
                             air_input ? "air" : "expansion", std::abs(surface.expolygon.area()) * 1e-12, boundary_len,
                             floating_len, lines.size(), surface.bridge_angle, unsupported_dist,
                             unscaled<double>(bb.min.x()), unscaled<double>(bb.min.y()), unscaled<double>(bb.max.x()),
                             unscaled<double>(bb.max.y()));
-                    // Shadow comparison on the paths still using expansion-based floating edges:
-                    // the air-based candidate is logged next to the production angle, so classic
-                    // slices provide the equivalence evidence.
-                    if (!air_input && lower_slices != nullptr)
+                    if (anchored_holes && anchored_dir.ring)
                     {
-                        const Lines air_lines{
-                            to_lines(diff_pl(to_polylines(surface.expolygon),
-                                             expand(to_polygons(*lower_slices), float(SCALED_EPSILON))))};
-                        double air_len = 0;
-                        for (const Line &l : air_lines)
-                            air_len += unscaled<double>(l.length());
-                        auto [cand_dir, cand_unsup] = detect_bridging_direction(air_lines,
-                                                                                to_polygons(surface.expolygon));
+                        // The air is cut as the rule cut it, for its area and the sidecar.
+                        const ExPolygons air = diff_ex(ExPolygons{surface.expolygon}, *lower_expanded);
+                        double air_area = 0;
+                        for (const ExPolygon &ep : air)
+                            air_area += std::abs(ep.area());
+                        const RingBridgeDirection &ring = anchored_dir.detail;
                         dbg_log(Luminary::DBG_FILL, dbg_print_z, "FILL",
-                                "BRIDGE_DIR_CAND air=%.2fmm air_segs=%zu cand_angle=%.3frad cand_unsupported=%.2f "
-                                "bbox=(%.2f,%.2f)-(%.2f,%.2f)",
-                                air_len, air_lines.size(), M_PI + std::atan2(cand_dir.y(), cand_dir.x()), cand_unsup,
+                                "BRIDGE_DIR_RING candidate=%d angle=%.6frad longest=%.4fmm mean=%.4fmm "
+                                "principal=%.6frad principal_longest=%.4fmm principal_mean=%.4fmm air=%.2fmm2 "
+                                "holes=%zu bbox=(%.2f,%.2f)-(%.2f,%.2f)",
+                                ring.candidate, surface.bridge_angle, unscaled<double>(ring.score.longest),
+                                unscaled<double>(ring.score.mean), ring.principal_angle,
+                                unscaled<double>(ring.principal_score.longest),
+                                unscaled<double>(ring.principal_score.mean), air_area * 1e-12,
+                                surface.expolygon.holes.size(), unscaled<double>(bb.min.x()),
+                                unscaled<double>(bb.min.y()), unscaled<double>(bb.max.x()),
+                                unscaled<double>(bb.max.y()));
+                        if (dbg_geom_active(Luminary::DBG_FILL, dbg_print_z))
+                        {
+                            char attrs[128];
+                            snprintf(attrs, sizeof(attrs), "candidate=%d angle=%.6f longest=%.4f mean=%.4f",
+                                     ring.candidate, surface.bridge_angle, unscaled<double>(ring.score.longest),
+                                     unscaled<double>(ring.score.mean));
+                            dbg_geom(Luminary::DBG_FILL, dbg_print_z, "ring_air", air, attrs);
+                        }
+                    }
+                    else if (anchored_holes)
+                    {
+                        dbg_log(Luminary::DBG_FILL, dbg_print_z, "FILL",
+                                "BRIDGE_DIR_RING_NO_AIR area=%.2fmm2 holes=%zu bbox=(%.2f,%.2f)-(%.2f,%.2f)",
+                                std::abs(surface.expolygon.area()) * 1e-12, surface.expolygon.holes.size(),
                                 unscaled<double>(bb.min.x()), unscaled<double>(bb.min.y()),
                                 unscaled<double>(bb.max.x()), unscaled<double>(bb.max.y()));
+                    }
+                    if (!air_input)
+                    {
+                        dbg_log(Luminary::DBG_FILL, dbg_print_z, "FILL",
+                                "BRIDGE_DIR_NO_LOWER_SLICES area=%.2fmm2 floating=%.2fmm bbox=(%.2f,%.2f)-(%.2f,%.2f)",
+                                std::abs(surface.expolygon.area()) * 1e-12, floating_len, unscaled<double>(bb.min.x()),
+                                unscaled<double>(bb.min.y()), unscaled<double>(bb.max.x()),
+                                unscaled<double>(bb.max.y()));
+                    }
+                    else
+                    {
+                        // The expansion-based direction next to the production one; a line is logged
+                        // whenever the two angles are not the same value. A fraction of a degree
+                        // or a half turn already moves the fill's lines.
+                        const Lines expansion_lines{
+                            to_lines(diff_pl(to_polylines(surface.expolygon), expansions_expanded))};
+                        const Vec2d expansion_dir = std::get<0>(
+                            detect_bridging_direction(expansion_lines, to_polygons(surface.expolygon)));
+                        const double expansion_angle = M_PI + std::atan2(expansion_dir.y(), expansion_dir.x());
+                        if (expansion_angle != surface.bridge_angle)
+                        {
+                            double expansion_len = 0;
+                            for (const Line &l : expansion_lines)
+                                expansion_len += unscaled<double>(l.length());
+                            dbg_log(Luminary::DBG_FILL, dbg_print_z, "FILL",
+                                    "BRIDGE_DIR_INPUT_DIFF expansion_angle=%.6frad air_angle=%.6frad area=%.2fmm2 "
+                                    "expansion_floating=%.2fmm air_floating=%.2fmm bbox=(%.2f,%.2f)-(%.2f,%.2f)",
+                                    expansion_angle, surface.bridge_angle, std::abs(surface.expolygon.area()) * 1e-12,
+                                    expansion_len, floating_len, unscaled<double>(bb.min.x()),
+                                    unscaled<double>(bb.min.y()), unscaled<double>(bb.max.x()),
+                                    unscaled<double>(bb.max.y()));
+                        }
                     }
                 }
                 result.push_back(std::move(surface));
@@ -431,12 +515,74 @@ struct ExpansionResult
     std::vector<Algorithm::RegionExpansionEx> expansions;
 };
 
-ExpansionResult expand_expolygons(const ExPolygons &expolygons, std::vector<ExpansionZone> &expansion_zones)
+namespace
+{
+
+// Zone area a wave of more than one step closed around without reaching: the part of a zone expolygon that lies
+// inside a hole of one of its expansions. Debug output only.
+struct KeptCores
+{
+    size_t waves = 0;
+    double area = 0.; // scaled
+    // The wave counted last, so a wave with several holes counts once.
+    bool counted = false;
+    uint32_t src_id = 0;
+    uint32_t boundary_id = 0;
+
+    void add(const ExPolygon &zone, Polygons holes, uint32_t src, uint32_t boundary)
+    {
+        for (Polygon &hole : holes)
+            hole.make_counter_clockwise();
+        double kept = 0.;
+        for (const ExPolygon &part : intersection_ex(zone, holes))
+            kept += part.area();
+        if (kept <= 0.)
+            return;
+        area += kept;
+        if (!counted || src != src_id || boundary != boundary_id)
+            ++waves;
+        counted = true;
+        src_id = src;
+        boundary_id = boundary;
+    }
+    // Wave ids restart in every zone.
+    void next_zone() { counted = false; }
+
+    void report(double print_z, const char *surface) const
+    {
+        // Under 0.001 mm2 is clipper rounding.
+        if (area > 1e9)
+            dbg_log(Luminary::DBG_FILL, print_z, "FILL", "REGION_EXPANSION_CORE_KEPT surface=%s waves=%zu area=%.2fmm2",
+                    surface, waves, area * 1e-12);
+    }
+};
+
+const char *expanded_surface_name(SurfaceType type)
+{
+    switch (type)
+    {
+    case stTop:
+        return "stTop";
+    case stBottom:
+        return "stBottom";
+    case stBottomBridge:
+        return "stBottomBridge";
+    default:
+        return "other";
+    }
+}
+
+} // namespace
+
+ExpansionResult expand_expolygons(const ExPolygons &expolygons, std::vector<ExpansionZone> &expansion_zones,
+                                  const double dbg_print_z)
 {
     using namespace Algorithm;
     WaveSeeds bridge_anchors;
     std::vector<RegionExpansionEx> bridge_expansions;
 
+    const bool dbg_fill = Luminary::debug_enabled(Luminary::DBG_FILL);
+    KeptCores kept_cores;
     unsigned processed_bridges_count = 0;
     for (ExpansionZone &expansion_zone : expansion_zones)
     {
@@ -444,6 +590,15 @@ ExpansionResult expand_expolygons(const ExPolygons &expolygons, std::vector<Expa
             wave_seeds(expolygons, expansion_zone.expolygons, expansion_zone.parameters.tiny_expansion, true)};
         std::vector<RegionExpansionEx> expansions{
             propagate_waves_ex(seeds, expansion_zone.expolygons, expansion_zone.parameters)};
+
+        if (dbg_fill && expansion_zone.parameters.num_other_steps > 0)
+        {
+            kept_cores.next_zone();
+            for (const RegionExpansionEx &expansion : expansions)
+                if (!expansion.expolygon.holes.empty())
+                    kept_cores.add(expansion_zone.expolygons[expansion.boundary_id], expansion.expolygon.holes,
+                                   expansion.src_id, expansion.boundary_id);
+        }
 
         for (WaveSeed &seed : seeds)
             seed.boundary += processed_bridges_count;
@@ -457,6 +612,8 @@ ExpansionResult expand_expolygons(const ExPolygons &expolygons, std::vector<Expa
 
         processed_bridges_count += expansion_zone.expolygons.size();
     }
+    if (dbg_fill)
+        kept_cores.report(dbg_print_z, expanded_surface_name(stBottomBridge));
     return {bridge_anchors, bridge_expansions};
 }
 
@@ -606,8 +763,8 @@ void expand_bridges_for_overlap(Surfaces &bridges, const LayerRegion *layer_regi
 // detect bridges.
 // Trim "shells" by the expanded bridges.
 Surfaces expand_bridges_detect_orientations(Surfaces &surfaces, std::vector<ExpansionZone> &expansion_zones,
-                                            const float closing_radius, const bool use_air_floating,
-                                            const ExPolygons *lower_slices, const double dbg_print_z)
+                                            const float closing_radius, const ExPolygons *lower_slices,
+                                            const double dbg_print_z)
 {
     using namespace Luminary::Algorithm;
 
@@ -617,7 +774,7 @@ Surfaces expand_bridges_detect_orientations(Surfaces &surfaces, std::vector<Expa
         return {};
 
     // Calculate bridge anchors and their expansions in their respective shell region.
-    ExpansionResult expansion_result{expand_expolygons(bridge_expolygons, expansion_zones)};
+    ExpansionResult expansion_result{expand_expolygons(bridge_expolygons, expansion_zones, dbg_print_z)};
 
     std::vector<Bridge> bridges{get_grouped_bridges(std::move(bridge_expolygons), expansion_result.expansions)};
     bridge_expolygons.clear();
@@ -627,8 +784,7 @@ Surfaces expand_bridges_detect_orientations(Surfaces &surfaces, std::vector<Expa
     // Merge the groups with the same group id, produce surfaces by merging source overhangs with their newly expanded anchors.
     std::sort(expansion_result.expansions.begin(), expansion_result.expansions.end(), [](auto &l, auto &r)
               { return l.src_id < r.src_id || (l.src_id == r.src_id && l.boundary_id < r.boundary_id); });
-    Surfaces out{merge_bridges(bridges, expansion_result.expansions, closing_radius, use_air_floating, lower_slices,
-                               dbg_print_z)};
+    Surfaces out{merge_bridges(bridges, expansion_result.expansions, closing_radius, lower_slices, dbg_print_z)};
 
     // Clip by the expanded bridges.
     for (ExpansionZone &expansion_zone : expansion_zones)
@@ -639,7 +795,7 @@ Surfaces expand_bridges_detect_orientations(Surfaces &surfaces, std::vector<Expa
 
 Surfaces expand_merge_surfaces(Surfaces &surfaces, SurfaceType surface_type,
                                std::vector<ExpansionZone> &expansion_zones, const float closing_radius,
-                               const double bridge_angle)
+                               const double bridge_angle, const double dbg_print_z)
 {
     using namespace Luminary::Algorithm;
 
@@ -648,6 +804,8 @@ Surfaces expand_merge_surfaces(Surfaces &surfaces, SurfaceType surface_type,
     if (src.empty())
         return {};
 
+    const bool dbg_fill = Luminary::debug_enabled(Luminary::DBG_FILL);
+    KeptCores kept_cores;
     unsigned processed_expolygons_count = 0;
     std::vector<RegionExpansion> expansions;
     for (ExpansionZone &expansion_zone : expansion_zones)
@@ -656,12 +814,24 @@ Surfaces expand_merge_surfaces(Surfaces &surfaces, SurfaceType surface_type,
                                                                        expansion_zone.parameters);
         expansion_zone.expanded_into = !zone_expansions.empty();
 
+        // The clockwise polygons of a wave are its holes.
+        if (dbg_fill && expansion_zone.parameters.num_other_steps > 0)
+        {
+            kept_cores.next_zone();
+            for (const RegionExpansion &expansion : zone_expansions)
+                if (expansion.polygon.is_clockwise())
+                    kept_cores.add(expansion_zone.expolygons[expansion.boundary_id], Polygons{expansion.polygon},
+                                   expansion.src_id, expansion.boundary_id);
+        }
+
         for (RegionExpansion &expansion : zone_expansions)
             expansion.boundary_id += processed_expolygons_count;
 
         processed_expolygons_count += expansion_zone.expolygons.size();
         append(expansions, std::move(zone_expansions));
     }
+    if (dbg_fill)
+        kept_cores.report(dbg_print_z, expanded_surface_name(surface_type));
 
     std::vector<ExPolygon> expanded = merge_expansions_into_expolygons(std::move(src), std::move(expansions));
     // The current regularization of the shells can create small unasigned regions in the object (E.G. benchy)
@@ -794,14 +964,13 @@ void LayerRegion::process_external_surfaces(const Layer *lower_layer, const Poly
 
         BOOST_LOG_TRIVIAL(trace) << "Processing external surface, detecting bridges. layer" << this->layer()->print_z;
         const double custom_angle = this->region().config().bridge_angle.value;
-        bridges.surfaces = custom_angle > 0
-                               ? expand_merge_surfaces(m_fill_surfaces.surfaces, stBottomBridge, bridge_expansion_zones,
-                                                       closing_radius, Geometry::deg2rad(custom_angle))
-                               : expand_bridges_detect_orientations(
-                                     m_fill_surfaces.surfaces, bridge_expansion_zones, closing_radius,
-                                     this->region().config().interlock_perimeters_enabled &&
-                                         this->num_interlocking_shells() > 0,
-                                     lower_layer != nullptr ? &lower_layer->lslices : nullptr, this->layer()->print_z);
+        bridges.surfaces =
+            custom_angle > 0
+                ? expand_merge_surfaces(m_fill_surfaces.surfaces, stBottomBridge, bridge_expansion_zones,
+                                        closing_radius, Geometry::deg2rad(custom_angle), this->layer()->print_z)
+                : expand_bridges_detect_orientations(m_fill_surfaces.surfaces, bridge_expansion_zones, closing_radius,
+                                                     lower_layer != nullptr ? &lower_layer->lslices : nullptr,
+                                                     this->layer()->print_z);
         BOOST_LOG_TRIVIAL(trace) << "Processing external surface, detecting bridges - done";
 
         // For counterbore bridges, DON'T override bridge_angle here. Keeping the
@@ -844,11 +1013,13 @@ void LayerRegion::process_external_surfaces(const Layer *lower_layer, const Poly
 
     expansion_zones.at(0).parameters = RegionExpansionParameters::build(expansion_bottom, expansion_step,
                                                                         max_nr_expansion_steps);
-    Surfaces bottoms = expand_merge_surfaces(m_fill_surfaces.surfaces, stBottom, expansion_zones, closing_radius);
+    Surfaces bottoms = expand_merge_surfaces(m_fill_surfaces.surfaces, stBottom, expansion_zones, closing_radius, -1.,
+                                             this->layer()->print_z);
 
     expansion_zones.at(0).parameters = RegionExpansionParameters::build(expansion_top, expansion_step,
                                                                         max_nr_expansion_steps);
-    Surfaces tops = expand_merge_surfaces(m_fill_surfaces.surfaces, stTop, expansion_zones, closing_radius);
+    Surfaces tops = expand_merge_surfaces(m_fill_surfaces.surfaces, stTop, expansion_zones, closing_radius, -1.,
+                                          this->layer()->print_z);
 
     //    m_fill_surfaces.remove_types({ stBottomBridge, stBottom, stTop, stInternal, stInternalSolid });
     m_fill_surfaces.clear();

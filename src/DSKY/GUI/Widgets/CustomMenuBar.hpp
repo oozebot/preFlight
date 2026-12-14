@@ -121,6 +121,10 @@ public:
     void ExitMenuMode();
     bool IsInMenuMode() const { return m_inMenuMode; }
 
+    // In menu mode, opens the menu of the entry under a screen point as the pointer entering that entry does. Returns
+    // whether the point is over an enabled entry.
+    bool OpenMenuAt(const wxPoint &screenPt);
+
     // Called when a CustomMenu is dismissed
     void OnMenuDismissed();
 
@@ -131,6 +135,18 @@ public:
     // Menu switching flag (to suppress OnMenuDismissed during switching)
     void SetSwitchingMenus(bool switching) { m_switchingMenus = switching; }
     bool IsSwitchingMenus() const { return m_switchingMenus; }
+
+#ifdef PREFLIGHT_TEST_HOOKS
+    // An entry of the bar as it is drawn: its label as drawn, its rectangle on the screen, and its menu
+    struct DrawnEntry
+    {
+        wxString label;
+        wxRect rect;
+        std::shared_ptr<CustomMenu> menu;
+    };
+    // The bar's entries from the left as they are drawn. It only reads, for the test hooks.
+    std::vector<DrawnEntry> DrawnEntries() const;
+#endif
 
 protected:
     void OnPaint(wxPaintEvent &evt);
@@ -148,4 +164,3 @@ private:
 };
 
 } // namespace DSKY
-

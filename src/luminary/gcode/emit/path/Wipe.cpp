@@ -20,15 +20,17 @@
 #include "luminary/geometry/primitives/Point.hpp"
 #include "luminary/config/catalog/PrintConfig.hpp"
 #include "luminary/core/Prelude.hpp"
+#include "luminary/core/diagnostics/DebugCounters.hpp"
 
 using namespace std::string_view_literals;
 
 namespace Luminary::GCode
 {
 
-void Wipe::init(const PrintConfig &config, const std::vector<unsigned int> &extruders)
+void Wipe::init(const PrintConfig &config, const std::vector<unsigned int> &extruders, const WipeOfTest &test)
 {
     this->reset_path();
+    m_longest_path = test.longest_path;
 
     // Calculate maximum wipe length to accumulate by the wipe cache.
     // Paths longer than wipe_xy should never be needed for the wipe move.
@@ -44,9 +46,13 @@ void Wipe::init(const PrintConfig &config, const std::vector<unsigned int> &extr
         }
         else if (config.wipe.get_at(id))
         {
-            // "Wipe while retracting" enabled without explicit length - calculate from retract length
-            const double xy_to_e = this->calc_xy_to_e_ratio(config, id);
-            wipe_xy = std::max(wipe_xy, config.retract_length.get_at(id) / xy_to_e);
+            // "Wipe while retracting" enabled without explicit length - calculate from retract length. A calibration
+            // test's longest and slowest retraction keep the path long enough for every band.
+            const double speed = std::floor(config.retract_speed.get_at(id) + 0.5);
+            const double slowest = test.slowest_retraction > 0. ? std::min(speed, test.slowest_retraction) : speed;
+            const double longest = std::max(config.retract_length.get_at(id), test.longest_retraction);
+            const double xy_to_e = this->calc_xy_to_e_ratio(config, slowest);
+            wipe_xy = std::max(wipe_xy, longest / xy_to_e);
             if (multimaterial)
                 wipe_xy = std::max(wipe_xy, config.retract_length_toolchange.get_at(id) / xy_to_e);
         }
@@ -96,14 +102,19 @@ std::string Wipe::wipe(GCodeGenerator &gcodegen, bool toolchange)
     const bool wipe_extend = gcodegen.config().wipe_extend.get_at(extruder.id());
     const double wipe_length_setting = gcodegen.config().wipe_length.get_at(extruder.id());
 
-    // Remaining quantized retraction length.
+    // Under Use volumetric E the extruder counts E in cubic millimeters of filament. The wipe turns the lengths of
+    // filament it compares and retracts into that unit with the filament's cross-section, as the writer does for a
+    // retraction.
+    const double e_per_filament_mm = gcodegen.writer().config.use_volumetric_e ? extruder.filament_crossection() : 1.;
+    const double filament_length = toolchange ? extruder.retract_length_toolchange() : extruder.retract_length();
+
+    // Remaining quantized retraction, in the unit of E.
     // retract_length is 0 when:
     // - firmware retraction is on (firmware handles retraction), OR
     // - "wipe while retracting" is off (pure wipe = travel only, no retraction)
     double retract_length = (use_firmware_retraction || !wipe_while_retracting)
                                 ? 0
-                                : extruder.retract_to_go(toolchange ? extruder.retract_length_toolchange()
-                                                                    : extruder.retract_length());
+                                : extruder.retract_to_go(e_per_filament_mm * filament_length);
 
     // Proceed with wipe if:
     // - We have retraction to do (normal wipe while retracting), OR
@@ -114,7 +125,10 @@ std::string Wipe::wipe(GCodeGenerator &gcodegen, bool toolchange)
     if (should_wipe)
     {
         const double wipe_speed = this->calc_wipe_speed(gcodegen.writer().config);
-        const double xy_to_e = this->calc_xy_to_e_ratio(gcodegen.writer().config, extruder.id());
+        // E per millimeter of wipe, in the unit of E, at the extruder's retraction speed: a calibration test's band's
+        // where one is set
+        const double xy_to_e = e_per_filament_mm *
+                               this->calc_xy_to_e_ratio(gcodegen.writer().config, double(extruder.retract_speed()));
 
         if (wipe_extend && wipe_length_setting > 0 && m_path.size() >= 2)
         {
@@ -179,6 +193,21 @@ std::string Wipe::wipe(GCodeGenerator &gcodegen, bool toolchange)
 
         double wipe_distance_remaining = (wipe_length_setting > 0) ? wipe_length_setting
                                                                    : std::numeric_limits<double>::max();
+
+        // A calibration test's limit, so the travel after the wipe never crosses the test's object. The writer's
+        // retraction after the wipe takes back the rest in place. It holds on a layer in one of the test's bands: the
+        // first layer, a base's layers under the first band and the print's last retraction wipe as any print does.
+        const bool outside_bands = gcodegen.m_calibration_state.has_value() && !gcodegen.m_calibration_state->in_band();
+        const std::optional<double> limit = outside_bands ? std::nullopt : m_longest_path;
+        const bool limited = limit.has_value() && *limit < wipe_distance_remaining;
+        if (limited && *limit <= 0.)
+        {
+            DBG_COUNT("CAL_WIPE_HELD");
+            this->reset_path();
+            return gcode;
+        }
+        if (limited)
+            wipe_distance_remaining = *limit;
 
         auto wipe_linear = [&gcode, &gcodegen, &retract_length, &wipe_distance_remaining, xy_to_e,
                             use_firmware_retraction, wipe_length_setting](const Vec2d &prev_quantized, Vec2d &p)
@@ -352,6 +381,9 @@ std::string Wipe::wipe(GCodeGenerator &gcodegen, bool toolchange)
             return done;
         };
 
+        // Whether the wipe retracts as it moves. Each move takes what it retracts off retract_length.
+        const bool retracting = !use_firmware_retraction && retract_length > EPSILON;
+
         // Start with the current position, which may be different from the wipe path start in case of loop clipping.
         Vec2d prev = gcodegen.point_to_gcode_quantized(*gcodegen.last_position);
         auto it = this->path().begin();
@@ -380,6 +412,10 @@ std::string Wipe::wipe(GCodeGenerator &gcodegen, bool toolchange)
                 }
             }
         }
+        // The wipe ran to the test's limit before it took the whole retraction, or a wipe that retracts nothing was cut
+        // short there
+        if (limited && wipe_distance_remaining <= EPSILON && (!retracting || retract_length > EPSILON))
+            DBG_COUNT("CAL_WIPE_HELD");
         if (wiped)
         {
             // add tag for processor

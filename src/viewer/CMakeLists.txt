@@ -15,6 +15,7 @@ set(LIBVGCODE_SOURCES
     include/GCodeInputData.hpp
     include/PathVertex.hpp
     include/PreparedLoad.hpp
+    include/ThreadStart.hpp
     include/Types.hpp
     include/Viewer.hpp
     # source
@@ -38,6 +39,8 @@ set(LIBVGCODE_SOURCES
     src/OptionTemplate.hpp
     src/OptionTemplate.cpp
     src/PathVertex.cpp
+    src/PoolThreads.hpp
+    src/PoolThreads.cpp
     src/PrefilterNeighbours.hpp
     src/PrefilterNeighbours.cpp
     src/PreparedLoad.cpp

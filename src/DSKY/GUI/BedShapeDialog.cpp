@@ -70,7 +70,7 @@ void BedShape::append_option_line(ConfigOptionsGroupShp optgroup, Parameter para
         def.min = 0;
         def.max = 1200;
         def.label = get_option_label(param);
-        def.tooltip = L("Size in X and Y of the rectangular plate.");
+        def.tooltip = L("Size in X and Y of the rectangular build plate.");
         key = "rect_size";
         break;
     case Parameter::RectOrigin:
@@ -87,7 +87,7 @@ void BedShape::append_option_line(ConfigOptionsGroupShp optgroup, Parameter para
         def.set_default_value(new ConfigOptionFloat(200));
         def.sidetext = L("mm");
         def.label = get_option_label(param);
-        def.tooltip = L("Diameter of the print bed. It is assumed that origin (0,0) is located in the center.");
+        def.tooltip = L("Diameter of the build plate. It is assumed that origin (0,0) is located in the center.");
         key = "diameter";
         break;
     default:
@@ -166,7 +166,7 @@ void BedShape::apply_optgroup_values(ConfigOptionsGroupShp optgroup)
 }
 
 BedShapeDialog::BedShapeDialog(wxWindow *parent)
-    : DPIDialog(parent, wxID_ANY, _(L("Bed Shape")), wxDefaultPosition, wxDefaultSize,
+    : DPIDialog(parent, wxID_ANY, _(L("Build Plate Shape")), wxDefaultPosition, wxDefaultSize,
                 wxDEFAULT_DIALOG_STYLE | wxRESIZE_BORDER)
 {
 }
@@ -577,8 +577,8 @@ void BedShapePanel::update_shape()
 // Loads an stl file, projects it to the XY plane and calculates a polygon.
 void BedShapePanel::load_stl()
 {
-    wxFileDialog dialog(this, _L("Choose an STL file to import bed shape from:"), "", "", file_wildcards(FT_STL),
-                        wxFD_OPEN | wxFD_FILE_MUST_EXIST);
+    wxFileDialog dialog(this, _L("Choose an STL file to import build plate shape from:"), "", "",
+                        file_wildcards(FT_STL), wxFD_OPEN | wxFD_FILE_MUST_EXIST);
     if (dialog.ShowModal() != wxID_OK)
         return;
 
@@ -657,8 +657,8 @@ void BedShapePanel::update_model_label()
 
 void BedShapePanel::load_texture()
 {
-    wxFileDialog dialog(this, _L("Choose a file to import bed texture from (PNG/SVG):"), "", "", file_wildcards(FT_TEX),
-                        wxFD_OPEN | wxFD_FILE_MUST_EXIST);
+    wxFileDialog dialog(this, _L("Choose a file to import build plate texture from (PNG/SVG):"), "", "",
+                        file_wildcards(FT_TEX), wxFD_OPEN | wxFD_FILE_MUST_EXIST);
 
     if (dialog.ShowModal() != wxID_OK)
         return;
@@ -681,8 +681,8 @@ void BedShapePanel::load_texture()
 
 void BedShapePanel::load_model()
 {
-    wxFileDialog dialog(this, _L("Choose an STL file to import bed model from:"), "", "", file_wildcards(FT_STL),
-                        wxFD_OPEN | wxFD_FILE_MUST_EXIST);
+    wxFileDialog dialog(this, _L("Choose an STL file to import build plate model from:"), "", "",
+                        file_wildcards(FT_STL), wxFD_OPEN | wxFD_FILE_MUST_EXIST);
 
     if (dialog.ShowModal() != wxID_OK)
         return;

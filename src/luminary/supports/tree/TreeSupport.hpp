@@ -374,8 +374,10 @@ inline void determ_fp_move_bounds(const char *tag, const SlicingParameters &slic
 
 } // namespace FFFTreeSupport
 
+// `record_regions`: the object has more than one support pass, which read the regions this pass
+// records on its support layers.
 void fff_tree_support_generate(
     PrintObject &print_object, std::function<void()> throw_on_cancel = [] {},
-    const std::vector<Polygons> &additional_excluded_areas = {});
+    const std::vector<Polygons> &additional_excluded_areas = {}, bool record_regions = true);
 
 } // namespace Luminary

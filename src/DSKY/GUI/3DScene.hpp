@@ -240,6 +240,19 @@ public:
 
     std::optional<int> wipe_tower_bed_index;
 
+#ifdef PREFLIGHT_TEST_HOOKS
+    // One box of a drawn model, in the volume's coordinates: the centres of the box's two ends, each at the box's top
+    struct ShownLine
+    {
+        Vec3f start;
+        Vec3f end;
+    };
+    // The boxes of the drawn model this volume was loaded with, in the mesh's order, and the number of triangles in
+    // that model. Empty, and 0, for a volume loaded with its own mesh
+    std::vector<ShownLine> shown_lines;
+    size_t shown_lines_triangles{0};
+#endif
+
     // Wheter or not this volume has been generated from the wipe tower
     bool is_wipe_tower() const { return bool{wipe_tower_bed_index}; }
 

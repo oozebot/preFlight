@@ -11,6 +11,7 @@
 #include "luminary/gizmo/csg/ModelToCSGMesh.hpp"
 #include "luminary/gizmo/csg/PerformCSGMeshBooleans.hpp"
 #include "luminary/gizmo/boolean/MeshBoolean.hpp"
+#include "luminary/platform/concurrency/Thread.hpp"
 
 namespace DSKY
 {
@@ -68,71 +69,74 @@ void CSGPreviewManager::request_update(const ModelObject &obj, int obj_idx)
     // even if CSGPreviewManager is destroyed before the thread finishes
     std::shared_ptr<SharedState> shared = m_shared;
 
-    std::thread(
-        [shared, csg_parts, obj_idx, gen]()
-        {
-            TriangleMesh result;
+    start_thread("pf_csg_preview",
+                 [shared, csg_parts, obj_idx, gen]()
+                 {
+                     // The booleans run their parallel loops outside a slice, so their TBB workers are registered
+                     // as well
+                     TBBWorkerRegistrar pool_workers;
+                     TriangleMesh result;
 
-            try
-            {
-                auto csgrange = range(*csg_parts);
+                     try
+                     {
+                         auto csgrange = range(*csg_parts);
 
-                if (csg::is_all_positive(csgrange))
-                {
-                    result = TriangleMesh{csg::csgmesh_merge_positive_parts(csgrange)};
-                }
-                else
-                {
-                    // Use the igl boolean path (EPECK + winding numbers) instead of
-                    // CGAL corefinement, which fails on dense meshes intersecting surfaces.
-                    TriangleMesh merged;
-                    for (auto &part : *csg_parts)
-                    {
-                        auto op = csg::get_operation(part);
-                        const indexed_triangle_set *its = csg::get_mesh(part);
-                        if (!its || its->indices.empty())
-                            continue;
+                         if (csg::is_all_positive(csgrange))
+                         {
+                             result = TriangleMesh{csg::csgmesh_merge_positive_parts(csgrange)};
+                         }
+                         else
+                         {
+                             // Use the igl boolean path (EPECK + winding numbers) instead of
+                             // CGAL corefinement, which fails on dense meshes intersecting surfaces.
+                             TriangleMesh merged;
+                             for (auto &part : *csg_parts)
+                             {
+                                 auto op = csg::get_operation(part);
+                                 const indexed_triangle_set *its = csg::get_mesh(part);
+                                 if (!its || its->indices.empty())
+                                     continue;
 
-                        indexed_triangle_set transformed = *its;
-                        its_transform(transformed, csg::get_transform(part), true);
-                        TriangleMesh part_mesh(std::move(transformed));
+                                 indexed_triangle_set transformed = *its;
+                                 its_transform(transformed, csg::get_transform(part), true);
+                                 TriangleMesh part_mesh(std::move(transformed));
 
-                        if (merged.empty())
-                        {
-                            merged = std::move(part_mesh);
-                        }
-                        else if (op == csg::CSGType::Union)
-                        {
-                            MeshBoolean::plus(merged, part_mesh);
-                        }
-                        else if (op == csg::CSGType::Difference)
-                        {
-                            MeshBoolean::minus(merged, part_mesh);
-                        }
-                        else if (op == csg::CSGType::Intersection)
-                        {
-                            MeshBoolean::intersect(merged, part_mesh);
-                        }
-                    }
-                    result = std::move(merged);
-                }
-            }
-            catch (...)
-            {
-                std::lock_guard<std::mutex> lock(shared->mutex);
-                shared->completed.push_back({obj_idx, std::move(result), gen, true});
-                // Wake the main thread so render() picks up the result
-                wxTheApp->CallAfter([]() { wxGetApp().plater()->canvas3D()->set_as_dirty(); });
-                return;
-            }
+                                 if (merged.empty())
+                                 {
+                                     merged = std::move(part_mesh);
+                                 }
+                                 else if (op == csg::CSGType::Union)
+                                 {
+                                     MeshBoolean::plus(merged, part_mesh);
+                                 }
+                                 else if (op == csg::CSGType::Difference)
+                                 {
+                                     MeshBoolean::minus(merged, part_mesh);
+                                 }
+                                 else if (op == csg::CSGType::Intersection)
+                                 {
+                                     MeshBoolean::intersect(merged, part_mesh);
+                                 }
+                             }
+                             result = std::move(merged);
+                         }
+                     }
+                     catch (...)
+                     {
+                         std::lock_guard<std::mutex> lock(shared->mutex);
+                         shared->completed.push_back({obj_idx, std::move(result), gen, true});
+                         // Wake the main thread so render() picks up the result
+                         wxTheApp->CallAfter([]() { wxGetApp().plater()->canvas3D()->set_as_dirty(); });
+                         return;
+                     }
 
-            {
-                std::lock_guard<std::mutex> lock(shared->mutex);
-                shared->completed.push_back({obj_idx, std::move(result), gen, false});
-            }
-            // Wake the main thread so render() picks up the result
-            wxTheApp->CallAfter([]() { wxGetApp().plater()->canvas3D()->set_as_dirty(); });
-        })
+                     {
+                         std::lock_guard<std::mutex> lock(shared->mutex);
+                         shared->completed.push_back({obj_idx, std::move(result), gen, false});
+                     }
+                     // Wake the main thread so render() picks up the result
+                     wxTheApp->CallAfter([]() { wxGetApp().plater()->canvas3D()->set_as_dirty(); });
+                 })
         .detach();
 }
 

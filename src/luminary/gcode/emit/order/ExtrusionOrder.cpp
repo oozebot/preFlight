@@ -273,7 +273,10 @@ std::vector<ExtrusionEntityReference> sort_fill_extrusions(const ExtrusionEntiti
     std::map<GCodeExtrusionRole, ExtrusionEntitiesPtr> fills_by_role;
     for (ExtrusionEntity *fill : fills)
     {
-        GCodeExtrusionRole gcode_role = extrusion_role_to_gcode_extrusion_role(fill->role());
+        // A fill of several roles is Mixed, which the role mapping asserts on: it is grouped under None.
+        const ExtrusionRole role = fill->role();
+        GCodeExtrusionRole gcode_role = role.is_mixed() ? GCodeExtrusionRole::None
+                                                        : extrusion_role_to_gcode_extrusion_role(role);
         fills_by_role[gcode_role].push_back(fill);
     }
 

@@ -74,11 +74,11 @@ struct ExtrusionRole : public ExtrusionRoleModifiers
     // Serpentine modifier only diverts the G-code type and render color.
     static constexpr const ExtrusionRoleModifiers Serpentine{
         ExtrusionRoleModifier::Perimeter | ExtrusionRoleModifier::External | ExtrusionRoleModifier::Serpentine};
-    // Serpentine fill perimeter that overhangs the layer below (set by the
-    // overhang pass). Carries Bridge but NOT External, so it is treated as an
-    // overhang perimeter (bridge speed/fan/accel) everywhere, not as external.
+    // Overhanging external serpentine: a serpentine fill perimeter that overhangs
+    // the layer below (set by the overhang pass). Carries External and Bridge.
     static constexpr const ExtrusionRoleModifiers SerpentineOverhang{
-        ExtrusionRoleModifier::Perimeter | ExtrusionRoleModifier::Serpentine | ExtrusionRoleModifier::Bridge};
+        ExtrusionRoleModifier::Perimeter | ExtrusionRoleModifier::External | ExtrusionRoleModifier::Serpentine |
+        ExtrusionRoleModifier::Bridge};
     // Sparse internal infill.
     static constexpr const ExtrusionRoleModifiers InternalInfill{ExtrusionRoleModifier::Infill};
     // Solid internal infill.

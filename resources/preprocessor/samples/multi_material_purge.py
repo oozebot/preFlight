@@ -1,3 +1,7 @@
+#/|/ Copyright (c) preFlight 2025+ oozeBot, LLC
+#/|/
+#/|/ Released under AGPLv3 or higher
+#/|/
 """Intelligent purge optimization for multi-material prints.
 
 Sample script - adjust MIN_PURGE, MAX_PURGE, and DARK_TO_LIGHT_PENALTY

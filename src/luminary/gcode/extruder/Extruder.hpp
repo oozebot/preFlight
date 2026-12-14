@@ -9,6 +9,7 @@
 ///|/
 #pragma once
 
+#include <optional>
 #include <utility>
 
 #include "luminary/core/Prelude.hpp"
@@ -32,8 +33,12 @@ public:
     // second - number to emit to G-code: This may be delta for relative mode or a distance from last reset_E() for absolute mode.
     // They also quantize the E axis to G-code resolution.
     std::pair<double, double> extrude(double dE);
-    std::pair<double, double> retract(double retract_length, double restart_extra);
+    // toolchange: the retraction is a tool change's, which decides the extra length the tool moves back with
+    std::pair<double, double> retract(double retract_length, double restart_extra, bool toolchange);
     std::pair<double, double> unretract();
+    // Marks the extruder primed by the printer itself, as a firmware colour change leaves it: the retraction and its
+    // extra length are dropped with no move, so neither the E the writer sends nor the filament counted as used changes
+    void mark_primed();
     // How much to retract yet before retract_length is reached?
     // The value is quantized to G-code resolution.
     double retract_to_go(double retract_length) const;
@@ -79,6 +84,10 @@ public:
     double retract_restart_extra() const;
     double retract_length_toolchange() const;
     double retract_restart_extra_toolchange() const;
+    // A calibration test's length for this layer; none for the configuration's
+    void set_retract_length(std::optional<double> length);
+    // A calibration test's speed for this layer, rounded as the configuration's is; none for the configuration's
+    void set_retract_speed(std::optional<double> speed);
 
 private:
     // Private constructor to create a key for a search in std::set.
@@ -98,6 +107,12 @@ private:
     double m_retracted{0};
     // When retracted, this value stores the extra amount of priming on deretraction.
     double m_restart_extra{0};
+    // Moves have retracted filament since the extra amount was last set, so the next retract() call sets it.
+    bool m_moves_retracted{false};
+    // The extra amount is a tool change's: later retract() calls may retract further but keep it until the move back.
+    bool m_toolchange_extra{false};
+    // A calibration test's retraction length and speed for the layer being written; none for the configuration's
+    std::optional<double> m_retract_length, m_retract_speed;
     double m_e_per_mm3;
 };
 

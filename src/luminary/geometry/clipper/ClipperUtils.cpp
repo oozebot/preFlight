@@ -36,8 +36,6 @@
 
 namespace
 {
-std::atomic<bool> clipper_version_logged{false};
-
 inline void log_clipper_version() {}
 } // namespace
 #endif
@@ -332,7 +330,6 @@ static ExPolygons PolyTree64ToExPolygons(PolyTree64 &&polytree)
             // Trust PolyTree64 hierarchy, don't reverse based on winding.
             // The PolyTree64 already has IsHole() flags - we should trust that, not area/winding.
             auto contour_path = polypath.Polygon();
-            double area = Clipper2Lib::Area(contour_path);
 
             // DON'T reverse - trust the PolyTree64 structure!
             (*expolygons)[cnt].contour = ClipperPath_to_Polygon(contour_path);
@@ -1671,7 +1668,7 @@ Polylines _clipper_pl_open(ClipType clipType, PathsProvider1 &&subject, PathsPro
     // When using AddOpenSubject, Execute needs a second Paths64 parameter for open path results
     PolyTree64 retval;
     Clipper2Lib::Paths64 open_paths;
-    bool success = clipper.Execute(clipType, Clipper2Lib::FillRule::NonZero, retval, open_paths);
+    clipper.Execute(clipType, Clipper2Lib::FillRule::NonZero, retval, open_paths);
 
     // Convert open paths to Polylines
     Polylines result;
@@ -1806,7 +1803,7 @@ Polylines _clipper_pl_closed(ClipType clipType, PathProvider1 &&subject, PathPro
 
     // Execute and get results as Paths64 (closed polygons)
     Clipper2Lib::Paths64 solution;
-    bool success = clipper.Execute(clipType, Clipper2Lib::FillRule::NonZero, solution);
+    clipper.Execute(clipType, Clipper2Lib::FillRule::NonZero, solution);
 
     // Convert closed polygon results to Polylines by splitting at the first point
     Polylines retval;

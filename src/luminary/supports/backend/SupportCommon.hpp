@@ -11,6 +11,7 @@
 
 #include "luminary/layer/model/Layer.hpp"
 #include "luminary/geometry/contours/Polygon.hpp"
+#include "luminary/geometry/contours/Polyline.hpp"
 #include "luminary/layer/print/Print.hpp"
 #include "luminary/supports/baobab/BaobabSupport.hpp"
 #include "luminary/supports/model/SupportLayer.hpp"
@@ -78,7 +79,128 @@ void generate_support_toolpaths(SupportLayerPtrs &support_layers, const PrintObj
                                 const SupportGeneratorLayersPtr &base_interface_layers, bool baobab = false,
                                 // Per-layer canopy ring footprints (print z in microns): the fill
                                 // grows only inside canopies, so trunk bores stay empty.
-                                const BaobabCanopyFootprints *baobab_canopy_footprints = nullptr);
+                                const BaobabCanopyFootprints *baobab_canopy_footprints = nullptr,
+                                // Records on each support layer the regions the other passes of an
+                                // object with more than one support pass read. Off for an object
+                                // with one pass, where nothing reads them.
+                                bool record_regions = true);
+
+// Removes the parts of the extrusions that lie inside the clip regions, nested collections
+// included; an entity with nothing left is deleted. Two support passes that share a layer use
+// it: the layer merge clips the later pass's extrusions by the earlier pass's islands, and a
+// tree pass clips an earlier layer's extrusions by the islands it absorbed into its own base.
+void clip_extrusion_entities(ExtrusionEntitiesPtr &entities, const ExPolygons &clip_regions);
+
+// What weld_extrusion_entities() did, summed over the paths it looked at.
+struct BlockWeldTotals
+{
+    size_t paths_cut = 0, paths_dropped = 0, cut_ends = 0, joined = 0, through = 0, no_line = 0, slivers = 0;
+    size_t interface_in_block = 0;                      // paths of another role found inside `guard`
+    size_t open_cut = 0;                                // cut paths that were not wall loops
+    double length_before_mm = 0., length_after_mm = 0.; // of the paths cut or dropped
+};
+
+// A kept piece of a cut wall loop, and the entity list it sits in.
+struct WeldPiece
+{
+    ExtrusionEntitiesPtr *container = nullptr;
+    ExtrusionPath *path = nullptr;
+};
+
+// What splice_extrusion_entities() did. `pieces` counts the pieces it was given and `left` the
+// ones that stay in the later layer, whatever the reason. `spliced`, `nested`, `bridged`,
+// `tailed`, `kept_apart` and `edge_dropped_mm` are the counts of splice_into_block(). `broken`
+// counts the strokes that could not be built because their parts did not meet.
+struct BlockSpliceTotals
+{
+    size_t pieces = 0, spliced = 0, nested = 0, bridged = 0, tailed = 0, kept_apart = 0, left = 0, broken = 0;
+    double edge_dropped_mm = 0.;
+};
+
+// Welds the support base paths of a later pass's layer to the layer of an earlier pass they share
+// a z span with, nested collections included. A base path is cut where it enters `region`, what
+// the earlier layer prints, and each cut end runs on inside it, at most `reach`, to the first of
+// `lines`, the earlier layer's extrusions; a path wholly inside is removed. Only paths of the
+// support base role are welded. A path of another role is left as it is, and counted when more
+// than its width lies inside `guard`, the earlier layer's sparse base: the earlier layer gives
+// way to an interface, so none is expected there.
+// A path the weld leaves alone keeps its entity. A kept piece is a copy of its source path with
+// the polyline replaced, so a path that may not be reversed stays one. A loop and a multi-path
+// are welded sub-path by sub-path and what is kept of them becomes paths, with consecutive pieces
+// where one starts at the end of the other together in one multi-path. A collection left empty is
+// deleted; the order of what is kept and a collection's no_sort stand.
+// A base path that is an entity of its own may be a wall loop: one opened by a seam gap, or one
+// that starts with an anchor hook. A cut anchored loop is welded from the first vertex of its
+// loop on, so nothing of the hook is kept and a kept piece runs over the seam gap. With
+// `loop_pieces` given, every kept piece of a cut wall loop is added to it with the list it was put
+// in; both pointers hold until that list or the piece is changed. Every other cut path, the
+// sub-paths of loops and multi-paths included, is counted in `open_cut`.
+void weld_extrusion_entities(ExtrusionEntitiesPtr &entities, const ExPolygons &region, const Polylines &lines,
+                             const ExPolygons &guard, coord_t reach, BlockWeldTotals &totals,
+                             std::vector<WeldPiece> *loop_pieces = nullptr);
+
+// Moves the kept pieces of cut wall loops out of a later pass's layer into the sparse base paths
+// of the earlier layer they were welded to, so a base path runs to the joint, round the piece and
+// on as one extrusion. `pieces` are the ones weld_extrusion_entities() reported for
+// `later_entities`. A piece that enters `keep_out`, what the layer merge clips the later layer by,
+// is left where it is. Spliced into are the base-role paths of `block_entities` that lie in
+// `sparse_base_filled` grown by `fuse`, and the multi-paths of base-role paths meeting end to end
+// of which at least one does; no other multi-path and no loop.
+// A block path the splice does not touch keeps its entity. Every other stroke becomes a
+// multi-path of plain paths, one per part, each with the attributes of the block path or the
+// piece it came from; it takes the place of its block path in that path's own list. A spliced
+// piece is deleted from the later layer, and so is a collection this empties. On return `pieces`
+// holds the pieces that were left.
+void splice_extrusion_entities(ExtrusionEntitiesPtr &block_entities, ExtrusionEntitiesPtr &later_entities,
+                               std::vector<WeldPiece> &pieces, const ExPolygons &sparse_base_filled,
+                               const ExPolygons &keep_out, coord_t fuse, BlockSpliceTotals &totals);
+
+// Total length of the extrusions in mm, nested collections included.
+double extrusion_entities_length_mm(const ExtrusionEntitiesPtr &entities);
+
+// The order in which the support layers of an object with more than one support pass are merged,
+// as indices into `print_zs`, the layers' print z in the order the passes installed them. A layer
+// belongs to the group of the lowest layer it is no more than EPSILON above. The groups come in
+// rising print z and the layers of a group in the order they were installed, so the earliest
+// pass's layer comes first.
+std::vector<size_t> support_layer_merge_order(const std::vector<coordf_t> &print_zs);
+
+// The object's own values of the two settings its support step writes over in the object's config
+// while a pass runs: automatic supports, off for a pass that does not support the automatic
+// overhangs, and the style of the pass.
+struct SupportOwnSettings
+{
+    bool support_material_auto = false;
+    SupportMaterialStyle support_material_style = smsGrid;
+};
+
+// Keeps the object's own support settings while its support step runs. To be made before the step
+// first writes over them and destroyed after it has put them back.
+class SupportOwnSettingsScope
+{
+public:
+    explicit SupportOwnSettingsScope(const PrintObject &object);
+    ~SupportOwnSettingsScope();
+    SupportOwnSettingsScope(const SupportOwnSettingsScope &) = delete;
+    SupportOwnSettingsScope &operator=(const SupportOwnSettingsScope &) = delete;
+
+private:
+    const PrintObject &m_object;
+};
+
+// The keys in which `config` differs from `new_config`. With `own` given, its values are compared
+// for the two support settings instead of the ones in `config`, which are not read.
+t_config_option_keys support_config_diff(const PrintObjectConfig &config, const PrintObjectConfig &new_config,
+                                         const SupportOwnSettings *own);
+
+// The keys in which the object's config differs from `new_config`, safe to call while the object's
+// support step runs: the object's own support settings are compared, not the values a pass wrote
+// over them for its length.
+t_config_option_keys object_config_diff(const PrintObject &object, const PrintObjectConfig &new_config);
+
+// The object's own support style, safe to call while the object's support step runs. A pass writes its own style
+// over the object's for its length, so while the step runs this returns the style kept when the step began.
+SupportMaterialStyle object_support_style(const PrintObject &object);
 
 // Debug census for --debug baobab: hole counts of a layer category's polygons as they stand at
 // `tag`'s pipeline stage, with one detail line per holed layer (hole centroids and, when the

@@ -1,3 +1,7 @@
+#/|/ Copyright (c) preFlight 2025+ oozeBot, LLC
+#/|/
+#/|/ Released under AGPLv3 or higher
+#/|/
 """Cap volumetric flow rate to prevent extruder skipping.
 
 Sample script - adjust the constants below for your hotend and material.

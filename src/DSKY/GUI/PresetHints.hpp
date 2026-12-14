@@ -23,7 +23,8 @@ public:
     // (the current printer, filament and print settigns).
     // This description will be useful for getting a gut feeling for the maximum volumetric
     // print speed achievable with the extruder.
-    static std::string maximum_volumetric_flow_description(const PresetBundle &preset_bundle);
+    // high_flow caps the speeds with the filament's high flow max print speed when it is set.
+    static std::string maximum_volumetric_flow_description(const PresetBundle &preset_bundle, bool high_flow = false);
 
     // Produce a textual description of a recommended thin wall thickness
     // from the provided number of perimeters and the external / internal perimeter width.
@@ -36,4 +37,3 @@ public:
 };
 
 } // namespace Luminary
-

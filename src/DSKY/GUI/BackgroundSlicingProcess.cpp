@@ -38,12 +38,15 @@
 #include "luminary/platform/concurrency/Thread.hpp"
 #include "luminary/core/Prelude.hpp"
 #include "luminary/core/diagnostics/DebugCounters.hpp"
+// The crash report: the slicing thread's fault filters and the taint every wait and free checks first
+#include "luminary/platform/crash/CrashReport.hpp"
 
 #include <cassert>
 #include <stdexcept>
 #include <cctype>
 #include <cerrno>
 #include <cstdlib>
+#include <string_view>
 
 #ifdef _WIN32
 #include <windows.h>
@@ -149,6 +152,7 @@ void BackgroundSlicingProcess::set_temp_output_path(int bed_idx)
 
 BackgroundSlicingProcess::~BackgroundSlicingProcess()
 {
+    // Both return at once while a fault is being recovered: the slicing thread may be parked
     this->stop();
     this->join_background_thread();
 
@@ -283,6 +287,12 @@ void BackgroundSlicingProcess::prepare_preview()
 
 std::shared_ptr<DSKY::PreparedPreview> BackgroundSlicingProcess::take_prepared_preview(std::string &missing_reason)
 {
+    // A slicing thread parked by a fault may hold the mutex: never wait for it
+    if (Luminary::crash::tainted())
+    {
+        missing_reason = "the process hit an internal error";
+        return nullptr;
+    }
     std::scoped_lock<std::mutex> lock(m_mutex);
     if (m_state == STATE_STARTED || m_state == STATE_RUNNING)
     {
@@ -301,6 +311,9 @@ std::shared_ptr<DSKY::PreparedPreview> BackgroundSlicingProcess::take_prepared_p
 
 void BackgroundSlicingProcess::drop_prepared_preview(const char *reason)
 {
+    // A slicing thread parked by a fault may hold the mutex: never wait for it
+    if (Luminary::crash::tainted())
+        return;
     std::scoped_lock<std::mutex> lock(m_mutex);
     if (m_state == STATE_STARTED || m_state == STATE_RUNNING)
         return;
@@ -328,7 +341,6 @@ void BackgroundSlicingProcess::discard_cancelled_preparation()
 
 void BackgroundSlicingProcess::thread_proc()
 {
-    set_current_thread_name("pf_BgSlcPcs");
     name_tbb_thread_pool_threads_set_locale();
 
     // Set "C" locales and enforce OSX QoS level on all threads entering an arena.
@@ -376,6 +388,10 @@ void BackgroundSlicingProcess::thread_proc()
                                                          exception);
             // Cancelled by the user, not internally, thus cleanup() was not called yet.
             // Otherwise cleanup() is called from Print::apply()
+#if defined(PREFLIGHT_CRASH_REPORT) && defined(PREFLIGHT_TEST_HOOKS)
+            // The crash report's test fault on the slicing thread, at the start of the cleanup, with m_mutex held
+            Luminary::crash::crash_test_point("cleanup");
+#endif
             m_print->cleanup();
         }
         m_print->restart();
@@ -427,6 +443,18 @@ static void rethrow_seh_exception(unsigned long win32_seh_catched)
     }
 }
 
+// The hardware faults these wrappers handle go to the crash report, which captures them, then waits for the UI's
+// recovery or ends the process. Under a debugger or with the report switched off at run time it lets them pass on, so
+// the slicing thread never unwinds out of a loop TBB still runs. Only what it hands back as handled reaches the
+// HardCrash rethrow below. A build without the crash report hands back every one as handled: the slice ends with the
+// HardCrash error and the application goes on.
+static int slicing_seh_filter(EXCEPTION_POINTERS *info) throw()
+{
+    if (!is_win32_seh_harware_exception(info->ExceptionRecord->ExceptionCode))
+        return EXCEPTION_CONTINUE_SEARCH;
+    return int(Luminary::crash::slicing_filter(info));
+}
+
 // Wrapper for Win32 structured exceptions. Win32 structured exception blocks and C++ exception blocks cannot be mixed in the same function.
 unsigned long BackgroundSlicingProcess::call_process_seh(std::exception_ptr &ex) throw()
 {
@@ -435,7 +463,7 @@ unsigned long BackgroundSlicingProcess::call_process_seh(std::exception_ptr &ex)
     {
         this->call_process(ex);
     }
-    __except (is_win32_seh_harware_exception(GetExceptionCode()))
+    __except (slicing_seh_filter(GetExceptionInformation()))
     {
         win32_seh_catched = GetExceptionCode();
     }
@@ -459,10 +487,27 @@ void BackgroundSlicingProcess::call_process_seh_throw(std::exception_ptr &ex) th
 }
 #endif // _WIN32
 
+#if !defined(PREFLIGHT_CRASH_REPORT) && defined(PREFLIGHT_TEST_HOOKS) && defined(_WIN32)
+// A build without the crash report has no crash test points: PREFLIGHT_CRASH_TEST=av_write@slice writes through a
+// null pointer on the slicing thread at the start of every slice, inside the handler above.
+static __declspec(noinline) void crash_test_slicing_fault()
+{
+    char spec[32] = {0};
+    if (::GetEnvironmentVariableA("PREFLIGHT_CRASH_TEST", spec, sizeof(spec)) == 0 ||
+        std::string_view(spec) != "av_write@slice")
+        return;
+    static volatile int *volatile target = nullptr;
+    *target = 1;
+}
+#endif
+
 void BackgroundSlicingProcess::call_process(std::exception_ptr &ex) throw()
 {
     try
     {
+#if !defined(PREFLIGHT_CRASH_REPORT) && defined(PREFLIGHT_TEST_HOOKS) && defined(_WIN32)
+        crash_test_slicing_fault();
+#endif
         assert(m_print != nullptr);
         switch (m_print->technology())
         {
@@ -476,12 +521,34 @@ void BackgroundSlicingProcess::call_process(std::exception_ptr &ex) throw()
     }
     catch (CanceledException & /* ex */)
     {
+#if defined(PREFLIGHT_CRASH_REPORT) && defined(PREFLIGHT_TEST_HOOKS)
+        // The crash report's test fault where the slicing thread notices a cancel
+        Luminary::crash::crash_test_point("cancel");
+#endif
         // Canceled, this is all right.
         assert(m_print->canceled());
         ex = std::current_exception();
     }
     catch (...)
     {
+        // An exception of a type preFlight does not throw itself (a container's std::out_of_range, a bad_alloc)
+        // also leaves a guard report in the crash folder; preFlight's own errors are expected. The slice ends with
+        // its error either way.
+        try
+        {
+            throw;
+        }
+        catch (const Luminary::Exception &)
+        {
+        }
+        catch (const std::exception &e)
+        {
+            Luminary::crash::report_cpp_exception_guarded(typeid(e).name(), e.what());
+        }
+        catch (...)
+        {
+            Luminary::crash::report_cpp_exception_guarded("unknown", "");
+        }
         ex = std::current_exception();
     }
 }
@@ -494,7 +561,7 @@ unsigned long BackgroundSlicingProcess::thread_proc_safe_seh() throw()
     {
         this->thread_proc_safe();
     }
-    __except (is_win32_seh_harware_exception(GetExceptionCode()))
+    __except (slicing_seh_filter(GetExceptionInformation()))
     {
         win32_seh_catched = GetExceptionCode();
     }
@@ -532,6 +599,9 @@ void BackgroundSlicingProcess::thread_proc_safe() throw()
 
 void BackgroundSlicingProcess::join_background_thread()
 {
+    // A fault being recovered may have parked the slicing thread: never wait for it
+    if (Luminary::crash::tainted())
+        return;
     std::unique_lock<std::mutex> lck(m_mutex);
     if (m_state == STATE_INITIAL)
     {
@@ -553,6 +623,9 @@ void BackgroundSlicingProcess::join_background_thread()
 
 bool BackgroundSlicingProcess::start()
 {
+    // No slice starts on a process a fault has damaged
+    if (Luminary::crash::tainted())
+        return false;
     if (m_print->empty())
         // The print is empty (no object in Model, or all objects are out of the print bed).
         return false;
@@ -569,15 +642,15 @@ bool BackgroundSlicingProcess::start()
     {
         // The worker thread is not running yet. Start it.
         assert(!m_thread.joinable());
-        m_thread = create_thread(
-            [this]
-            {
+        m_thread = create_thread("pf_BgSlcPcs",
+                                 [this]
+                                 {
 #ifdef _WIN32
-                this->thread_proc_safe_seh_throw();
+                                     this->thread_proc_safe_seh_throw();
 #else  // _WIN32
                 this->thread_proc_safe();
 #endif // _WIN32
-            });
+                                 });
         // Wait until the worker thread is ready to execute the background processing task.
         m_condition.wait(lck, [this]() { return m_state == STATE_IDLE; });
     }
@@ -631,6 +704,9 @@ size_t BackgroundSlicingProcess::preview_detail_threshold(const AppConfig *confi
 // To be called on the UI thread.
 bool BackgroundSlicingProcess::stop()
 {
+    // A fault being recovered may have parked the slicing thread, which then never reaches the cancelled state
+    if (Luminary::crash::tainted())
+        return false;
     // m_print->state_mutex() shall NOT be held. Unfortunately there is no interface to test for it.
     std::unique_lock<std::mutex> lck(m_mutex);
     if (m_state == STATE_INITIAL)
@@ -664,6 +740,9 @@ bool BackgroundSlicingProcess::stop()
 
 bool BackgroundSlicingProcess::reset()
 {
+    // While a fault is being recovered the print's objects may still be in use: nothing is freed
+    if (Luminary::crash::tainted())
+        return false;
     bool stopped = this->stop();
     this->reset_export();
     m_print->clear();
@@ -672,11 +751,21 @@ bool BackgroundSlicingProcess::reset()
     return stopped;
 }
 
+void BackgroundSlicingProcess::cancel_without_waiting()
+{
+    // A plain store the slicing thread polls; an internal cancel posts no completion event
+    if (m_print != nullptr)
+        m_print->cancel_internal();
+}
+
 // To be called by Print::apply() on the UI thread through the Print::m_cancel_callback to stop the background
 // processing before changing any data of running or finalized milestones.
 // This function shall not trigger any UI update through the wxWidgets event.
 void BackgroundSlicingProcess::stop_internal()
 {
+    // A fault being recovered may have parked the slicing thread: never wait for it
+    if (Luminary::crash::tainted())
+        return;
     // m_print->state_mutex() shall be held. Unfortunately there is no interface to test for it.
     if (m_state == STATE_IDLE)
         // The worker thread is waiting on m_mutex/m_condition for wake up. The following lock of the mutex would block.
@@ -784,6 +873,9 @@ Print::ApplyStatus BackgroundSlicingProcess::apply(const Model &model, const Dyn
                                                    std::vector<std::string> *warnings, bool release_memory)
 {
     assert(m_print != nullptr);
+    // While a fault is being recovered the print is left as it is: an apply could wait on a parked slicing thread
+    if (Luminary::crash::tainted())
+        return PrintBase::APPLY_STATUS_UNCHANGED;
     assert(config.opt_enum<PrinterTechnology>("printer_technology") == m_print->technology());
 #ifdef PREFLIGHT_PYTHON_PREPROCESSOR
     // Read preprocessing config from AppConfig on the UI thread (thread-safe)
@@ -901,8 +993,16 @@ bool BackgroundSlicingProcess::invalidate_all_steps()
     return m_step_state.invalidate_all([this]() { this->stop_internal(); });
 }
 
+// After a fault no G-code is written or uploaded: it may come from damaged memory
+static void throw_if_crash_tainted()
+{
+    if (Luminary::crash::tainted())
+        throw Luminary::ExportError(_u8L("No G-code is exported after an internal error."));
+}
+
 void BackgroundSlicingProcess::direct_export_gcode(const std::string &path, bool path_on_removable_media)
 {
+    throw_if_crash_tainted();
     // Perform the final post-processing of the export path by applying the print statistics over the file name.
     std::string export_path = m_fff_print->print_statistics().finalize_output_path(path);
 
@@ -959,6 +1059,7 @@ void BackgroundSlicingProcess::direct_export_gcode(const std::string &path, bool
 // and sets the source path on the upload job so it's ready for enqueue().
 void BackgroundSlicingProcess::direct_prepare_upload(Luminary::PrintHostJob &upload_job)
 {
+    throw_if_crash_tainted();
     if (!m_gcode_result || !m_gcode_result->gcode_object)
         throw Luminary::ExportError("No G-code available for upload. Please slice the model first.");
 
@@ -1023,6 +1124,7 @@ void BackgroundSlicingProcess::direct_prepare_upload(Luminary::PrintHostJob &upl
 // works on its own copy rather than on a buffer a re-slice could replace meanwhile.
 std::string BackgroundSlicingProcess::copy_gcode_text() const
 {
+    throw_if_crash_tainted();
     if (m_gcode_result == nullptr || m_gcode_result->gcode_object == nullptr)
         throw Luminary::ExportError("No G-code available for export");
     return m_gcode_result->gcode_object->text_buffer();
@@ -1036,6 +1138,7 @@ double BackgroundSlicingProcess::preprocessing_timeout_seconds() const
 // Write the final G-code to target location (possibly a SD card).
 void BackgroundSlicingProcess::finalize_gcode(const std::string &path, const bool path_on_removable_media)
 {
+    throw_if_crash_tainted();
     m_print->set_status(95, _u8L("Running post-processing scripts"));
 
     // Perform the final post-processing of the export path by applying the print statistics over the file name.

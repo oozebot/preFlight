@@ -339,17 +339,10 @@ public:
         // Calculates this block's trapezoid
         void calculate_trapezoid();
 
-        // Marlin and RRF can't execute segments faster than ~20-25ms due to:
-        // - MIN_STEPS_PER_SEGMENT (minimum 6 steps before moving)
-        // - min_segment_time_us (M205 B parameter, typically 20000us)
-        // Short segments (dense infill, arc linearization) get stretched to this minimum.
-        static constexpr float MIN_SEGMENT_TIME_SEC = 0.016f; // 16ms
-
         float time() const
         {
-            const float calculated = trapezoid.acceleration_time(feedrate_profile.entry, acceleration) +
-                                     trapezoid.cruise_time() + trapezoid.deceleration_time(distance, acceleration);
-            return std::max(calculated, MIN_SEGMENT_TIME_SEC);
+            return trapezoid.acceleration_time(feedrate_profile.entry, acceleration) + trapezoid.cruise_time() +
+                   trapezoid.deceleration_time(distance, acceleration);
         }
     };
 
@@ -579,7 +572,7 @@ private:
     float m_klipper_scv{5.0f};                  // Current square_corner_velocity for JD recalculation
     float m_klipper_minimum_cruise_ratio{0.5f}; // Current minimum_cruise_ratio
 
-    float m_time_compensation{0.0f}; // 0% default (16ms min segment time handles most correction)
+    float m_time_compensation{0.0f}; // machine_time_compensation as a fraction
 
     FirmwareRetractionConfig m_firmware_retraction;
 
@@ -939,6 +932,11 @@ private:
     void set_acceleration(PrintEstimatedStatistics::ETimeMode mode, float value);
     float get_travel_acceleration(PrintEstimatedStatistics::ETimeMode mode) const;
     void set_travel_acceleration(PrintEstimatedStatistics::ETimeMode mode, float value);
+    // Sets the acceleration a travel starts at and the ceiling that holds it in one time mode. It is called after the
+    // print's acceleration and ceiling of that mode are set: on a firmware with one acceleration command for printing
+    // and travel the travel takes them. Elsewhere the ceiling is max_travel_acceleration, and the travel starts at it,
+    // or at the built-in travel acceleration where it is 0.
+    void start_travel_acceleration(size_t mode, float max_travel_acceleration);
     float get_filament_load_time(size_t extruder_id);
     float get_filament_unload_time(size_t extruder_id);
 

@@ -41,6 +41,7 @@
 #include "luminary/geometry/surface/SurfaceCollection.hpp"
 #include "luminary/platform/paths/Paths.hpp"
 #include "luminary/core/Prelude.hpp"
+#include "luminary/core/diagnostics/DebugCounters.hpp"
 #include "luminary/core/diagnostics/DebugOutput.hpp"
 #include "luminary/toolpath/diagnostics/DebugFingerprint.hpp"
 
@@ -276,7 +277,7 @@ static void connect_layer_slices(Layer &below, Layer &above, const Clipper2Lib::
                     assert(j >= 0 && j < m_above.lslices_ex.size());
                     // Subtract area of holes from the area of outer contour.
                     double area = Clipper2Lib::Area(polynode.Polygon());
-                    for (int icontour = 0; icontour < polynode.Count(); ++icontour)
+                    for (size_t icontour = 0; icontour < polynode.Count(); ++icontour)
                         area -= Clipper2Lib::Area(polynode[icontour]->Polygon());
                     // Store the links and area into the contours.
                     LayerSlice::Links &links_below = m_below.lslices_ex[i].overlaps_above;
@@ -368,7 +369,7 @@ static void connect_layer_slices(Layer &below, Layer &above, const Clipper2Lib::
                     assert(j == -2);
                 return false;
             };
-            for (int icontour = 0; icontour <= polynode.Count(); ++icontour)
+            for (size_t icontour = 0; icontour <= polynode.Count(); ++icontour)
             {
                 const Clipper2Lib::Path64 &contour = icontour == 0 ? polynode.Polygon()
                                                                    : polynode[icontour - 1]->Polygon();
@@ -417,7 +418,7 @@ static void connect_layer_slices(Layer &below, Layer &above, const Clipper2Lib::
                     else
                         ++it->count;
                 };
-                for (int icontour = 0; icontour <= polynode.Count(); ++icontour)
+                for (size_t icontour = 0; icontour <= polynode.Count(); ++icontour)
                 {
                     const Clipper2Lib::Path64 &contour = icontour == 0 ? polynode.Polygon()
                                                                        : polynode[icontour - 1]->Polygon();
@@ -734,27 +735,149 @@ inline bool has_compatible_dynamic_overhang_speed(const PrintRegionConfig &confi
                                                 other_config.enable_dynamic_overhang_speeds;
     if (dynamic_overhang_speed_compatibility && config.enable_dynamic_overhang_speeds)
     {
-        dynamic_overhang_speed_compatibility = config.overhang_speed_0 == other_config.overhang_speed_0 &&
-                                               config.overhang_speed_1 == other_config.overhang_speed_1 &&
-                                               config.overhang_speed_2 == other_config.overhang_speed_2 &&
-                                               config.overhang_speed_3 == other_config.overhang_speed_3;
+        dynamic_overhang_speed_compatibility =
+            config.overhang_speed_0 == other_config.overhang_speed_0 &&
+            config.overhang_speed_1 == other_config.overhang_speed_1 &&
+            config.overhang_speed_2 == other_config.overhang_speed_2 &&
+            config.overhang_speed_3 == other_config.overhang_speed_3 &&
+            config.external_overhang_speed_0 == other_config.external_overhang_speed_0 &&
+            config.external_overhang_speed_1 == other_config.external_overhang_speed_1 &&
+            config.external_overhang_speed_2 == other_config.external_overhang_speed_2 &&
+            config.external_overhang_speed_3 == other_config.external_overhang_speed_3;
     }
 
     return dynamic_overhang_speed_compatibility;
 }
 
-// If there is any incompatibility, separate LayerRegions have to be created.
-inline bool has_compatible_layer_regions(const PrintRegionConfig &config, const PrintRegionConfig &other_config)
+// The first wall settings two regions must share to have their walls generated together: the
+// extruder, the count, the wall speeds, the overhang detection, the width, the order, the infill
+// overlap and the dynamic overhang speeds.
+static bool share_wall_basics(const PrintRegionConfig &config, const PrintRegionConfig &other_config)
 {
     return config.perimeter_extruder == other_config.perimeter_extruder &&
            config.perimeters == other_config.perimeters && config.perimeter_speed == other_config.perimeter_speed &&
            config.external_perimeter_speed == other_config.external_perimeter_speed &&
+           config.overhang_perimeter_speed == other_config.overhang_perimeter_speed &&
+           config.overhang_external_perimeter_speed == other_config.overhang_external_perimeter_speed &&
            config.overhangs == other_config.overhangs &&
            config.opt_serialize("perimeter_extrusion_width") ==
                other_config.opt_serialize("perimeter_extrusion_width") &&
            config.external_perimeters_first == other_config.external_perimeters_first &&
            config.infill_overlap == other_config.infill_overlap &&
            has_compatible_dynamic_overhang_speed(config, other_config);
+}
+
+// The name of the first wall setting the two regions do not share, in a fixed order, or nullptr
+// when they share every one. A group's settings count only while the group's switch is on.
+// External linkage so the unit tests can call it.
+const char *wall_setting_that_differs(const PrintRegionConfig &config, const PrintRegionConfig &other_config)
+{
+    if (!(config.external_perimeter_extrusion_width == other_config.external_perimeter_extrusion_width))
+        return "external_perimeter_extrusion_width";
+    if (!(config.external_perimeter_overlap == other_config.external_perimeter_overlap))
+        return "external_perimeter_overlap";
+    if (!(config.perimeter_perimeter_overlap == other_config.perimeter_perimeter_overlap))
+        return "perimeter_perimeter_overlap";
+    if (!(config.max_perimeter_width == other_config.max_perimeter_width))
+        return "max_perimeter_width";
+    if (!(config.perimeter_compression == other_config.perimeter_compression))
+        return "perimeter_compression";
+    if (!(config.thin_wall_precision == other_config.thin_wall_precision))
+        return "thin_wall_precision";
+    if (!(config.top_one_perimeter_type == other_config.top_one_perimeter_type))
+        return "top_one_perimeter_type";
+    if (!(config.only_one_perimeter_first_layer == other_config.only_one_perimeter_first_layer))
+        return "only_one_perimeter_first_layer";
+    if (!(config.extra_perimeters_on_overhangs == other_config.extra_perimeters_on_overhangs))
+        return "extra_perimeters_on_overhangs";
+    if (!(config.small_perimeter_speed == other_config.small_perimeter_speed))
+        return "small_perimeter_speed";
+    if (!(config.small_perimeter_diameter == other_config.small_perimeter_diameter))
+        return "small_perimeter_diameter";
+    if (!(config.print_flow_ratio == other_config.print_flow_ratio))
+        return "print_flow_ratio";
+    if (!(config.seam_type == other_config.seam_type))
+        return "seam_type";
+    if (!(config.scarf_seam_placement == other_config.scarf_seam_placement))
+        return "scarf_seam_placement";
+    if (!(config.interlock_perimeters_enabled == other_config.interlock_perimeters_enabled))
+        return "interlock_perimeters_enabled";
+    if (!(config.serpentine_enabled == other_config.serpentine_enabled))
+        return "serpentine_enabled";
+
+    // The four switches are equal from here on, so one region's switch decides for both.
+    if (config.seam_type.value != sntRegular)
+    {
+        if (!(config.seam_notch_width == other_config.seam_notch_width))
+            return "seam_notch_width";
+        if (!(config.seam_notch_angle == other_config.seam_notch_angle))
+            return "seam_notch_angle";
+    }
+    if (config.scarf_seam_placement.value != ScarfSeamPlacement::nowhere)
+    {
+        if (!(config.scarf_seam_only_on_smooth == other_config.scarf_seam_only_on_smooth))
+            return "scarf_seam_only_on_smooth";
+        if (!(config.scarf_seam_start_height == other_config.scarf_seam_start_height))
+            return "scarf_seam_start_height";
+        if (!(config.scarf_seam_entire_loop == other_config.scarf_seam_entire_loop))
+            return "scarf_seam_entire_loop";
+        if (!(config.scarf_seam_length == other_config.scarf_seam_length))
+            return "scarf_seam_length";
+        if (!(config.scarf_seam_max_segment_length == other_config.scarf_seam_max_segment_length))
+            return "scarf_seam_max_segment_length";
+        if (!(config.scarf_seam_on_inner_perimeters == other_config.scarf_seam_on_inner_perimeters))
+            return "scarf_seam_on_inner_perimeters";
+    }
+    if (config.interlock_perimeters_enabled.value)
+    {
+        if (!(config.interlock_perimeter_count == other_config.interlock_perimeter_count))
+            return "interlock_perimeter_count";
+        if (!(config.interlock_regular_perimeters == other_config.interlock_regular_perimeters))
+            return "interlock_regular_perimeters";
+        if (!(config.interlock_solid_layers_top == other_config.interlock_solid_layers_top))
+            return "interlock_solid_layers_top";
+        if (!(config.interlock_solid_layers_bottom == other_config.interlock_solid_layers_bottom))
+            return "interlock_solid_layers_bottom";
+        if (!(config.interlock_perimeter_overlap == other_config.interlock_perimeter_overlap))
+            return "interlock_perimeter_overlap";
+        if (!(config.interlocking_perimeter_extruder == other_config.interlocking_perimeter_extruder))
+            return "interlocking_perimeter_extruder";
+        if (!(config.interlock_flow_detection == other_config.interlock_flow_detection))
+            return "interlock_flow_detection";
+    }
+    if (config.serpentine_enabled.value)
+    {
+        if (!(config.serpentine_extrusion_width == other_config.serpentine_extrusion_width))
+            return "serpentine_extrusion_width";
+        if (!(config.serpentine_overlap == other_config.serpentine_overlap))
+            return "serpentine_overlap";
+        if (!(config.serpentine_max_bead == other_config.serpentine_max_bead))
+            return "serpentine_max_bead";
+        if (!(config.serpentine_relaxed == other_config.serpentine_relaxed))
+            return "serpentine_relaxed";
+        if (!(config.serpentine_spacing == other_config.serpentine_spacing))
+            return "serpentine_spacing";
+        if (!(config.serpentine_outer_loop == other_config.serpentine_outer_loop))
+            return "serpentine_outer_loop";
+        if (!(config.serpentine_limit_depth == other_config.serpentine_limit_depth))
+            return "serpentine_limit_depth";
+        if (!(config.serpentine_depth == other_config.serpentine_depth))
+            return "serpentine_depth";
+        if (!(config.serpentine_solid_surfaces == other_config.serpentine_solid_surfaces))
+            return "serpentine_solid_surfaces";
+        if (!(config.serpentine_ridges == other_config.serpentine_ridges))
+            return "serpentine_ridges";
+        if (!(config.serpentine_aim == other_config.serpentine_aim))
+            return "serpentine_aim";
+    }
+    return nullptr;
+}
+
+// Two regions of a layer have their walls generated together only when this holds; otherwise
+// separate LayerRegions have to be created. External linkage so the unit tests can call it.
+bool has_compatible_layer_regions(const PrintRegionConfig &config, const PrintRegionConfig &other_config)
+{
+    return share_wall_basics(config, other_config) && wall_setting_that_differs(config, other_config) == nullptr;
 }
 
 // Here the perimeters are created cummulatively for all layer regions sharing the same parameters influencing the perimeters.
@@ -882,6 +1005,18 @@ void Layer::make_perimeters()
                 continue;
             }
 
+            // Count each test of the group's first region against a later region that is equal in the
+            // first wall settings and differs in a wall setting.
+            if (share_wall_basics(curr_config, next_config))
+            {
+                if (const char *setting = wall_setting_that_differs(curr_config, next_config); setting != nullptr)
+                {
+                    DBG_COUNT("WALL_REGIONS_KEPT_APART");
+                    dbg_log(DBG_PERIMETERS, this->print_z, "PERIM",
+                            "WALL_APART layer=%zu region=%zu other=%zu setting=%s", this->id(), curr_region_id,
+                            next_region_id, setting);
+                }
+            }
             if (!has_compatible_layer_regions(curr_config, next_config))
             {
                 continue;
@@ -1040,6 +1175,11 @@ void Layer::check_generated_widths_against_warning(const bool include_perimeters
         return {nozzle, pct, std::lround(pct)};
     };
 
+    // A Max volumetric flow test widens its object's outer wall past the maximum on purpose, on every layer above the
+    // object's first, so such a wall is passed over there and the layer is counted
+    const bool outer_wall_owned = this->id() > 0 && print_object->calibration_owns_wall_width();
+    bool outer_wall_passed_over = false;
+
     // Interlocking perimeters are exempt: their wide bonding beads are the pattern's structure.
     // A fills tree mixes sparse and solid roles printed by possibly different extruders, so the
     // limit is picked per path role. A width is compared as the warning reports it, as a whole
@@ -1064,8 +1204,21 @@ void Layer::check_generated_widths_against_warning(const bool include_perimeters
                                           !path.role().has(ExtrusionRoleModifier::Solid)
                                       ? *sparse_alt
                                       : primary;
-            if (const float w = path.width(); std::lround(100. * double(w) / l.nozzle) > l.limit_pct)
+            // A Bridge infill strand is compared by the width its flow fills at its height, so a strand the bridge
+            // fit draws a little wider than its flow fills raises nothing.
+            const float w = path.role() == ExtrusionRole::BridgeInfill && path.height() > 0.f
+                                ? float(path.mm3_per_mm() / double(path.height()) +
+                                        double(path.height()) * (1. - 0.25 * PI))
+                                : path.width();
+            if (std::lround(100. * double(w) / l.nozzle) > l.limit_pct)
             {
+                // The outer wall, overhanging or not, and never a Serpentine fill
+                if (outer_wall_owned && path.role().is_external_perimeter() &&
+                    !path.role().has(ExtrusionRoleModifier::Serpentine))
+                {
+                    outer_wall_passed_over = true;
+                    return false;
+                }
                 print_object->warn_on_width_overrun(w, l.nozzle, l.warn_pct, this->print_z);
                 return true;
             }
@@ -1096,10 +1249,12 @@ void Layer::check_generated_widths_against_warning(const bool include_perimeters
         const WidthLimit solid = limit_for(region_config.solid_infill_extruder);
         const WidthLimit sparse = limit_for(region_config.infill_extruder);
         if (include_perimeters && scan(layerm->perimeters(), limit_for(region_config.perimeter_extruder), nullptr))
-            return;
+            break;
         if (scan(layerm->fills(), solid, &sparse))
-            return;
+            break;
     }
+    if (outer_wall_passed_over)
+        DBG_COUNT("CAL_WIDTH_WARNING_OWNED");
 }
 
 void Layer::sort_perimeters_into_islands(

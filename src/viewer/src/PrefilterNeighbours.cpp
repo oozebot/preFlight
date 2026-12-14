@@ -3,6 +3,7 @@
 ///|/ Released under AGPLv3 or higher
 ///|/
 #include "PrefilterNeighbours.hpp"
+#include "PoolThreads.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -137,25 +138,10 @@ unsigned parallel_for(size_t count, unsigned threads, const Work &work, const St
     };
 
     const size_t helpers = std::min<size_t>(std::max(threads, 1u), count) - (count > 0 ? 1 : 0);
-    std::vector<std::thread> pool;
-    pool.reserve(helpers);
-    for (size_t t = 0; t < helpers; ++t)
-    {
-        try
-        {
-            pool.emplace_back(worker, false);
-        }
-        catch (...)
-        {
-            break;
-        }
-    }
-    worker(true);
-    for (std::thread &thread : pool)
-        thread.join();
+    const size_t started = run_on_pool(helpers, [&worker](bool calling) { worker(calling); });
     if (error)
         std::rethrow_exception(error);
-    return static_cast<unsigned>(pool.size()) + 1;
+    return static_cast<unsigned>(started) + 1;
 }
 
 // The grid of one layer's wall segments; a segment is entered in every cell its points, sampled every half cell
@@ -358,6 +344,20 @@ Nearest search(const std::vector<Segment> &segs, const std::vector<uint8_t> &ope
                          });
     }
     return nearest;
+}
+
+// A wall segment's has_delta: 0 while it has no offset, else whether the bead it is from continues its surface
+constexpr uint8_t DELTA_MATCHED = 1;
+constexpr uint8_t DELTA_UNMATCHED = 2;
+
+// The bits a wall segment puts on its end vertex: its covered sides (the sides that are not open, two places up,
+// past the wall and found bits) and whether its offset is unmatched
+uint8_t segment_flags(uint8_t open, uint8_t has_delta)
+{
+    static_assert(PREFILTER_FLAG_COVERED_RIGHT == PREFILTER_OPEN_RIGHT << 2 &&
+                  PREFILTER_FLAG_COVERED_LEFT == PREFILTER_OPEN_LEFT << 2);
+    const uint8_t covered = static_cast<uint8_t>((~open & (PREFILTER_OPEN_RIGHT | PREFILTER_OPEN_LEFT)) << 2);
+    return has_delta == DELTA_UNMATCHED ? static_cast<uint8_t>(covered | PREFILTER_FLAG_UNMATCHED) : covered;
 }
 
 // The offset of vertex v from its adjacent wall segments (the incoming one first), written into data with its flags
@@ -581,6 +581,8 @@ PrefilterNeighbourData compute_prefilter_neighbours(const PrefilterVertexView &v
     // Per segment: the offset to the bead above, else minus the offset to the bead below
     std::vector<double> delta(segs.size(), 0.0);
     std::vector<uint8_t> has_delta(segs.size(), 0);
+    // Per segment: its open sides
+    std::vector<uint8_t> open;
     if (!segs.empty())
     {
         const LayerSegments by_layer = layer_segments(segs, layers_count);
@@ -651,11 +653,11 @@ PrefilterNeighbourData compute_prefilter_neighbours(const PrefilterVertexView &v
         // Every layer's grid, then every segment's open sides, before any search reads them: a search reads the open
         // sides of other layers' segments
         const std::vector<LayerGrid> grids = build_grids(segs, by_layer, vertices, thread_count);
-        const std::vector<uint8_t> open = open_sides_by_segment(segs, by_layer, grids, vertices, thread_count);
+        open = open_sides_by_segment(segs, by_layer, grids, vertices, thread_count);
 
         // A layer's segments are written only by the thread searching that layer, and its unmatched segments are
-        // added once. The grids, the open sides, the layer lists and the other per-layer data are released when this
-        // block ends, before the per-vertex result is allocated.
+        // added once. The grids, the layer lists and the other per-layer data are released when this block ends,
+        // before the per-vertex result is allocated.
         std::atomic<size_t> unmatched{0};
         double reported = 0.0;
         data.search_threads = parallel_for(
@@ -681,8 +683,8 @@ PrefilterNeighbourData compute_prefilter_neighbours(const PrefilterVertexView &v
                         delta[si] = -down.any_offset;
                     else
                         continue;
-                    has_delta[si] = 1;
-                    if (!up.surface && !down.surface)
+                    has_delta[si] = up.surface || down.surface ? DELTA_MATCHED : DELTA_UNMATCHED;
+                    if (has_delta[si] == DELTA_UNMATCHED)
                         ++layer_unmatched;
                 }
                 unmatched += layer_unmatched;
@@ -716,10 +718,15 @@ PrefilterNeighbourData compute_prefilter_neighbours(const PrefilterVertexView &v
             adjacent[adjacent_count++] = static_cast<uint32_t>(i - 1);
         adjacent[adjacent_count++] = static_cast<uint32_t>(i);
         write_vertex(segs, delta, has_delta, adjacent, adjacent_count, k, data);
+        // A segment's own bits go on its end vertex alone, so the segment reads its own and not its
+        // neighbour's: vertex k takes those of the segment that ends there
+        if (adjacent_count == 2)
+            data.flags[k] |= segment_flags(open[i - 1], has_delta[i - 1]);
         if (i + 1 == segs.size() || size_t(segs[i + 1].start) != k + 1)
         {
             const uint32_t incoming = static_cast<uint32_t>(i);
             write_vertex(segs, delta, has_delta, &incoming, 1, k + 1, data);
+            data.flags[k + 1] |= segment_flags(open[i], has_delta[i]);
         }
     }
     return data;

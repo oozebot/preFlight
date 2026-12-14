@@ -14,6 +14,9 @@ real contract and never from a hand-maintained copy of it:
     the IDE shows are the same string.
   - The headers that define the C++ enums the module exposes: numeric values.
   - src/luminary/config/catalog/PrintConfig.hpp: the Settings class keys.
+  - version.inc beside this script: the preFlight version named in the stub's
+    header, unless --version gives it. The script API version in the header is
+    s_api_version from the bindings source.
 
 A public binding without a conforming docstring is a build error, so the stub
 cannot drift from the module.
@@ -28,7 +31,7 @@ Docstring grammar (the last string-literal argument of the binding call):
 Usage:
   build_stubs.py --config <PrintConfig.hpp> --bindings <PreProcessor.cpp>
                  --enum-header <hpp> [--enum-header <hpp> ...]
-                 --out <dir> [--out <dir> ...]
+                 --out <dir> [--out <dir> ...] [--version <x.y.z>]
 """
 
 import argparse
@@ -40,23 +43,26 @@ import sys
 # Settings class (PrintConfig.hpp)
 # ---------------------------------------------------------------------------
 
+# The comment is the format of the string the option serializes to. Only a list of strings is
+# semicolon separated; every other list is comma separated.
 TYPE_MAP = {
     "ConfigOptionFloat": "str  # float",
     "ConfigOptionInt": "str  # int",
     "ConfigOptionBool": "str  # bool (0/1)",
     "ConfigOptionString": "str",
-    "ConfigOptionStrings": "str  # semicolon-separated",
-    "ConfigOptionFloats": "str  # semicolon-separated floats",
-    "ConfigOptionInts": "str  # semicolon-separated ints",
-    "ConfigOptionBools": "str  # semicolon-separated bools",
+    "ConfigOptionStrings": "str  # semicolon-separated strings",
+    "ConfigOptionFloats": "str  # comma-separated floats",
+    "ConfigOptionInts": "str  # comma-separated ints",
+    "ConfigOptionBools": "str  # comma-separated bools (0/1)",
     "ConfigOptionPercent": "str  # percentage",
-    "ConfigOptionPercents": "str  # semicolon-separated percentages",
+    "ConfigOptionPercents": "str  # comma-separated percentages",
     "ConfigOptionFloatOrPercent": "str  # float or percentage",
-    "ConfigOptionPoints": "str  # coordinate pairs",
+    "ConfigOptionPoints": "str  # comma-separated XxY points",
     "ConfigOptionEnum": "str  # enum name",
-    "ConfigOptionEnums": "str  # semicolon-separated enum names",
-    "ConfigOptionFloatsOrPercentsNullable": "str",
-    "ConfigOptionIntsNullable": "str",
+    "ConfigOptionEnums": "str  # comma-separated enum names",
+    "ConfigOptionFloatsOrPercentsNullable": "str  # comma-separated floats or percentages, nil when unset",
+    "ConfigOptionIntsNullable": "str  # comma-separated ints, nil when unset",
+    "ConfigOptionFloatsNullable": "str  # comma-separated floats, nil when unset",
 }
 
 PRINT_CONFIG_CLASSES = {
@@ -71,6 +77,7 @@ PRINT_CONFIG_CLASSES = {
 def extract_options(hpp_content):
     """Extract config option names and types from PrintConfig.hpp."""
     options = []
+    unparsed = []
     pattern = r'PRINT_CONFIG_CLASS_(?:DERIVED_)?DEFINE\d*\(\s*(\w+)'
 
     for match in re.finditer(pattern, hpp_content):
@@ -92,13 +99,19 @@ def extract_options(hpp_content):
                     break
 
         # clang-format may break a pair after its opening parenthesis, so allow whitespace there.
-        opt_pattern = r'\(\s*(\w+),\s*([a-z_][a-z_0-9]*)\s*\)'
-        for opt_match in re.finditer(opt_pattern, block):
-            opt_type = opt_match.group(1)
-            opt_name = opt_match.group(2)
-            if opt_type.startswith("ConfigOption"):
-                options.append((opt_type, opt_name))
+        # An enum option names its enum as a template argument.
+        opt_pattern = re.compile(r'\(\s*(ConfigOption\w*(?:<\w+>)?),\s*([a-z_][a-z_0-9]*)\s*\)')
+        # Every pair that opens with an option type has to parse: a pair that is skipped is a
+        # setting the stub does not declare.
+        for start in re.finditer(r'\(\s*ConfigOption', block):
+            opt_match = opt_pattern.match(block, start.start())
+            if not opt_match:
+                unparsed.append(f"{class_name}: {' '.join(block[start.start():start.start() + 70].split())}")
+                continue
+            options.append((opt_match.group(1), opt_match.group(2)))
 
+    if unparsed:
+        raise StubError("config option pairs in PrintConfig.hpp that do not parse:\n  - " + "\n  - ".join(unparsed))
     return options
 
 
@@ -119,11 +132,16 @@ def generate_settings_class(options):
         if opt_name not in seen:
             seen[opt_name] = opt_type
 
+    untyped = []
     for opt_name in sorted(seen.keys()):
         base_type = re.sub(r'<\w+>', '', seen[opt_name])
-        type_hint = TYPE_MAP.get(base_type, "str")
-        lines.append(f'    {opt_name}: {type_hint}')
+        if base_type not in TYPE_MAP:
+            untyped.append(f"{opt_name}: {base_type}")
+            continue
+        lines.append(f'    {opt_name}: {TYPE_MAP[base_type]}')
 
+    if untyped:
+        raise StubError("config option types with no TYPE_MAP row:\n  - " + "\n  - ".join(untyped))
     return '\n'.join(lines)
 
 
@@ -612,13 +630,41 @@ def parse_module(src, headers):
 
 
 # ---------------------------------------------------------------------------
+# Versions named in the stub header
+# ---------------------------------------------------------------------------
+
+def read_version_inc(path):
+    """Return PREFLIGHT_VERSION from version.inc, or None when the file or the line is missing."""
+    try:
+        with open(path, 'r', encoding='utf-8') as f:
+            content = f.read()
+    except OSError:
+        return None
+    m = re.search(r'^\s*set\s*\(\s*PREFLIGHT_VERSION\s+"([^"]+)"\s*\)', content, re.M)
+    return m.group(1) if m else None
+
+
+def parse_api_version(src):
+    """Return the script API version the bindings source declares as s_api_version."""
+    m = re.search(r'\bstatic\s+constexpr\s+int\s+s_api_version\s*=\s*(\d+)\s*;', blank_comments(src))
+    if not m:
+        raise StubError("'static constexpr int s_api_version = <N>;' not found in the bindings source")
+    return int(m.group(1))
+
+
+# ---------------------------------------------------------------------------
 # Emission
 # ---------------------------------------------------------------------------
 
-def emit_stub(module_name, stub, settings_class):
+def emit_stub(module_name, stub, settings_class, version, api_version):
     out = []
     w = out.append
-    w(f'# {module_name} preprocessing API type stub. GENERATED FILE, do not edit.')
+    w('#/|/ Copyright (c) preFlight 2025+ oozeBot, LLC')
+    w('#/|/')
+    w('#/|/ Released under AGPLv3 or higher')
+    w('#/|/')
+    w(f'# {module_name} scripting API type stub (preprocessing and Export to Script). GENERATED FILE, do not edit.')
+    w(f'# Generated from preFlight {version}, script API {api_version}.')
     w('#')
     w('# Built by build_stubs.py from the pybind11 module in')
     w('# src/luminary/gcode/scripting/PreProcessor.cpp (bindings and their docstrings),')
@@ -629,7 +675,7 @@ def emit_stub(module_name, stub, settings_class):
     w('# takes precedence; this file is never executed by preFlight.')
     w('#')
     w('# Entry points a script may define:')
-    w('#   def process(gcode: GCode) -> None       preprocessing, runs after slicing')
+    w('#   def process(gcode: GCode) -> None       preprocessing, runs as a step of G-code generation')
     w('#   def export(gcode: ExportGCode) -> None  Export to Script, receives the final text')
     w('')
     w('from __future__ import annotations')
@@ -709,6 +755,7 @@ def main():
     ap.add_argument('--bindings', required=True, help='PreProcessor.cpp (the pybind11 module)')
     ap.add_argument('--enum-header', action='append', default=[], help='header defining an exposed C++ enum')
     ap.add_argument('--out', action='append', required=True, help='output directory for preFlight.py')
+    ap.add_argument('--version', help='preFlight version for the stub header (default: version.inc beside this script)')
     args = ap.parse_args()
 
     with open(args.config, 'r', encoding='utf-8') as f:
@@ -720,18 +767,22 @@ def main():
         with open(path, 'r', encoding='utf-8') as f:
             headers.append((path, f.read()))
 
-    options = extract_options(hpp_content)
-    if not options:
-        print("ERROR: no config options found in PrintConfig.hpp", file=sys.stderr)
-        sys.exit(1)
-
     try:
+        options = extract_options(hpp_content)
+        if not options:
+            raise StubError("no config options found in PrintConfig.hpp")
+        settings_class = generate_settings_class(options)
         module_name, stub = parse_module(bindings, headers)
+        api_version = parse_api_version(bindings)
+        version_inc = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'version.inc')
+        version = args.version or read_version_inc(version_inc)
+        if not version:
+            raise StubError(f"no preFlight version: pass --version or provide PREFLIGHT_VERSION in {version_inc}")
     except StubError as e:
         print(f"ERROR: {e}", file=sys.stderr)
         sys.exit(1)
 
-    content = emit_stub(module_name, stub, generate_settings_class(options))
+    content = emit_stub(module_name, stub, settings_class, version, api_version)
 
     bindings_count = sum(len(c.attributes) + len(c.methods) for c in stub.classes)
     enum_count = sum(len(e.values) for e in stub.enums)

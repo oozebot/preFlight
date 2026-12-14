@@ -65,18 +65,17 @@ void GLSelectionRectangle::render(const GLCanvas3D &canvas)
     if (!is_dragging())
         return;
 
-    const Size cnv_size = canvas.get_canvas_size();
-    const float cnv_width = (float) cnv_size.get_width();
-    const float cnv_height = (float) cnv_size.get_height();
-    if (cnv_width == 0.0f || cnv_height == 0.0f)
+    const std::array<int, 4> &scene_viewport = canvas.get_camera().get_viewport();
+    if (scene_viewport[2] <= 0 || scene_viewport[3] <= 0)
         return;
 
-    const float cnv_inv_width = 1.0f / cnv_width;
-    const float cnv_inv_height = 1.0f / cnv_height;
-    const float left = 2.0f * (get_left() * cnv_inv_width - 0.5f);
-    const float right = 2.0f * (get_right() * cnv_inv_width - 0.5f);
-    const float top = -2.0f * (get_top() * cnv_inv_height - 0.5f);
-    const float bottom = -2.0f * (get_bottom() * cnv_inv_height - 0.5f);
+    // The rectangle draws into the scene viewport, which the strip insets from the canvas.
+    const Vec2d corner_min = canvas.canvas_to_scene_ndc(Vec2d(get_left(), get_top()));
+    const Vec2d corner_max = canvas.canvas_to_scene_ndc(Vec2d(get_right(), get_bottom()));
+    const float left = float(corner_min.x());
+    const float right = float(corner_max.x());
+    const float top = float(corner_min.y());
+    const float bottom = float(corner_max.y());
 
     if (!OpenGLManager::get_gl_info().is_core_profile())
         glsafe(::glLineWidth(1.5f * wxGetApp().imgui()->get_style_scaling()));

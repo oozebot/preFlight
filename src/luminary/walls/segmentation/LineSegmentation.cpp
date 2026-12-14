@@ -381,8 +381,8 @@ LineRegionRanges intersection_with_region(const ClipperZUtils::ZPath &subject, c
     // min(bot.point_index, top.point_index): the first vertex of the segment in the original path
     // order.
     clipper.SetZCallback(
-        [&subject](const Clipper2Lib::Point64 &e1bot, const Clipper2Lib::Point64 &e1top,
-                   const Clipper2Lib::Point64 &e2bot, const Clipper2Lib::Point64 &e2top, Clipper2Lib::Point64 &pt)
+        [](const Clipper2Lib::Point64 &e1bot, const Clipper2Lib::Point64 &e1top, const Clipper2Lib::Point64 &e2bot,
+           const Clipper2Lib::Point64 &e2top, Clipper2Lib::Point64 &pt)
         {
             // Decode Z attributes from each edge endpoint
             ZAttributes a1bot(uint32_t(e1bot.z)), a1top(uint32_t(e1top.z));

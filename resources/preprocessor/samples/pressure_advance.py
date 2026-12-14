@@ -1,3 +1,7 @@
+#/|/ Copyright (c) preFlight 2025+ oozeBot, LLC
+#/|/
+#/|/ Released under AGPLv3 or higher
+#/|/
 """Per-feature pressure advance - tune PA values by extrusion role.
 
 Sample script - PA values are printer-specific. Calibrate your own

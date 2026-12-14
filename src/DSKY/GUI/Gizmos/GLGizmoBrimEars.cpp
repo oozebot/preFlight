@@ -28,22 +28,6 @@ namespace DSKY
 {
 using namespace Luminary;
 
-// These functions provide compatibility with different slicer APIs
-namespace
-{
-// Stub for GizmoImguiSetNextWIndowPos - position is handled by gizmo base
-inline void GizmoImguiSetNextWIndowPos(float x, float y, int cond, float pivot_x, float pivot_y)
-{
-    ImGui::SetNextWindowPos(ImVec2(x, y), (ImGuiCond) cond, ImVec2(pivot_x, pivot_y));
-}
-
-// Stub for GizmoImguiBegin
-inline bool GizmoImguiBegin(const std::string &name, int flags)
-{
-    return ImGui::Begin(name.c_str(), nullptr, (ImGuiWindowFlags) flags);
-}
-} // namespace
-
 namespace
 {
 
@@ -51,26 +35,6 @@ static const ColorRGBA DEF_COLOR = {0.7f, 0.7f, 0.7f, 1.f};
 static const ColorRGBA SELECTED_COLOR = {0.0f, 0.5f, 0.5f, 1.0f};
 static const ColorRGBA ERR_COLOR = {1.0f, 0.3f, 0.3f, 0.5f};
 static const ColorRGBA HOVER_COLOR = {0.7f, 0.7f, 0.7f, 0.5f};
-
-static ModelVolume *get_model_volume(const Selection &selection, Model &model)
-{
-    const Selection::IndicesList &idxs = selection.get_volume_idxs();
-    // only one selected volume
-    if (idxs.size() != 1)
-        return nullptr;
-    const GLVolume *selected_volume = selection.get_volume(*idxs.begin());
-    if (selected_volume == nullptr)
-        return nullptr;
-
-    const GLVolume::CompositeID &cid = selected_volume->composite_id;
-    const ModelObjectPtrs &objs = model.objects;
-    if (cid.object_id < 0 || objs.size() <= static_cast<size_t>(cid.object_id))
-        return nullptr;
-    const ModelObject *obj = objs[cid.object_id];
-    if (cid.volume_id < 0 || obj->volumes.size() <= static_cast<size_t>(cid.volume_id))
-        return nullptr;
-    return obj->volumes[cid.volume_id];
-}
 
 } // end anonymous namespace
 
@@ -416,7 +380,6 @@ bool GLGizmoBrimEars::unproject_on_mesh2(const Vec2d &mouse_pos, std::pair<Vec3f
                 closest_hit_distance = hit_squared_distance;
                 mouse_on_object = true;
                 m_last_hit_volume = item.first;
-                auto volum_trsf = m_last_hit_volume->get_volume_transformation().get_matrix();
                 position_on_model =
                     (m_last_hit_volume->get_volume_transformation().get_matrix() * hit.cast<double>()).cast<float>();
                 normal_on_model = normal;
@@ -537,8 +500,9 @@ bool GLGizmoBrimEars::on_mouse(const MouseInput &mouse)
 bool GLGizmoBrimEars::gizmo_event(GizmoEventType action, const Vec2d &mouse_position, bool shift_down, bool alt_down,
                                   bool control_down)
 {
-    if (action != GizmoEventType::MouseWheelDown || action != GizmoEventType::MouseWheelUp ||
-        action != GizmoEventType::Moving)
+    // Ctrl+scroll resizes the ears one step at a time, and the whole resize is one Undo step, saved at its first step.
+    // The next event that is not a scroll ends it; the other scroll paths below end it themselves.
+    if (action != GizmoEventType::MouseWheelDown && action != GizmoEventType::MouseWheelUp)
     {
         apply_radius_change();
     }
@@ -550,8 +514,6 @@ bool GLGizmoBrimEars::gizmo_event(GizmoEventType action, const Vec2d &mouse_posi
     {
         // First check that the mouse pointer is on an object.
         const Selection &selection = m_parent.get_selection();
-        const ModelInstance *mi = mo->instances[0];
-        const Camera &camera = m_parent.get_camera();
         const GLVolume *volume = selection.get_volume(*selection.get_volume_idxs().begin());
         Transform3d inverse_trsf = volume->get_instance_transformation().get_matrix_no_offset().inverse();
         std::pair<Vec3f, Vec3f> pos_and_normal;
@@ -815,8 +777,11 @@ void GLGizmoBrimEars::on_dragging(const UpdateData &data)
 
 void GLGizmoBrimEars::begin_radius_change(float initial_value)
 {
-    if (m_old_point_head_diameter == 0.f)
-        m_old_point_head_diameter = initial_value;
+    if (m_old_point_head_diameter != 0.f)
+        return;
+    // Saved for Undo before anything changes, as the tool's other actions are
+    m_parent.take_gizmo_snapshot("Change point head diameter");
+    m_old_point_head_diameter = initial_value;
 }
 
 void GLGizmoBrimEars::update_cache_radius()
@@ -834,20 +799,9 @@ void GLGizmoBrimEars::update_cache_radius()
     m_parent.set_as_dirty();
 }
 
+// Ends a resize; its Undo step was saved when it began
 void GLGizmoBrimEars::apply_radius_change()
 {
-    if (m_old_point_head_diameter == 0.f)
-        return;
-
-    // momentarily restore the old value to take snapshot
-    for (auto &cache_entry : m_editing_cache)
-        if (cache_entry.selected)
-            cache_entry.brim_point.head_front_radius = m_old_point_head_diameter / 2.f;
-    float backup = m_new_point_head_diameter;
-    m_new_point_head_diameter = m_old_point_head_diameter;
-    m_parent.take_gizmo_snapshot("Change point head diameter");
-    m_new_point_head_diameter = backup;
-    update_cache_radius();
     m_old_point_head_diameter = 0.f;
 }
 
@@ -896,7 +850,6 @@ void GLGizmoBrimEars::on_render_input_window(float x, float y, float bottom_limi
 
     ModelObject *mo = m_c->selection_info()->model_object();
     const DynamicPrintConfig &obj_cfg = mo->config.get();
-    const DynamicPrintConfig &glb_cfg = m_parent.preset_bundle()->prints.get_edited_preset().config;
 
     // Track canvas size and reset positioning on resize
     const auto &canvas_size = m_parent.get_canvas_size();
@@ -988,15 +941,14 @@ void GLGizmoBrimEars::on_render_input_window(float x, float y, float bottom_limi
     ImGui::SameLine(clipping_slider_left);
     ImGui::PushItemWidth(window_width - clipping_slider_left - slider_icon_width);
 
-    float initial_value = m_new_point_head_diameter;
-    if (m_imgui->slider_float("##head_diameter", &m_new_point_head_diameter, 5.0f, 30.0f, "%.1f"))
-    {
-        if (m_old_point_head_diameter == 0.f)
-        {
-            begin_radius_change(initial_value);
-        }
+    // The slider edits a copy, so the resize begins and is saved for Undo before the diameter changes
+    float head_diameter = m_new_point_head_diameter;
+    const bool head_diameter_edited = m_imgui->slider_float("##head_diameter", &head_diameter, 5.0f, 30.0f, "%.1f");
+    if (head_diameter_edited)
+        begin_radius_change(m_new_point_head_diameter);
+    m_new_point_head_diameter = head_diameter;
+    if (head_diameter_edited)
         update_cache_radius();
-    }
     if (ImGui::IsItemDeactivatedAfterEdit() && m_old_point_head_diameter != 0.f)
     {
         apply_radius_change();
@@ -1194,7 +1146,8 @@ void GLGizmoBrimEars::on_set_state()
     }
     if (m_state == Off && m_old_state != Off)
     {
-        // the gizmo was just turned Off
+        // the gizmo was just turned Off, which ends a resize
+        apply_radius_change();
         update_model_object();
         m_parent.leave_gizmos_stack();
     }
@@ -1243,6 +1196,8 @@ void GLGizmoBrimEars::on_load(cereal::BinaryInputArchive &ar)
         ar(m_new_point_head_diameter, m_editing_cache, m_selection_empty);
         m_always_show_brims = false;
     }
+    // An undo or redo ends a resize, so the next one saves its own Undo step
+    apply_radius_change();
 }
 
 void GLGizmoBrimEars::on_save(cereal::BinaryOutputArchive &ar) const
@@ -1324,7 +1279,7 @@ void GLGizmoBrimEars::first_layer_slicer()
     const Selection::IndicesList &idxs = selection.get_volume_idxs();
     if (idxs.size() <= 0)
         return;
-    std::vector<float> slice_height(1, 0.1);
+    std::vector<float> slice_height(1, 0.1f);
     MeshSlicingParamsEx params;
     params.mode = MeshSlicingParams::SlicingMode::Regular;
     params.closing_radius = 0.1f;
@@ -1468,7 +1423,7 @@ bool GLGizmoBrimEars::add_point_to_cache(Vec3f pos, float head_radius, bool sele
 {
     BrimPoint point(pos, head_radius);
     point.overlap_percent = m_new_point_overlap;
-    for (int i = 0; i < m_editing_cache.size(); i++)
+    for (int i = 0; size_t(i) < m_editing_cache.size(); i++)
     {
         if (m_editing_cache[i].brim_point == point)
         {
@@ -1575,7 +1530,6 @@ ExPolygon GLGizmoBrimEars::make_polygon(BrimPoint point, const Geometry::Transfo
 {
     ExPolygon point_round;
     Transform3d model_trsf = trsf.get_matrix();
-    Vec3f world_pos = point.transform(trsf.get_matrix());
     coord_t size_ear = scale_(point.head_front_radius);
     for (size_t i = 0; i < POLY_SIDE_COUNT; i++)
     {
@@ -1604,7 +1558,7 @@ void GLGizmoBrimEars::find_single()
     ExPolygons model_pl = m_first_layer;
 
     m_single_brim.clear();
-    for (int i = 0; i < m_editing_cache.size(); i++)
+    for (int i = 0; size_t(i) < m_editing_cache.size(); i++)
         m_single_brim[i] = m_editing_cache[i];
     unsigned int index = 0;
     bool cyc = true;

@@ -5,6 +5,7 @@
 ///|/ preFlight is based on PrusaSlicer and released under AGPLv3 or higher
 ///|/
 #include "luminary/core/Prelude.hpp"
+#include "luminary/platform/concurrency/Thread.hpp"
 #include "luminary/presets/bundle/PresetBundle.hpp"
 #include "Mouse3DController.hpp"
 
@@ -861,12 +862,12 @@ void Mouse3DController::init()
         m_stop = false;
 #ifndef _WIN32
         // Don't start the background thread on Windows, as the HID messages are sent as Windows messages.
-        m_thread = std::thread(&Mouse3DController::run, this);
+        m_thread = start_thread("pf_3dmouse", [this]() { run(); });
 #else
         // For some reason, HID message routing does not work well with remote session. Requires further investigation
         if (::GetSystemMetrics(SM_REMOTESESSION))
         {
-            m_thread = std::thread(&Mouse3DController::run, this);
+            m_thread = start_thread("pf_3dmouse", [this]() { run(); });
         }
 #endif // _WIN32
     }

@@ -217,6 +217,8 @@ private:
     VendorMap m_vendors;
     // Has any value been modified since the config.ini has been last saved or loaded?
     bool m_dirty;
+    // The last save failed: a run of failed saves is logged and counted once, a successful save resets it
+    bool m_save_failed{false};
     // Original version found in the ini file before it was overwritten
     Semver m_orig_version;
     // Whether the existing version is before system profiles & configuration updating

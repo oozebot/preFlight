@@ -45,6 +45,11 @@ class DropDown : public wxPopupTransientWindow
 
     bool pressedDown = false;
     bool slider_grabbed = false;
+    // The selection and the combo's text when the list was shown, put back when Escape closes it
+    int selection_at_show = -1;
+    wxString label_at_show;
+    // Registered with the menu key filter while shown, so Escape closes the list
+    bool escape_registered = false;
     boost::posix_time::ptime dismissTime;
     wxPoint offset; // x not used
     wxPoint dragStart;
@@ -53,8 +58,12 @@ public:
     DropDown(std::vector<wxString> &texts, std::vector<wxBitmapBundle> &icons);
 
     DropDown(wxWindow *parent, std::vector<wxString> &texts, std::vector<wxBitmapBundle> &icons, long style = 0);
+    ~DropDown() override;
 
     void Create(wxWindow *parent, long style = 0);
+
+    // Every show and hide passes here, so the list is registered for Escape exactly while it is shown
+    bool Show(bool show = true) override;
 
     void Invalidate(bool clear = false);
 
@@ -109,6 +118,9 @@ private:
 
     void sendDropDownEvent();
 
+    // Escape: put back the selection and text the combo had when the list was shown, with no selection event, and
+    // close the list as an outside click does
+    void closeOnEscape();
+
     DECLARE_EVENT_TABLE()
 };
-

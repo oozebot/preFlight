@@ -415,62 +415,6 @@ void GCodeViewer::SequentialView::Marker::render(const Camera &camera, GLShaderP
     glsafe(::glDisable(GL_BLEND));
 }
 
-static std::string to_string(libvgcode::EMoveType type)
-{
-    switch (type)
-    {
-    // TRN: Following strings are labels in the G-code Viewer legend.
-    case libvgcode::EMoveType::Noop:
-    {
-        return ("Noop");
-    }
-    case libvgcode::EMoveType::Retract:
-    {
-        return _u8L("Retract");
-    }
-    case libvgcode::EMoveType::Unretract:
-    {
-        return _u8L("Unretract");
-    }
-    case libvgcode::EMoveType::Seam:
-    {
-        return _u8L("Seam");
-    }
-    case libvgcode::EMoveType::ToolChange:
-    {
-        return _u8L("Tool Change");
-    }
-    case libvgcode::EMoveType::ColorChange:
-    {
-        return _u8L("Color Change");
-    }
-    case libvgcode::EMoveType::PausePrint:
-    {
-        return _u8L("Pause Print");
-    }
-    case libvgcode::EMoveType::CustomGCode:
-    {
-        return _u8L("Custom G-code");
-    }
-    case libvgcode::EMoveType::Travel:
-    {
-        return _u8L("Travel");
-    }
-    case libvgcode::EMoveType::Wipe:
-    {
-        return _u8L("Wipe");
-    }
-    case libvgcode::EMoveType::Extrude:
-    {
-        return _u8L("Extrude");
-    }
-    default:
-    {
-        return _u8L("Unknown");
-    }
-    }
-}
-
 // Config key names for persisting legend toggle button state
 static const char *preview_option_config_key(Preview::OptionType type)
 {
@@ -505,106 +449,15 @@ static const char *preview_option_config_key(Preview::OptionType type)
     }
 }
 
-static std::string to_string(libvgcode::EGCodeExtrusionRole role)
-{
-    switch (role)
-    {
-    // TRN: Following strings are labels in the G-code Viewer legend.
-    case libvgcode::EGCodeExtrusionRole::None:
-    {
-        return _u8L("Unknown");
-    }
-    case libvgcode::EGCodeExtrusionRole::Perimeter:
-    {
-        return _u8L("Perimeter");
-    }
-    case libvgcode::EGCodeExtrusionRole::ExternalPerimeter:
-    {
-        return _u8L("External perimeter");
-    }
-    case libvgcode::EGCodeExtrusionRole::OverhangPerimeter:
-    {
-        return _u8L("Overhang perimeter");
-    }
-    case libvgcode::EGCodeExtrusionRole::InterlockingPerimeter:
-    {
-        return _u8L("Interlocking perimeter");
-    }
-    case libvgcode::EGCodeExtrusionRole::InternalInfill:
-    {
-        return _u8L("Internal infill");
-    }
-    case libvgcode::EGCodeExtrusionRole::SolidInfill:
-    {
-        return _u8L("Solid infill");
-    }
-    case libvgcode::EGCodeExtrusionRole::TopSolidInfill:
-    {
-        return _u8L("Top solid infill");
-    }
-    case libvgcode::EGCodeExtrusionRole::Ironing:
-    {
-        return _u8L("Ironing");
-    }
-    case libvgcode::EGCodeExtrusionRole::BridgeInfill:
-    {
-        return _u8L("Bridge infill");
-    }
-    case libvgcode::EGCodeExtrusionRole::GapFill:
-    {
-        return _u8L("Gap fill");
-    }
-    case libvgcode::EGCodeExtrusionRole::Skirt:
-    {
-        return _u8L("Skirt/Brim");
-    }
-    case libvgcode::EGCodeExtrusionRole::SupportMaterial:
-    {
-        return _u8L("Support material");
-    }
-    case libvgcode::EGCodeExtrusionRole::SupportMaterialInterface:
-    {
-        return _u8L("Support interface");
-    }
-    case libvgcode::EGCodeExtrusionRole::WipeTower:
-    {
-        return _u8L("Wipe tower");
-    }
-    case libvgcode::EGCodeExtrusionRole::Custom:
-    {
-        return _u8L("Custom");
-    }
-    case libvgcode::EGCodeExtrusionRole::Serpentine:
-    {
-        return _u8L("Serpentine");
-    }
-    case libvgcode::EGCodeExtrusionRole::SerpentineOverhang:
-    {
-        return _u8L("Serp. Overhang");
-    }
-    default:
-    {
-        return _u8L("Unknown");
-    }
-    }
-}
-
 void GCodeViewer::SequentialView::Marker::render_position_window(const libvgcode::Viewer *viewer)
 {
     if (!m_imgui || !m_canvas)
         return;
     static float last_window_width = 0.0f;
     static size_t last_text_length = 0;
-    static bool properties_shown = false;
 
     if (viewer != nullptr)
     {
-        ImGuiWrapper &imgui = *m_imgui;
-        const ImGuiViewport &viewport = *ImGui::GetMainViewport();
-
-        Preview *preview = dynamic_cast<Preview *>(m_canvas->get_wxglcanvas_parent());
-        assert(preview);
-
         /*
         ImGuiPureWrap::set_next_window_pos(viewport.GetCenter().x, viewport.Size.y - preview->get_moves_slider_height(), ImGuiCond_Always, 0.5f, 1.0f);
         ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 0.0f);
@@ -870,7 +723,7 @@ void GCodeViewer::SequentialView::GCodeWindow::render(float top, float bottom, s
 {
     if (!m_imgui)
         return;
-    auto update_lines_ascii = [this, curr_line_id]()
+    auto update_lines_ascii = [this]()
     {
         m_lines_cache.clear();
         m_lines_cache.reserve(m_cache_range.size());
@@ -1390,7 +1243,6 @@ void GCodeViewer::SequentialView::GCodeWindow::render(float top, float bottom, s
         }
 
         size_t line_length = 0;
-        bool line_was_truncated = false;
         // render line number
         bool stop_adding = add_item_to_line(id_str, LINE_NUMBER_COLOR, 0.0f, line_length, full_line);
         if (!stop_adding && !line.command.empty())
@@ -1403,8 +1255,6 @@ void GCodeViewer::SequentialView::GCodeWindow::render(float top, float bottom, s
             // render comment
             stop_adding = add_item_to_line(line.comment, COMMENT_COLOR, line.command.empty() ? -1.0f : 0.0f,
                                            line_length, full_line);
-
-        line_was_truncated = stop_adding;
 
         max_line_length = std::max(max_line_length, line_length);
     }
@@ -2333,7 +2183,9 @@ void GCodeViewer::render()
     m_preview_clip_controller.render_imgui();
 
     float legend_height = 0.0f;
-    if (m_viewer.get_layers_count() > 0)
+    // A preview loaded before the G-code (the slice still running) has layers but no legend yet: it shows the
+    // folded placeholder until the G-code turns the legend on
+    if (m_viewer.get_layers_count() > 0 && m_legend_enabled)
         render_legend(legend_height);
     else
         render_legend_pending();
@@ -2365,7 +2217,7 @@ void GCodeViewer::render()
             // Try multiple positions to find a valid gcode_id
             for (int offset = 0; offset < 10 && gcode_id_to_use == 0; ++offset)
             {
-                if (visible_range[1] > offset)
+                if (visible_range[1] > size_t(offset))
                 {
                     const libvgcode::PathVertex &test_vertex = m_viewer.get_vertex_at(visible_range[1] - offset);
                     if (test_vertex.gcode_id > 0)
@@ -3444,8 +3296,9 @@ void GCodeViewer::render_shells()
 
     if (use_progressive_clip)
     {
-        // Use progress_height for clipping (0.0 = nothing solid, max_z = fully solid)
-        const double clip_z = m_shells.progress_height;
+        // While a slice runs, the slicing progress's share of the shells' height is solid. Over finished toolpaths
+        // the shells are only context: all of them are drawn translucent, so they never hide a layer.
+        const double clip_z = m_shells.force_visible ? m_shells.progress * max_z : 0.0;
 
         // PASS 1: Render completed portion (below clip_z) as SOLID
         const std::array<double, 4> clip_plane_bottom = {0.0, 0.0, -1.0, clip_z};
@@ -3459,23 +3312,26 @@ void GCodeViewer::render_shells()
                                     active_palette().accent_primary.Blue() / 255.0f,
                                     1.0f); // themed object accent (matches selection)
 
-        for (GLVolume *volume : m_shells.volumes.volumes)
+        if (clip_z > 0.0)
         {
-            if (volume == nullptr || !volume->is_active || volume->composite_id.volume_id < 0)
-                continue;
+            for (GLVolume *volume : m_shells.volumes.volumes)
+            {
+                if (volume == nullptr || !volume->is_active || volume->composite_id.volume_id < 0)
+                    continue;
 
-            const Transform3d world_matrix = volume->world_matrix();
-            const Matrix3d view_normal_matrix = view_matrix.matrix().block(0, 0, 3, 3) *
-                                                world_matrix.matrix().block(0, 0, 3, 3).inverse().transpose();
+                const Transform3d world_matrix = volume->world_matrix();
+                const Matrix3d view_normal_matrix = view_matrix.matrix().block(0, 0, 3, 3) *
+                                                    world_matrix.matrix().block(0, 0, 3, 3).inverse().transpose();
 
-            shader->set_uniform("clipping_plane", clip_plane_bottom);
-            shader->set_uniform("volume_world_matrix", world_matrix);
-            shader->set_uniform("view_model_matrix", view_matrix * world_matrix);
-            shader->set_uniform("projection_matrix", projection_matrix);
-            shader->set_uniform("view_normal_matrix", view_normal_matrix);
+                shader->set_uniform("clipping_plane", clip_plane_bottom);
+                shader->set_uniform("volume_world_matrix", world_matrix);
+                shader->set_uniform("view_model_matrix", view_matrix * world_matrix);
+                shader->set_uniform("projection_matrix", projection_matrix);
+                shader->set_uniform("view_normal_matrix", view_normal_matrix);
 
-            volume->model.set_color(shell_color);
-            volume->render();
+                volume->model.set_color(shell_color);
+                volume->render();
+            }
         }
 
         // PASS 2: Render remaining portion (above clip_z) as TRANSLUCENT
@@ -3530,7 +3386,8 @@ void GCodeViewer::render_shells()
 void GCodeViewer::render_legend_pending()
 {
     m_legend_width = 0.0f;
-    if (!is_legend_shown() || !m_canvas || !get_imgui() || !wxGetApp().is_editor())
+    // It shows whenever the legend owns the corner, also while a load has turned the real legend off
+    if (!m_legend_visible || !m_canvas || !get_imgui() || !wxGetApp().is_editor())
         return;
 
     const Size cnv_size = m_canvas->get_canvas_size();
@@ -3548,6 +3405,9 @@ void GCodeViewer::render_legend_pending()
 #endif
     const float sidebar_width = 45.0f * em;
     ImGui::SetNextWindowSizeConstraints({sidebar_width, 0.0f}, {sidebar_width, sidebar_width});
+    // A size set on both axes keeps ImGui from hiding the new window for its first frame while it measures itself:
+    // nothing may draw a second frame before the slice ends
+    ImGui::SetNextWindowSize({sidebar_width, sidebar_width}, ImGuiCond_Always);
     ImFont *legend_font = get_imgui()->get_legend_font();
     if (legend_font)
         ImGui::PushFont(legend_font);
@@ -3602,11 +3462,14 @@ void GCodeViewer::render_legend(float &legend_height)
     ImFont *legend_font = imgui.get_legend_font();
     if (legend_font)
         ImGui::PushFont(legend_font);
+    // The legend starts folded or open as the user last left it
+    ImGui::SetNextWindowCollapsed(get_app_config()->get_bool("preview_legend_collapsed"), ImGuiCond_Once);
     ImGuiPureWrap::begin(std::string("Legend"), ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoResize |
                                                     ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoScrollbar);
     const bool legend_collapsed = ImGui::IsWindowCollapsed();
     if (legend_collapsed != m_legend_collapsed)
     {
+        get_app_config()->set("preview_legend_collapsed", legend_collapsed ? "1" : "0");
         // The scene viewport for this frame was set before the legend rendered; the next frame reframes it.
         m_legend_collapsed = legend_collapsed;
         m_canvas->set_as_dirty();
@@ -3635,13 +3498,13 @@ void GCodeViewer::render_legend(float &legend_height)
 
     bool imperial_units = m_app_config && m_app_config->get_bool("use_inches");
 
-    auto append_item =
-        [icon_size, &imgui,
-         imperial_units](EItemType type, const ColorRGBA &color, const std::string &label, bool visible = true,
-                         const std::string &time = "", float percent = 0.0f, float max_percent = 0.0f,
-                         const std::array<float, 5> &offsets = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f},
-                         double used_filament_m = 0.0, double used_filament_g = 0.0, unsigned int max_cmds = 0,
-                         unsigned int max_layer = 0, std::function<void()> callback = nullptr)
+    auto append_item = [icon_size, imperial_units](EItemType type, const ColorRGBA &color, const std::string &label,
+                                                   bool visible = true, const std::string &time = "",
+                                                   float percent = 0.0f, float max_percent = 0.0f,
+                                                   const std::array<float, 5> &offsets = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f},
+                                                   double used_filament_m = 0.0, double used_filament_g = 0.0,
+                                                   unsigned int max_cmds = 0, unsigned int max_layer = 0,
+                                                   std::function<void()> callback = nullptr)
     {
         if (!visible)
             ImGui::PushStyleVar(ImGuiStyleVar_Alpha, 0.3333f);

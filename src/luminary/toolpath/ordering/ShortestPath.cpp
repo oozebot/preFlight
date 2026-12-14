@@ -1374,6 +1374,150 @@ std::vector<size_t> chain_points(const Points &points, const Point *start_near)
     return out;
 }
 
+namespace
+{
+
+// A move must shorten a closed tour by more than a scaled unit, so rounding cannot make the search cycle
+constexpr double closed_tour_min_gain = 1.;
+
+using DistanceTable = std::vector<std::vector<double>>;
+
+// 2-opt moves on a closed tour until none shortens it; tour[0] never moves. Reversing tour[i..j] replaces
+// the hops (i-1, i) and (j, j+1) by (i-1, j) and (i, j+1), j + 1 wrapping to the first point.
+template<class Hop>
+void two_opt_closed_tour(std::vector<size_t> &tour, const Hop &hop)
+{
+    const size_t n = tour.size();
+    for (bool improved = true; improved;)
+    {
+        improved = false;
+        for (size_t i = 1; i + 1 < n; ++i)
+            for (size_t j = i + 1; j < n; ++j)
+            {
+                const size_t next = (j + 1) % n;
+                if (hop(tour[i - 1], tour[j]) + hop(tour[i], tour[next]) + closed_tour_min_gain <
+                    hop(tour[i - 1], tour[i]) + hop(tour[j], tour[next]))
+                {
+                    std::reverse(tour.begin() + i, tour.begin() + j + 1);
+                    improved = true;
+                }
+            }
+    }
+}
+
+// One Or-opt move, the first that shortens the tour: a run of one to three points (never tour[0]) taken
+// out and put back between two other neighbours, either way round. Returns whether it moved one.
+bool or_opt_closed_tour(std::vector<size_t> &tour, const DistanceTable &dist)
+{
+    const size_t n = tour.size();
+    for (size_t run = 1; run <= 3; ++run)
+        for (size_t i = 1; i + run <= n; ++i)
+        {
+            const size_t before = tour[i - 1], head = tour[i], tail = tour[i + run - 1], after = tour[(i + run) % n];
+            const double removed = dist[before][head] + dist[tail][after] - dist[before][after];
+            std::vector<size_t> rest(tour.begin(), tour.begin() + i);
+            rest.insert(rest.end(), tour.begin() + i + run, tour.end());
+            for (size_t k = 0; k < rest.size(); ++k)
+            {
+                const size_t c = rest[k], d = rest[(k + 1) % rest.size()];
+                if (c == before && d == after)
+                    continue; // where the run came from
+                for (const bool reversed : {false, true})
+                {
+                    const size_t first = reversed ? tail : head, last = reversed ? head : tail;
+                    if (dist[c][first] + dist[last][d] - dist[c][d] + closed_tour_min_gain < removed)
+                    {
+                        std::vector<size_t> moved(tour.begin() + i, tour.begin() + i + run);
+                        if (reversed)
+                            std::reverse(moved.begin(), moved.end());
+                        rest.insert(rest.begin() + k + 1, moved.begin(), moved.end());
+                        tour = std::move(rest);
+                        return true;
+                    }
+                }
+            }
+        }
+    return false;
+}
+
+// 2-opt to convergence, then Or-opt, until neither shortens the tour
+void improve_closed_tour_locally(std::vector<size_t> &tour, const DistanceTable &dist)
+{
+    do
+        two_opt_closed_tour(tour, [&dist](size_t a, size_t b) { return dist[a][b]; });
+    while (or_opt_closed_tour(tour, dist));
+}
+
+double closed_tour_length(const std::vector<size_t> &tour, const DistanceTable &dist)
+{
+    double length = 0;
+    for (size_t k = 0; k < tour.size(); ++k)
+        length += dist[tour[k]][tour[(k + 1) % tour.size()]];
+    return length;
+}
+
+} // namespace
+
+void improve_closed_tour(const Points &points, std::vector<size_t> &order)
+{
+    const size_t n = order.size();
+    if (n < 4)
+        return; // every order of three points is the same closed tour
+
+    // Above this many points the distance table and the starts grow too costly: 2-opt alone on the order given
+    constexpr size_t max_multi_start = 300;
+    if (n > max_multi_start)
+    {
+        DBG_COUNT("OBJECT_TOUR_ONE_START");
+        two_opt_closed_tour(order,
+                            [&points](size_t a, size_t b) { return (points[b] - points[a]).cast<double>().norm(); });
+        return;
+    }
+
+    DistanceTable dist(points.size(), std::vector<double>(points.size(), 0.));
+    std::vector<bool> in_order(points.size(), false);
+    for (const size_t a : order)
+    {
+        in_order[a] = true;
+        for (const size_t b : order)
+            dist[a][b] = (points[b] - points[a]).cast<double>().norm();
+    }
+
+    // The order given, improved; then a greedy tour from each of up to 64 starts spread over the order, each
+    // turned to begin at the same first point and improved, the shortest kept. On an evenly spaced grid
+    // one of them reaches a tour of single grid steps.
+    const size_t first = order.front();
+    std::vector<size_t> best = order;
+    improve_closed_tour_locally(best, dist);
+    double best_length = closed_tour_length(best, dist);
+    constexpr size_t max_starts = 64;
+    const size_t starts = std::min(n, max_starts);
+    for (size_t s = 0; s < starts; ++s)
+    {
+        std::vector<size_t> tour{order[s * n / starts]};
+        std::vector<bool> used(points.size(), false);
+        used[tour.front()] = true;
+        while (tour.size() < n)
+        {
+            size_t nearest = points.size();
+            for (size_t q = 0; q < points.size(); ++q)
+                if (in_order[q] && !used[q] &&
+                    (nearest == points.size() || dist[tour.back()][q] < dist[tour.back()][nearest]))
+                    nearest = q;
+            used[nearest] = true;
+            tour.push_back(nearest);
+        }
+        std::rotate(tour.begin(), std::find(tour.begin(), tour.end(), first), tour.end());
+        improve_closed_tour_locally(tour, dist);
+        if (const double length = closed_tour_length(tour, dist); length + closed_tour_min_gain < best_length)
+        {
+            best = std::move(tour);
+            best_length = length;
+        }
+    }
+    order = std::move(best);
+}
+
 std::vector<size_t> chain_expolygons(const ExPolygons &expolygons)
 {
     Points ordering_points;

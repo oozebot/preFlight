@@ -65,9 +65,6 @@ public:
     std::shared_ptr<ArchiveViewNode> AddFile(std::shared_ptr<ArchiveViewNode> parent, const wxString &name,
                                              bool container);
 
-    wxString GetColumnType(unsigned int col) const override;
-    unsigned int GetColumnCount() const override { return 2; }
-
     void Rescale();
     void Delete(const wxDataViewItem &item);
     void Clear();

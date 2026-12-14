@@ -336,6 +336,10 @@ public:
     void back_to_initial_value(const std::string &opt_key) override;
     void back_to_sys_value(const std::string &opt_key) override;
     void back_to_config_value(const DynamicPrintConfig &config, const std::string &opt_key);
+    // Copies the number of the line opt_id (its element of a vector option) from config into the edited config
+    // exactly, shows it in the field and notifies as an edit does. False, with nothing changed, for a type whose
+    // field shows its value exactly, an option either config lacks, or a disabled group.
+    bool restore_number_from(const DynamicPrintConfig &config, const std::string &opt_id);
     void on_kill_focus(const std::string &opt_key) override;
     void reload_config();
     // return value shows visibility : false => all options are hidden

@@ -110,7 +110,7 @@ void GLToolbarItem::render(const GLCanvas3D &parent, unsigned int tex_id, float 
                                              m_state == HoverPressed ? Hover
                                                                      : m_state)
                                       : // use regular icon, without black background
-                                      Num_States + m_highlight_state;
+                                      (int) Num_States + (int) m_highlight_state;
         const float inv_tex_width = 1.0f / (float) tex_width;
         const float inv_tex_height = 1.0f / (float) tex_height;
         // tiles in the texture are spaced by 1 pixel
@@ -1503,7 +1503,7 @@ void GLToolbar::render_horizontal(const GLCanvas3D &parent)
         else
         {
             if (item->is_pressed())
-                render_background(left - (id == m_items.size() ? border_w : margin_w), top + margin_h,
+                render_background(left - (size_t(id) == m_items.size() ? border_w : margin_w), top + margin_h,
                                   left + icons_size_x + (id == 1 ? border_w : margin_w), top - icons_size_y - margin_h,
                                   border_w, border_h);
 

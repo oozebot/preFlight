@@ -10,6 +10,34 @@
 
 #include "../GUI_App.hpp"
 #include "luminary/core/Raii.hpp"
+#include "luminary/core/diagnostics/DebugCounters.hpp"
+
+#include <cstdlib>
+
+#include <wx/dialog.h>
+#include <wx/toplevel.h>
+
+// The number of wx dialogs shown modal
+static int modal_dialogs_open()
+{
+    int count = 0;
+    for (wxWindow *window : wxTopLevelWindows)
+        if (auto *dialog = dynamic_cast<wxDialog *>(window); dialog != nullptr && dialog->IsModal())
+            ++count;
+    return count;
+}
+
+// Whether the text control's focus loss leaves an arrow's repeat running, so the modal rule alone ends it: set by
+// the test hook's environment variable, read once
+static bool repeat_survives_focus_loss()
+{
+#ifdef PREFLIGHT_TEST_HOOKS
+    static const bool survives = std::getenv("PREFLIGHT_SPIN_REPEAT_SURVIVES_FOCUS_LOSS") != nullptr;
+    return survives;
+#else
+    return false;
+#endif
+}
 
 // Height padding scales with DPI (matches TextInput)
 static int GetScaledHeightPadding()
@@ -516,9 +544,11 @@ void SpinInputBase::messureSize()
     button_dec->SetPosition({size.x - btnSize.x - int(3. * scale), size.y / 2 + small_offset});
 }
 
+// A keystroke forwards the text event only. The spin event means the value changed (the arrows, the keys, Enter,
+// the focus leaving), since the value a listener reads is the committed one: raised per keystroke it reported the
+// value before the typing, and a listener that rebuilt its page on it wrote that value back over the typed text.
 void SpinInputBase::onText(wxCommandEvent &event)
 {
-    sendSpinEvent();
     event.SetId(GetId());
     ProcessEventLocally(event);
 }
@@ -528,6 +558,32 @@ void SpinInputBase::sendSpinEvent()
     wxCommandEvent event(wxEVT_SPINCTRL, GetId());
     event.SetEventObject(this);
     GetEventHandler()->ProcessEvent(event);
+}
+
+void SpinInputBase::start_repeat()
+{
+    m_modals_at_press = modal_dialogs_open();
+    timer.Start(100);
+}
+
+void SpinInputBase::end_repeat()
+{
+    timer.Stop();
+    for (auto *child : GetChildren())
+        if (auto btn = dynamic_cast<Button *>(child))
+            if (btn->HasCapture())
+                btn->ReleaseMouse();
+}
+
+// A modal dialog opened since the press ends the repeat, so nothing is sent under it; a spin field inside a dialog
+// that was already open keeps its repeat
+bool SpinInputBase::repeat_ended_by_modal()
+{
+    if (modal_dialogs_open() <= m_modals_at_press)
+        return false;
+    end_repeat();
+    DBG_COUNT_LOAD("SPIN_REPEAT_STOPPED_UNDER_MODAL");
+    return true;
 }
 
 //           SpinInput
@@ -615,7 +671,7 @@ void SpinInput::bind_inc_dec_button(Button *btn, ButtonId id)
                   text_ctrl->SetFocus();
                   btn->CaptureMouse();
                   delta *= 8;
-                  timer.Start(100);
+                  start_repeat();
                   sendSpinEvent();
               });
     btn->Bind(wxEVT_LEFT_DCLICK,
@@ -629,7 +685,9 @@ void SpinInput::bind_inc_dec_button(Button *btn, ButtonId id)
     btn->Bind(wxEVT_LEFT_UP,
               [this, btn](auto &e)
               {
-                  btn->ReleaseMouse();
+                  // The timer or the focus loss may have released the capture already
+                  if (btn->HasCapture())
+                      btn->ReleaseMouse();
                   timer.Stop();
                   text_ctrl->SelectAll();
                   delta = 0;
@@ -662,6 +720,8 @@ int SpinInput::GetValue() const
 
 void SpinInput::onTimer(wxTimerEvent &evnet)
 {
+    if (repeat_ended_by_modal())
+        return;
     if (delta < -step || delta > step)
     {
         delta /= 2;
@@ -673,11 +733,8 @@ void SpinInput::onTimer(wxTimerEvent &evnet)
 
 void SpinInput::onTextLostFocus(wxEvent &event)
 {
-    timer.Stop();
-    for (auto *child : GetChildren())
-        if (auto btn = dynamic_cast<Button *>(child))
-            if (btn->HasCapture())
-                btn->ReleaseMouse();
+    if (!repeat_survives_focus_loss())
+        end_repeat();
     wxCommandEvent e;
     onTextEnter(e);
     // pass to outer
@@ -825,7 +882,7 @@ void SpinInputDouble::bind_inc_dec_button(Button *btn, ButtonId id)
                   text_ctrl->SetFocus();
                   btn->CaptureMouse();
                   delta *= 8;
-                  timer.Start(100);
+                  start_repeat();
                   sendSpinEvent();
               });
     btn->Bind(wxEVT_LEFT_DCLICK,
@@ -839,7 +896,9 @@ void SpinInputDouble::bind_inc_dec_button(Button *btn, ButtonId id)
     btn->Bind(wxEVT_LEFT_UP,
               [this, btn](auto &e)
               {
-                  btn->ReleaseMouse();
+                  // The timer or the focus loss may have released the capture already
+                  if (btn->HasCapture())
+                      btn->ReleaseMouse();
                   timer.Stop();
                   text_ctrl->SelectAll();
                   delta = 0;
@@ -892,6 +951,8 @@ void SpinInputDouble::SetDigits(unsigned digits_in)
 
 void SpinInputDouble::onTimer(wxTimerEvent &evnet)
 {
+    if (repeat_ended_by_modal())
+        return;
     if (delta < -inc || delta > inc)
     {
         delta /= 2;
@@ -903,11 +964,8 @@ void SpinInputDouble::onTimer(wxTimerEvent &evnet)
 
 void SpinInputDouble::onTextLostFocus(wxEvent &event)
 {
-    timer.Stop();
-    for (auto *child : GetChildren())
-        if (auto btn = dynamic_cast<Button *>(child))
-            if (btn->HasCapture())
-                btn->ReleaseMouse();
+    if (!repeat_survives_focus_loss())
+        end_repeat();
     wxCommandEvent e;
     onTextEnter(e);
     // pass to outer

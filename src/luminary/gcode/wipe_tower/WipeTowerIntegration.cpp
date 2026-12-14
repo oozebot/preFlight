@@ -16,6 +16,7 @@
 
 #include "luminary/gcode/emit/GCode.hpp"
 #include "luminary/core/Prelude.hpp"
+#include "luminary/core/diagnostics/DebugCounters.hpp"
 #include "boost/algorithm/string/replace.hpp"
 #include "luminary/core/Exception.hpp"
 #include "luminary/toolpath/extrusion/ExtrusionRole.hpp"
@@ -29,6 +30,18 @@ namespace Luminary::GCode
 static inline Point wipe_tower_point_to_object_point(GCodeGenerator &gcodegen, const Vec2f &wipe_tower_pt)
 {
     return Point(scale_(wipe_tower_pt.x() - gcodegen.origin()(0)), scale_(wipe_tower_pt.y() - gcodegen.origin()(1)));
+}
+
+unsigned int acceleration_before_wipe_tower(double project_default_acceleration, double wipe_tower_acceleration,
+                                            bool travel_acceleration_in_force)
+{
+    if (!(project_default_acceleration > 0))
+        return 0;
+    if (wipe_tower_acceleration > 0)
+        return fast_round_up<unsigned int>(wipe_tower_acceleration);
+    if (travel_acceleration_in_force)
+        return fast_round_up<unsigned int>(project_default_acceleration);
+    return 0;
 }
 
 std::string WipeTowerIntegration::append_tcr(GCodeGenerator &gcodegen, const WipeTower::ToolChangeResult &tcr,
@@ -134,9 +147,14 @@ std::string WipeTowerIntegration::append_tcr(GCodeGenerator &gcodegen, const Wip
     // The wipe tower is a plate feature: its accelerations follow the project value, never an
     // object's override.
     const double default_acceleration = gcodegen.m_print->default_object_config().default_acceleration.value;
-    if (default_acceleration > 0)
-        gcode += gcodegen.writer().set_print_acceleration(
-            fast_round_up<unsigned int>(gcodegen.config().wipe_tower_acceleration.value));
+    const double wipe_tower_acceleration = gcodegen.config().wipe_tower_acceleration.value;
+    const bool travel_acceleration_in_force = gcodegen.writer().travel_acceleration_in_force();
+    // Counts each tower that is given the project's Default acceleration because Wipe tower acceleration is 0 and the
+    // travel that reached it left its own value in force
+    if (default_acceleration > 0 && !(wipe_tower_acceleration > 0) && travel_acceleration_in_force)
+        DBG_COUNT("WIPE_TOWER_ACCEL_FROM_DEFAULT");
+    gcode += gcodegen.writer().set_print_acceleration(
+        acceleration_before_wipe_tower(default_acceleration, wipe_tower_acceleration, travel_acceleration_in_force));
     gcode += tcr_gcode;
     gcode += gcodegen.writer().set_print_acceleration(fast_round_up<unsigned int>(default_acceleration));
 
@@ -307,7 +325,7 @@ std::string WipeTowerIntegration::tool_change(GCodeGenerator &gcodegen, int extr
 std::string WipeTowerIntegration::finalize(GCodeGenerator &gcodegen)
 {
     std::string gcode;
-    const double purge_z{m_final_purge.print_z + gcodegen.config().z_offset.value};
+    const double purge_z{m_final_purge.print_z + gcodegen.total_z_offset()};
     if (std::abs(gcodegen.writer().get_position().z() - purge_z) > EPSILON)
         gcode += gcodegen.generate_travel_gcode({{gcodegen.last_position->x(), gcodegen.last_position->y(),
                                                   scaled(purge_z)}},

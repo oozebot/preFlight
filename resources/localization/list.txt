@@ -1,3 +1,13 @@
+src/luminary/calibration/CalibrationBuilder.cpp
+src/luminary/calibration/CalibrationCodes.cpp
+src/luminary/calibration/CalibrationMenu.cpp
+src/luminary/calibration/CalibrationPlate.cpp
+src/luminary/calibration/CalibrationRows.cpp
+src/luminary/calibration/CalibrationRuns.cpp
+src/luminary/calibration/CalibrationSchedule.cpp
+src/luminary/calibration/CalibrationState.cpp
+src/luminary/calibration/CalibrationSupported.cpp
+src/luminary/config/bed_types/BedTypes.cpp
 src/luminary/config/catalog/PrintConfig.cpp
 src/luminary/core/text/Duration.cpp
 src/luminary/format/amf/AMF.cpp
@@ -12,6 +22,7 @@ src/luminary/layer/settings_spec/SettingsSpec.cpp
 src/luminary/pipeline/object/PrintObject.cpp
 src/luminary/pipeline/print/Print.cpp
 src/luminary/pipeline/slice/PrintObjectSlice.cpp
+src/luminary/pipeline/validation/SeamGapWarning.cpp
 src/luminary/presets/preset/Preset.cpp
 src/luminary/toolpath/extrusion/ExtrusionRole.cpp
 src/luminary/toolpath/flow/Flow.cpp
@@ -24,9 +35,11 @@ src/DSKY/GUI/BedShapeDialog.hpp
 src/DSKY/GUI/BonjourDialog.cpp
 src/DSKY/GUI/BulkExportDialog.cpp
 src/DSKY/GUI/ButtonsDescription.cpp
+src/DSKY/GUI/CalibrationWindow.cpp
 src/DSKY/GUI/ConfigManipulation.cpp
 src/DSKY/GUI/ConfigSnapshotDialog.cpp
 src/DSKY/GUI/ConfigWizard.cpp
+src/DSKY/GUI/CrashRecovery.cpp
 src/DSKY/GUI/CSGPreviewManager.cpp
 src/DSKY/GUI/DesktopIntegrationDialog.cpp
 src/DSKY/GUI/DoubleSliderForLayers.cpp
@@ -104,8 +117,10 @@ src/DSKY/GUI/PresetArchiveDatabase.cpp
 src/DSKY/GUI/PresetComboBoxes.cpp
 src/DSKY/GUI/PresetHints.cpp
 src/DSKY/GUI/PrintHostDialogs.cpp
+src/DSKY/GUI/ProfileExistsDialog.cpp
 src/DSKY/GUI/ProgressStatusBar.cpp
 src/DSKY/GUI/RammingChart.cpp
+src/DSKY/GUI/ReleaseNotesDialog.cpp
 src/DSKY/GUI/RenderCrashGuard.cpp
 src/DSKY/GUI/SavePresetDialog.cpp
 src/DSKY/GUI/Search.cpp
@@ -117,6 +132,10 @@ src/DSKY/GUI/Tab.cpp
 src/DSKY/GUI/Tab.hpp
 src/DSKY/GUI/TD1SDialog.cpp
 src/DSKY/GUI/ThumbnailsDialog.cpp
+src/DSKY/GUI/BedTypesDialog.cpp
+src/DSKY/GUI/NozzlesDialog.cpp
+src/DSKY/GUI/OverhangSpeedOrder.cpp
+src/DSKY/GUI/OverhangCurvePanel.cpp
 src/DSKY/GUI/TickCodesManager.cpp
 src/DSKY/GUI/TopBar.cpp
 src/DSKY/GUI/TopBarMenus.cpp
@@ -137,5 +156,6 @@ src/DSKY/Utils/Moonraker.cpp
 src/DSKY/Utils/OctoPrint.cpp
 src/DSKY/Utils/PresetUpdater.cpp
 src/DSKY/Utils/PresetUpdaterWrapper.cpp
+src/DSKY/Utils/PrintHost.cpp
 src/DSKY/Utils/Process.cpp
 src/DSKY/Utils/Repetier.cpp

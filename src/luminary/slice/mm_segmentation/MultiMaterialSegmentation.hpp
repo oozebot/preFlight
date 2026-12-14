@@ -15,6 +15,8 @@
 #include "luminary/geometry/primitives/Point.hpp"
 #include "luminary/core/Prelude.hpp"
 
+struct indexed_triangle_set;
+
 namespace Luminary
 {
 
@@ -41,6 +43,13 @@ struct ModelVolumeFacetsInfo
 };
 
 BoundingBox get_extents(const std::vector<ColoredLines> &colored_polygons);
+
+// Top and bottom slabs of a painted mesh that reaches below the bed. The mesh is cut at z 0 and at every
+// layer; the slab under the first layer is dropped and the cut at the first layer joins the first bottom
+// slab. A side that is not asked for (nullptr) is not computed. zs must not be empty.
+void slice_sinking_mesh_slabs(const indexed_triangle_set &mesh, const std::vector<float> &zs, const Transform3d &trafo,
+                              std::vector<Polygons> *top, std::vector<Polygons> *bottom,
+                              const std::function<void()> &throw_on_cancel);
 
 // Returns segmentation based on painting in segmentation gizmos.
 std::vector<std::vector<ExPolygons>> segmentation_by_painting(

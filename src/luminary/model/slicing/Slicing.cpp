@@ -12,6 +12,7 @@
 #include "SlicingAdaptive.hpp"
 #include "luminary/config/catalog/PrintConfig.hpp"
 #include "luminary/geometry/primitives/Point.hpp"
+#include "luminary/core/diagnostics/DebugCounters.hpp"
 
 // #define PREFLIGHT_DEBUG
 
@@ -235,6 +236,19 @@ SlicingParameters SlicingParameters::create_from_config(const PrintConfig &print
     return params;
 }
 
+bool layer_height_usable(coordf_t layer_height)
+{
+    return std::isfinite(layer_height) && layer_height >= MIN_LAYER_HEIGHT;
+}
+
+bool layer_height_profile_heights_usable(const std::vector<coordf_t> &layer_height_profile)
+{
+    for (size_t i = 1; i < layer_height_profile.size(); i += 2)
+        if (!layer_height_usable(layer_height_profile[i]))
+            return false;
+    return true;
+}
+
 // Convert layer_config_ranges to layer_height_profile. Both are referenced to z=0, meaning the raft layers are not accounted for
 // in the height profile and the printed object may be lifted by the raft thickness at the time of the G-code generation.
 std::vector<coordf_t> layer_height_profile_from_ranges(const SlicingParameters &slicing_params,
@@ -254,7 +268,16 @@ std::vector<coordf_t> layer_height_profile_from_ranges(const SlicingParameters &
     {
         coordf_t lo = it_range->first.first;
         coordf_t hi = std::min(it_range->first.second, slicing_params.object_print_z_height());
-        coordf_t height = it_range->second.option("layer_height")->getFloat();
+        // A range without a layer_height key, or with a height the layer generator cannot step by, slices at the
+        // object's layer height
+        const ConfigOption *height_opt = it_range->second.option("layer_height");
+        coordf_t height = slicing_params.layer_height;
+        if (height_opt == nullptr)
+            DBG_COUNT("LAYER_RANGE_NO_HEIGHT");
+        else if (!layer_height_usable(height_opt->getFloat()))
+            DBG_COUNT("LAYER_RANGE_HEIGHT_UNUSABLE");
+        else
+            height = height_opt->getFloat();
         if (!ranges_non_overlapping.empty())
             // Trim current low with the last high.
             lo = std::max(lo, ranges_non_overlapping.back().first.second);

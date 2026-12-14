@@ -372,20 +372,20 @@ struct SmoothingParams
     unsigned points_count{1};
 };
 
-SmoothingParams get_smoothing_params(const double lift_height, const double slope_end, unsigned extruder_id,
-                                     const double travel_length, const FullPrintConfig &config)
+SmoothingParams get_smoothing_params(const double lift_height, const double slope_end, const double travel_length,
+                                     const FullPrintConfig &config)
 {
     if (config.gcode_flavor != gcfMarlinFirmware)
         // Smoothing is supported only on Marlin.
         return {0, 1};
 
+    // The machine limits are read from the Normal column. The Stealth column only times the stealth mode estimate.
     const double slope = lift_height / slope_end;
-    const double max_machine_z_velocity = config.machine_max_feedrate_z.get_at(extruder_id);
-    const double max_xy_velocity = Vec2d{config.machine_max_feedrate_x.get_at(extruder_id),
-                                         config.machine_max_feedrate_y.get_at(extruder_id)}
-                                       .norm();
+    const double max_machine_z_velocity = config.machine_max_feedrate_z.get_at(0);
+    const double max_xy_velocity =
+        Vec2d{config.machine_max_feedrate_x.get_at(0), config.machine_max_feedrate_y.get_at(0)}.norm();
 
-    const double xy_acceleration = config.machine_max_acceleration_travel.get_at(extruder_id);
+    const double xy_acceleration = config.machine_max_acceleration_travel.get_at(0);
 
     const double xy_acceleration_time = max_xy_velocity / xy_acceleration;
     const double xy_acceleration_distance = 1.0 / 2.0 * xy_acceleration * boost::math::pow<2>(xy_acceleration_time);
@@ -396,14 +396,12 @@ SmoothingParams get_smoothing_params(const double lift_height, const double slop
     }
 
     const double max_z_velocity = std::min(max_xy_velocity * slope, max_machine_z_velocity);
-    const double deceleration_time = max_z_velocity / config.machine_max_acceleration_z.get_at(extruder_id);
+    const double deceleration_time = max_z_velocity / config.machine_max_acceleration_z.get_at(0);
     const double deceleration_xy_distance = deceleration_time * max_xy_velocity;
 
     const double blend_width = slope_end > deceleration_xy_distance / 2.0 ? deceleration_xy_distance : slope_end * 2.0;
 
-    const unsigned points_count = blend_width > 0
-                                      ? std::ceil(max_z_velocity / config.machine_max_jerk_z.get_at(extruder_id))
-                                      : 1;
+    const unsigned points_count = blend_width > 0 ? std::ceil(max_z_velocity / config.machine_max_jerk_z.get_at(0)) : 1;
 
     if (blend_width <= 0     // When there is no blend with, there is no need for smoothing.
         || points_count > 6  // That would be way to many points. Do not do it at all.
@@ -445,7 +443,7 @@ ElevatedTravelParams get_elevated_traval_params(const Polyline &xy_path, const F
         elevation_params.slope_end = obstacle_adjusted_slope_end;
 
     SmoothingParams smoothing_params{get_smoothing_params(elevation_params.lift_height, elevation_params.slope_end,
-                                                          extruder_id, unscaled(xy_path.length()), config)};
+                                                          unscaled(xy_path.length()), config)};
 
     elevation_params.blend_width = smoothing_params.blend_width;
     elevation_params.parabola_points_count = smoothing_params.points_count;

@@ -46,7 +46,12 @@
 #include "RenderPassTimer.hpp"
 #include "RenderCrashGuard.hpp"
 #include "luminary/core/diagnostics/DebugCounters.hpp"
+// The crash report's breadcrumbs for the transforms committed here
+#include "luminary/platform/crash/CrashReport.hpp"
+// Which objects belong to the open calibration test
+#include "luminary/calibration/Calibration.hpp"
 
+#include <optional>
 #include <sstream>
 #include "CSGPreviewManager.hpp"
 #include "BackgroundSlicingProcess.hpp"
@@ -350,8 +355,6 @@ void GLCanvas3D::LayersEditing::render_overlay(const GLCanvas3D &canvas)
 {
     if (!m_enabled)
         return;
-
-    const Size &cnv_size = canvas.get_canvas_size();
 
     auto button_pos = canvas.get_layersediting_button_position();
     float menu_x = button_pos.first;
@@ -1252,6 +1255,14 @@ GLCanvas3D::GLCanvas3D(wxGLCanvas *canvas, Bed3D &bed, AppConfig *app_config, Im
         m_timer->setCallback([this]() { on_timer_internal(); });
         m_render_timer = std::make_unique<Timer_wx>();
         m_render_timer->setCallback([this]() { on_render_timer_internal(); });
+        // The button's timer can fire with the pointer held still, so the idle handler is woken for the frame
+        m_view_button.init(
+            std::make_unique<Timer_wx>(), [this]() { return _is_shown_on_screen(); },
+            [this]()
+            {
+                m_dirty = true;
+                wxWakeUpIdle();
+            });
 #if ENABLE_RETINA_GL
         m_retina_helper.reset(new RetinaHelper(canvas));
 #endif // ENABLE_RETINA_GL
@@ -1863,7 +1874,7 @@ float project_overview_table(float scale, std::vector<std::unique_ptr<Print>> &p
     ImGui::Text("%s", _u8L("Project overview").c_str());
     if (ImGui::BeginTable("project_overview_table", 6))
     {
-        float width = std::max<float>(ImGui::CalcTextSize(format(_u8L("Bed %1%"), 1).c_str()).x,
+        float width = std::max<float>(ImGui::CalcTextSize(format(_u8L("Plate %1%"), 1).c_str()).x,
                                       ImGui::CalcTextSize(_u8L("Total").c_str()).x) +
                       width_gap;
         total_width += width;
@@ -1904,7 +1915,7 @@ float project_overview_table(float scale, std::vector<std::unique_ptr<Print>> &p
                 ImGui::TableNextRow();
                 ImGui::TableNextColumn();
                 // TRN %1% is a number of the Bed
-                ImGui::Text("%s", format(_u8L("Bed %1%"), bed_index + 1).c_str());
+                ImGui::Text("%s", format(_u8L("Plate %1%"), bed_index + 1).c_str());
                 ImGui::TableNextColumn();
                 ImGui::Text("%.2f", statistics.get().total_cost);
                 ImGui::TableNextColumn();
@@ -1920,7 +1931,7 @@ float project_overview_table(float scale, std::vector<std::unique_ptr<Print>> &p
             {
                 ImGui::TableNextRow();
                 ImGui::TableNextColumn();
-                ImGui::Text("%s", format(_u8L("Bed %1%"), bed_index + 1).c_str());
+                ImGui::Text("%s", format(_u8L("Plate %1%"), bed_index + 1).c_str());
                 ImGui::TableNextColumn();
                 ImGui::Text("-");
                 ImGui::TableNextColumn();
@@ -2095,7 +2106,7 @@ void render_autoslicing_wait(ImGuiWrapper *imgui, float center_x)
     const float scale = imgui->get_style_scaling();
     ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(20.f * scale, 30.f * scale));
     begin_statistics((_u8L("Generating statistics") + " ...").c_str(), center_x);
-    ImGui::Text("%s", _u8L("Statistics will be available once all beds are sliced").c_str());
+    ImGui::Text("%s", _u8L("Statistics will be available once all plates are sliced").c_str());
     ImGui::PopStyleVar();
     ImGui::End();
 }
@@ -2169,6 +2180,20 @@ static void notify_render_fallbacks(const RenderFrameInfo &info)
     }
 }
 
+void GLCanvas3D::present_background_frame()
+{
+    if (m_in_render || m_surface == nullptr || !is_initialized() || !_is_shown_on_screen() || !_set_current())
+        return;
+    const Size cnv_size = get_canvas_size();
+    glsafe(::glBindFramebuffer(GL_FRAMEBUFFER, 0));
+    glsafe(::glViewport(0, 0, cnv_size.get_width(), cnv_size.get_height()));
+    glsafe(::glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT));
+    _render_background();
+    m_surface->swapBuffers();
+    // The next frame draws the scene again from the start
+    m_dirty = true;
+}
+
 void GLCanvas3D::render()
 {
     if (m_in_render)
@@ -2184,6 +2209,9 @@ void GLCanvas3D::render()
 
     if (m_surface == nullptr)
         return;
+
+    // A fault from here to the swap is reported as one while drawing the 3D view, which the next launch reads
+    const Luminary::crash::DrawingScope drawing_frame;
 
     // ensures this canvas is current and initialized
     if (!_is_shown_on_screen() || !_set_current())
@@ -2312,11 +2340,7 @@ void GLCanvas3D::render()
 
     const int curr_active_bed_id = s_multiple_beds.get_active_bed();
     if (m_last_active_bed_id != curr_active_bed_id)
-    {
-        const Vec3d bed_offset = s_multiple_beds.get_bed_translation(s_multiple_beds.get_active_bed());
-        const Vec2d bed_center = m_bed.build_volume().bed_center() + Vec2d(bed_offset.x(), bed_offset.y());
         m_last_active_bed_id = curr_active_bed_id;
-    }
 
     get_imgui()->new_frame();
 
@@ -2535,7 +2559,7 @@ void GLCanvas3D::render()
         _render_camera_target_validation_box();
 #endif // ENABLE_SHOW_CAMERA_TARGET
 
-        if (m_picking_enabled && m_rectangle_selection.is_dragging())
+        if (_rectangle_selection_enabled() && m_rectangle_selection.is_dragging())
             m_rectangle_selection.render(*this);
     }
     else
@@ -2549,7 +2573,7 @@ void GLCanvas3D::render()
         const auto &prints{get_fff_prints()};
 
         bool all_finished{true};
-        for (std::size_t bed_index{}; bed_index < s_multiple_beds.get_number_of_beds(); ++bed_index)
+        for (std::size_t bed_index{}; bed_index < std::size_t(s_multiple_beds.get_number_of_beds()); ++bed_index)
         {
             const std::unique_ptr<Print> &print{prints[bed_index]};
             if (!print->finished() && is_sliceable(s_print_statuses[bed_index]))
@@ -2910,6 +2934,8 @@ void GLCanvas3D::reload_scene(bool refresh_immediately, bool force_full_scene_re
 
     if (!m_initialized)
         return;
+    // The hovered volume indices refer to the volumes being replaced: the next press picks again
+    m_picked_position = Vec2d(DBL_MAX, DBL_MAX);
 
     _set_current();
 
@@ -2976,7 +3002,6 @@ void GLCanvas3D::reload_scene(bool refresh_immediately, bool force_full_scene_re
     m_reload_delayed = (m_surface == nullptr || !m_surface->isShown()) && !refresh_immediately &&
                        !force_full_scene_refresh;
 
-    PrinterTechnology printer_technology = current_printer_technology();
     std::map<size_t, size_t> volume_idxs_wipe_towers_old; // map from geometry_id.second to volume_id
 
     // Release invalidated volumes to conserve GPU memory in case of delayed refresh (see m_reload_delayed).
@@ -3469,6 +3494,8 @@ void GLCanvas3D::unbind_event_handlers()
         m_canvas->Unbind(wxEVT_SET_FOCUS, &GLCanvas3D::on_set_focus, this);
 
         m_event_handlers_bound = false;
+        // The view is being left, so its canvas is hidden
+        m_view_button.close();
     }
 }
 
@@ -3479,6 +3506,10 @@ void GLCanvas3D::on_idle(wxIdleEvent &evt)
 
     if (!m_event_poster)
         return;
+
+    // A canvas hidden by a Settings tab gets no mouse event to close the view button
+    if (m_view_button.is_active() && !_is_shown_on_screen())
+        m_view_button.close();
 
     // Process state updates (toolbars, notifications, gizmos).
     m_dirty |= m_main_toolbar.update_items_state();
@@ -3655,6 +3686,7 @@ void GLCanvas3D::on_char_internal(KeyInput &key)
 
         case WXK_BACK:
         case WXK_DELETE:
+        case WXK_NUMPAD_DELETE:
             m_event_poster->postEvent(CanvasEventType::ToolbarDeleteAll);
             break;
 #ifdef __APPLE__
@@ -3666,15 +3698,6 @@ void GLCanvas3D::on_char_internal(KeyInput &key)
             m_labels.show(!m_labels.is_shown());
             m_dirty = true;
             break;
-#ifdef __APPLE__
-        case 'l':
-        case 'L':
-#else  /* __APPLE__ */
-        case WXK_CONTROL_L:
-#endif /* __APPLE__ */
-            if (!m_main_toolbar.is_enabled())
-                show_legend(!is_legend_shown());
-            break;
         default:
             key.propagate = true;
         }
@@ -3685,6 +3708,7 @@ void GLCanvas3D::on_char_internal(KeyInput &key)
         {
         case WXK_BACK:
         case WXK_DELETE:
+        case WXK_NUMPAD_DELETE:
         {
             m_event_poster->postEvent(CanvasEventType::ToolbarDelete);
             break;
@@ -4171,11 +4195,13 @@ void GLCanvas3D::on_key_internal(KeyInput &key)
                     }
                 }
 
-                // Delete/Backspace: these are "special keys" excluded from the menu
-                // accelerator table (see wxExtensions.cpp), and on Windows they don't
-                // generate wxEVT_CHAR, so forward them to the char handler on KeyDown.
-                if (keyCode == WXK_BACK || keyCode == WXK_DELETE)
+#ifndef _WIN32
+                // Off Windows, Delete is forwarded to the char handler from the key-down; Backspace has a char
+                // event of its own. On Windows wx generates the char event for Delete (numpad Delete included)
+                // once the key-down is skipped below, so the char handler sees it once.
+                if (keyCode == WXK_DELETE || keyCode == WXK_NUMPAD_DELETE)
                     on_char_internal(key);
+#endif
             }
         }
     }
@@ -4384,7 +4410,20 @@ void GLCanvas3D::on_mouse_internal(MouseInput &mouse)
         // ignore left up events coming from imgui windows and not processed by them
         m_mouse.ignore_left_up = true;
     m_tooltip.set_in_imgui(false);
-    if (imgui->update_mouse_data(mouse))
+    // A press on an ImGui surface gives the canvas the keyboard before ImGui reads the press, as a press on the
+    // scene does below: an edit in another window ends and the next keys reach the canvas. A toolbar's press does
+    // neither. Counted where the keyboard is still elsewhere behind the call; the press goes on to ImGui.
+    if (mouse.is_any_button_down() && ImGuiPureWrap::want_mouse() && m_surface && !m_surface->hasFocus())
+    {
+        m_surface->setFocus();
+        if (!m_surface->hasFocus())
+            DBG_COUNT_LOAD("CANVAS_KEYBOARD_NOT_TAKEN");
+    }
+    const bool imgui_took = imgui->update_mouse_data(mouse);
+    // The view button comes ahead of the toolbars, the gizmos and the scene
+    if (_view_button_on_mouse(mouse, imgui_took))
+        return;
+    if (imgui_took)
     {
         m_mouse.position = (mouse.type == MouseEventType::Leave) ? Vec2d(-1.0, -1.0) : pos.cast<double>();
         m_tooltip.set_in_imgui(true);
@@ -4410,6 +4449,21 @@ void GLCanvas3D::on_mouse_internal(MouseInput &mouse)
     else
 #endif /* __WXMSW__ */
     {
+    }
+
+    // A press acts on what the last picking pass found under the pointer. When the pointer moved or the scene was
+    // reloaded since that pass, with no frame drawn in between (the UI thread was busy, as it is after a drag), a frame
+    // is drawn first, so the press does not land on the object a drag just let go of. Without volumes there is no
+    // picking pass to run.
+    if (mouse.is_any_button_down() && m_picking_enabled && !m_volumes.empty() &&
+        m_picked_position != pos.cast<double>())
+    {
+        m_mouse.position = pos.cast<double>();
+        render();
+        if (m_picked_position == pos.cast<double>())
+            DBG_COUNT_LOAD("CANVAS_PRESS_PICKED_AGAIN");
+        else
+            DBG_COUNT_LOAD("CANVAS_PRESS_PICK_NOT_REFRESHED");
     }
 
     if (m_main_toolbar.on_mouse(mouse, *this))
@@ -4501,7 +4555,7 @@ void GLCanvas3D::on_mouse_internal(MouseInput &mouse)
     if (mouse.is_any_button_down() && m_surface && !m_surface->hasFocus())
         m_surface->setFocus();
 
-    if ((mouse.type == MouseEventType::Enter))
+    if (mouse.type == MouseEventType::Enter)
     {
         if (m_mouse.dragging && !mouse.left_down && !mouse.right_down && !mouse.middle_down)
         {
@@ -4543,7 +4597,7 @@ void GLCanvas3D::on_mouse_internal(MouseInput &mouse)
         m_mouse.set_start_position_2D_as_invalid();
         //#endif
     }
-    else if ((mouse.type == MouseEventType::Leave))
+    else if (mouse.type == MouseEventType::Leave)
     {
         _deactivate_undo_redo_toolbar_items();
 
@@ -4559,7 +4613,7 @@ void GLCanvas3D::on_mouse_internal(MouseInput &mouse)
 #ifndef _WIN32
         // Track genuine LeftDown events on the canvas so we can filter
         // phantom LeftUp events that GTK/Cocoa deliver after popup menus close.
-        if ((mouse.type == MouseEventType::LeftDown))
+        if (mouse.type == MouseEventType::LeftDown)
             m_mouse.left_down_on_canvas = true;
 #endif
         if (_deactivate_undo_redo_toolbar_items() || _deactivate_arrange_menu())
@@ -4578,7 +4632,9 @@ void GLCanvas3D::on_mouse_internal(MouseInput &mouse)
         else
         {
             const bool rectangle_selection_dragging = m_rectangle_selection.is_dragging();
-            if ((mouse.type == MouseEventType::LeftDown) && (mouse.shift || mouse.alt) && m_picking_enabled)
+            // The Preview starts a rectangle only over its scene, not over the strip beside it.
+            if ((mouse.type == MouseEventType::LeftDown) && (mouse.shift || mouse.alt) &&
+                _rectangle_selection_enabled() && (m_picking_enabled || _is_in_scene_viewport(pos.cast<double>())))
             {
                 if (m_gizmos.get_current_type() != GLGizmosManager::FdmSupports &&
                     m_gizmos.get_current_type() != GLGizmosManager::Seam &&
@@ -4635,7 +4691,7 @@ void GLCanvas3D::on_mouse_internal(MouseInput &mouse)
                         m_dirty = true;
                     }
                 }
-                else if ((mouse.type == MouseEventType::LeftDown))
+                else if (mouse.type == MouseEventType::LeftDown)
                 {
                     select_bed(s_multiple_beds.get_last_hovered_bed(), true);
                 }
@@ -4725,7 +4781,7 @@ void GLCanvas3D::on_mouse_internal(MouseInput &mouse)
             was_outside = is_outside;
         }
     }
-    else if (mouse.dragging && mouse.left_down && m_picking_enabled && m_rectangle_selection.is_dragging())
+    else if (mouse.dragging && mouse.left_down && _rectangle_selection_enabled() && m_rectangle_selection.is_dragging())
     {
         // keeps the mouse position updated while dragging the selection rectangle
         m_mouse.position = pos.cast<double>();
@@ -4834,12 +4890,36 @@ void GLCanvas3D::on_mouse_internal(MouseInput &mouse)
             // of the scene with the background processing data should be performed.
             m_event_poster->postEvent(CanvasEventType::MouseDraggingFinished);
         }
-        else if ((mouse.type == MouseEventType::LeftUp) && m_picking_enabled && m_rectangle_selection.is_dragging())
+        else if ((mouse.type == MouseEventType::LeftUp) && _rectangle_selection_enabled() &&
+                 m_rectangle_selection.is_dragging())
         {
-            if (mouse.shift || mouse.alt)
-                _update_selection_from_hover();
+            if (m_picking_enabled)
+            {
+                if (mouse.shift || mouse.alt)
+                    _update_selection_from_hover();
+            }
+            else if (m_rectangle_selection.get_width() <= float(Mouse::Drag::MoveThresholdPx) &&
+                     m_rectangle_selection.get_height() <= float(Mouse::Drag::MoveThresholdPx))
+            {
+                // A Shift or Alt click that barely moved selects as a plain click does.
+                _post_preview_left_click(pos, mouse.shift);
+            }
+            else if (mouse.shift || mouse.alt)
+            {
+                Vec2d corner_min(m_rectangle_selection.get_left(), m_rectangle_selection.get_bottom());
+                Vec2d corner_max(m_rectangle_selection.get_right(), m_rectangle_selection.get_top());
+#if ENABLE_RETINA_GL
+                const double factor = double(m_retina_helper->get_scale_factor());
+                corner_min /= factor;
+                corner_max /= factor;
+#endif // ENABLE_RETINA_GL
+                m_preview_rectangle_select_fn(corner_min, corner_max,
+                                              m_rectangle_selection.get_state() ==
+                                                  GLSelectionRectangle::EState::Deselect);
+            }
 
             m_rectangle_selection.stop_dragging();
+            m_dirty = true;
         }
         else if ((mouse.type == MouseEventType::LeftUp) && !m_mouse.ignore_left_up && !m_mouse.dragging &&
                  m_hover_volume_idxs.empty() && !is_layers_editing_enabled())
@@ -4855,23 +4935,9 @@ void GLCanvas3D::on_mouse_internal(MouseInput &mouse)
             )
                 deselect_all();
 
-            // The Preview has no picking pass: the plater resolves the click against the shells and selects
-            // through the object list, as a click does in Prepare.
-            if (m_canvas_role == CanvasRole::Preview && is_editor() && _is_in_scene_viewport(pos.cast<double>())
-#ifndef _WIN32
-                && m_mouse.left_down_on_canvas
-#endif
-            )
-            {
-                Vec2d logical_pos = pos.cast<double>();
-#if ENABLE_RETINA_GL
-                const float factor = m_retina_helper->get_scale_factor();
-                logical_pos = logical_pos.cwiseQuotient(Vec2d(factor, factor));
-#endif // ENABLE_RETINA_GL
-                m_event_poster->postEvent(CanvasEventType::PreviewLeftClick, std::make_pair(logical_pos, mouse.shift));
-            }
+            _post_preview_left_click(pos, mouse.shift);
         }
-        else if ((mouse.type == MouseEventType::RightUp))
+        else if (mouse.type == MouseEventType::RightUp)
         {
             // forces a frame render to ensure that m_hover_volume_idxs is updated even when the user right clicks while
             // the context menu is already shown
@@ -4916,7 +4982,7 @@ void GLCanvas3D::on_mouse_internal(MouseInput &mouse)
 
         mouse_up_cleanup();
     }
-    else if ((mouse.type == MouseEventType::Motion))
+    else if (mouse.type == MouseEventType::Motion)
     {
         m_mouse.position = pos.cast<double>();
 
@@ -4974,6 +5040,66 @@ void GLCanvas3D::on_mouse_internal(MouseInput &mouse)
     if (on_enter_workaround)
         m_mouse.position = Vec2d(-1., -1.);
 #endif /* __WXMSW__ */
+}
+
+bool GLCanvas3D::_view_button_on_mouse(const MouseInput &mouse, bool imgui_took)
+{
+    const ViewButton::Response response = m_view_button.on_mouse(mouse, imgui_took, _view_button_placement());
+    if (!response.consumed)
+        return false;
+
+    m_mouse.position = Vec2d(mouse.x, mouse.y);
+    m_mouse.set_start_position_3D_as_invalid();
+    // A press gives the canvas the keyboard, as one on the scene does, so the number keys work after a pick
+    if ((mouse.type == MouseEventType::LeftDown || mouse.type == MouseEventType::LeftDClick) && m_surface &&
+        !m_surface->hasFocus())
+        m_surface->setFocus();
+    if (mouse.is_any_button_up())
+        mouse_up_cleanup();
+    // A pick turns the camera about its target and keeps the zoom. Shift+click also recentres on the bed and fits it,
+    // as the view's number key does. Both run here in the mouse handler, outside any frame.
+    if (response.view != nullptr)
+    {
+        if (mouse.shift)
+            select_view(response.view);
+        else
+        {
+            get_camera().select_view(response.view);
+            if (m_surface != nullptr)
+                m_surface->refresh();
+        }
+    }
+    m_dirty = true;
+    return true;
+}
+
+ViewButton::Placement GLCanvas3D::_view_button_placement() const
+{
+    const Size cnv_size = get_canvas_size();
+
+    ViewButton::Placement placement;
+    placement.scale = get_imgui()->get_style_scaling();
+    placement.view_left = get_shown_left_panel();
+    placement.view_right = float(cnv_size.get_width()) - get_shown_right_panel();
+    placement.view_height = float(cnv_size.get_height());
+    placement.mirrored = wxGetApp().legacy_prepare_layout();
+    // The G-code viewer reserves no strip, so its open legend counts as a panel on the control's side
+    if (is_gcode_viewer() && is_legend_drawn() && !is_legend_collapsed())
+    {
+        if (placement.mirrored)
+            placement.view_right -= m_gcode_viewer.get_legend_width();
+        else
+            placement.view_left += m_gcode_viewer.get_legend_width();
+    }
+    // The layer height bar stands on the same side as the control
+    if (m_layers_editing.is_enabled() && m_layers_editing.last_object_id >= 0 && m_layers_editing.object_max_z() > 0.0f)
+    {
+        const Rect bar = LayersEditing::get_bar_rect_screen(*this);
+        placement.bar_edge = placement.mirrored ? bar.get_left() : bar.get_right();
+    }
+    if (m_moves_slider_rect_fn)
+        placement.moves_slider = m_moves_slider_rect_fn(*this);
+    return placement;
 }
 
 void GLCanvas3D::on_paint(wxPaintEvent &evt)
@@ -5046,6 +5172,36 @@ void GLCanvas3D::do_move(const std::string &snapshot_type)
     if (m_model == nullptr)
         return;
 
+    // A calibration test's objects move in X and Y alone: a move of their volumes is refused whole, before its
+    // snapshot, and the scene shows the model again
+    const CalibrationPtr &calibration = m_model->calibration();
+    const auto is_test_object = [&calibration](const ModelObject *object)
+    {
+        return calibration && object != nullptr && calibration->owns(object->id());
+    };
+    if (calibration && m_selection.get_mode() == Selection::Volume)
+    {
+        bool test_volume = false;
+        for (unsigned int i : m_selection.get_volume_idxs())
+        {
+            const int object_idx = m_volumes.volumes[i]->object_idx();
+            test_volume = test_volume || (0 <= object_idx && object_idx < (int) m_model->objects.size() &&
+                                          is_test_object(m_model->objects[object_idx]));
+        }
+        if (test_volume && wxGetApp().plater()->calibration_refuses("move_volume"))
+        {
+            reload_scene(true);
+            obj_manipul_set_dirty();
+            return;
+        }
+    }
+    bool test_moved_more = false;
+
+    // A committed move is a user action in the crash report; its snapshot is not noted again
+    std::optional<Plater::CrashActionNote> crash_note;
+    if (!snapshot_type.empty())
+        crash_note.emplace(Luminary::crash::Action::Move);
+
     if (!snapshot_type.empty())
         m_event_poster->postEvent(CanvasEventType::TakeSnapshot, I18N::translate_utf8(snapshot_type));
 
@@ -5076,7 +5232,19 @@ void GLCanvas3D::do_move(const std::string &snapshot_type)
             ModelObject *model_object = m_model->objects[object_idx];
             if (model_object != nullptr)
             {
-                if (selection_mode == Selection::Instance)
+                if (selection_mode == Selection::Instance && is_test_object(model_object))
+                {
+                    // A test's instance takes the X and Y of its new offset and nothing else of the volume's
+                    // transformation
+                    ModelInstance *instance = model_object->instances[instance_idx];
+                    const Geometry::Transformation &moved = v->get_instance_transformation();
+                    test_moved_more = test_moved_more ||
+                                      std::abs(moved.get_offset(Z) - instance->get_offset(Z)) > EPSILON ||
+                                      !moved.get_matrix_no_offset().isApprox(instance->get_matrix_no_offset());
+                    instance->set_offset(X, moved.get_offset(X));
+                    instance->set_offset(Y, moved.get_offset(Y));
+                }
+                else if (selection_mode == Selection::Instance)
                     model_object->instances[instance_idx]->set_transformation(v->get_instance_transformation());
                 else if (selection_mode == Selection::Volume)
                     model_object->volumes[volume_idx]->set_transformation(v->get_volume_transformation());
@@ -5097,6 +5265,14 @@ void GLCanvas3D::do_move(const std::string &snapshot_type)
                 }
             }
         }
+    }
+
+    // A test's instance that was asked for more than X and Y (a Z, a rotation with the move): that part is refused
+    // and the scene shows the model's place again
+    if (test_moved_more && wxGetApp().plater()->calibration_refuses("move_z"))
+    {
+        reload_scene(true);
+        obj_manipul_set_dirty();
     }
 
     // Fixes flying instances
@@ -5141,8 +5317,22 @@ void GLCanvas3D::do_move(const std::string &snapshot_type)
 
 void GLCanvas3D::do_rotate(const std::string &snapshot_type)
 {
+    // Refused while a calibration test is open: the scene, which a gizmo or a field already turned, shows the
+    // model again before the call returns
+    if (wxGetApp().plater()->calibration_refuses("rotate"))
+    {
+        reload_scene(true);
+        obj_manipul_set_dirty();
+        return;
+    }
+
     if (m_model == nullptr)
         return;
+
+    // A committed rotation is a user action in the crash report; its snapshot is not noted again
+    std::optional<Plater::CrashActionNote> crash_note;
+    if (!snapshot_type.empty())
+        crash_note.emplace(Luminary::crash::Action::Rotate);
 
     if (!snapshot_type.empty())
         m_event_poster->postEvent(CanvasEventType::TakeSnapshot, I18N::translate_utf8(snapshot_type));
@@ -5244,8 +5434,22 @@ void GLCanvas3D::do_rotate(const std::string &snapshot_type)
 
 void GLCanvas3D::do_scale(const std::string &snapshot_type)
 {
+    // Refused while a calibration test is open: the scene, which a gizmo or a field already scaled, shows the
+    // model again before the call returns
+    if (wxGetApp().plater()->calibration_refuses("scale"))
+    {
+        reload_scene(true);
+        obj_manipul_set_dirty();
+        return;
+    }
+
     if (m_model == nullptr)
         return;
+
+    // A committed scale is a user action in the crash report; its snapshot is not noted again
+    std::optional<Plater::CrashActionNote> crash_note;
+    if (!snapshot_type.empty())
+        crash_note.emplace(Luminary::crash::Action::Scale);
 
     if (!snapshot_type.empty())
         m_event_poster->postEvent(CanvasEventType::TakeSnapshot, I18N::translate_utf8(snapshot_type));
@@ -5325,8 +5529,22 @@ void GLCanvas3D::do_scale(const std::string &snapshot_type)
 
 void GLCanvas3D::do_mirror(const std::string &snapshot_type)
 {
+    // Refused while a calibration test is open: the scene, which a field or a menu already mirrored, shows the
+    // model again before the call returns
+    if (wxGetApp().plater()->calibration_refuses("mirror"))
+    {
+        reload_scene(true);
+        obj_manipul_set_dirty();
+        return;
+    }
+
     if (m_model == nullptr)
         return;
+
+    // A committed mirror is a user action in the crash report; its snapshot is not noted again
+    std::optional<Plater::CrashActionNote> crash_note;
+    if (!snapshot_type.empty())
+        crash_note.emplace(Luminary::crash::Action::Mirror);
 
     if (!snapshot_type.empty())
         m_event_poster->postEvent(CanvasEventType::TakeSnapshot, I18N::translate_utf8(snapshot_type));
@@ -5399,6 +5617,15 @@ void GLCanvas3D::do_mirror(const std::string &snapshot_type)
 
 void GLCanvas3D::do_reset_skew(const std::string &snapshot_type)
 {
+    // Refused while a calibration test is open: the scene, whose skew a field already reset, shows the model again
+    // before the call returns
+    if (wxGetApp().plater()->calibration_refuses("reset_skew"))
+    {
+        reload_scene(true);
+        obj_manipul_set_dirty();
+        return;
+    }
+
     if (m_model == nullptr)
         return;
 
@@ -6164,7 +6391,8 @@ bool GLCanvas3D::_init_main_toolbar()
 
     item.name = "arrangecurrent";
     item.icon_filename = "arrange_current.svg";
-    item.tooltip = _u8L("Arrange current bed") + " [D]\n" + _u8L("Arrange selection on current bed") + " [Shift+D]\n";
+    item.tooltip = _u8L("Arrange current plate") + " [D]\n" + _u8L("Arrange selection on current plate") +
+                   " [Shift+D]\n";
     item.sprite_id = sprite_id++;
     item.left.action_callback = [this]()
     {
@@ -6694,8 +6922,17 @@ void GLCanvas3D::_picking_pass()
 #endif // ENABLE_RAYCAST_PICKING_DEBUG
         return;
     }
+    m_picked_position = m_mouse.position;
 
     m_hover_volume_idxs.clear();
+
+    // While the view button has the pointer, nothing behind it is hovered
+    if (m_view_button.has_pointer())
+    {
+        m_gizmos.set_hover_id(-1);
+        _update_volumes_hover_state();
+        return;
+    }
 
     const ClippingPlane clipping_plane = m_gizmos.get_clipping_plane().inverted_normal();
     const SceneRaycaster::HitResult hit = m_scene_raycaster.hit(m_mouse.position, get_camera(), &clipping_plane);
@@ -7085,7 +7322,6 @@ void GLCanvas3D::_render_gcode()
         static int last_scroll_direction = 0;
 
         const auto &visible_range = m_gcode_viewer.get_gcode_view_visible_range();
-        const auto &enabled_range = m_gcode_viewer.get_gcode_view_enabled_range();
 
         // Check if the PREVIOUS scroll moved us (before we do this one)
         bool position_changed = (visible_range[0] != last_visible_start || visible_range[1] != last_visible_end);
@@ -7453,6 +7689,9 @@ void GLCanvas3D::_render_overlays()
     // Hamburger menu button in top-left of 3D view (already skips Preview internally)
     _render_sidebar_toggle_imgui();
 
+    // Drawn in every view, the autoslicing overview included
+    m_view_button.render(_view_button_placement(), get_camera());
+
     if (m_layers_editing.last_object_id >= 0 && m_layers_editing.object_max_z() > 0.0f)
         m_layers_editing.render_overlay(*this);
 
@@ -7479,17 +7718,17 @@ std::string get_status_text(PrintStatus status)
     switch (status)
     {
     case PrintStatus::idle:
-        return _u8L("Unsliced bed");
+        return _u8L("Unsliced plate");
     case PrintStatus::running:
         return _u8L("Slicing") + "...";
     case PrintStatus::finished:
-        return _u8L("Sliced bed");
+        return _u8L("Sliced plate");
     case PrintStatus::outside:
         return _u8L("Object at boundary");
     case PrintStatus::invalid:
         return _u8L("Invalid data");
     case PrintStatus::empty:
-        return _u8L("Empty bed");
+        return _u8L("Empty plate");
     case PrintStatus::toolpath_outside:
         return _u8L("Toolpath exceeds bounds");
     }
@@ -7933,10 +8172,45 @@ bool GLCanvas3D::is_strip_hidden() const
     return m_strip_hidden_fn && m_strip_hidden_fn();
 }
 
+Vec2d GLCanvas3D::canvas_to_scene_ndc(const Vec2d &pos) const
+{
+    const std::array<int, 4> &viewport = get_camera().get_viewport();
+    if (viewport[2] <= 0 || viewport[3] <= 0)
+        return Vec2d::Zero();
+    // The viewport's origin is the canvas's bottom left.
+    const double gl_y = double(get_canvas_size().get_height()) - pos.y();
+    return {2.0 * (pos.x() - double(viewport[0])) / double(viewport[2]) - 1.0,
+            2.0 * (gl_y - double(viewport[1])) / double(viewport[3]) - 1.0};
+}
+
 float GLCanvas3D::_shown_panel_offset() const
 {
     // The center of the canvas beside the shown panel, relative to the canvas center.
     return 0.5f * (get_shown_left_panel() - get_shown_right_panel());
+}
+
+bool GLCanvas3D::_rectangle_selection_enabled() const
+{
+    return m_picking_enabled ||
+           (m_canvas_role == CanvasRole::Preview && is_editor() && m_preview_rectangle_select_fn != nullptr);
+}
+
+void GLCanvas3D::_post_preview_left_click(const Point &pos, bool shift)
+{
+    // The Preview has no picking pass: the plater resolves the click against the shells and selects
+    // through the object list, as a click does in Prepare.
+    if (m_canvas_role != CanvasRole::Preview || !is_editor() || !_is_in_scene_viewport(pos.cast<double>()))
+        return;
+#ifndef _WIN32
+    if (!m_mouse.left_down_on_canvas)
+        return;
+#endif
+    Vec2d logical_pos = pos.cast<double>();
+#if ENABLE_RETINA_GL
+    const float factor = m_retina_helper->get_scale_factor();
+    logical_pos = logical_pos.cwiseQuotient(Vec2d(factor, factor));
+#endif // ENABLE_RETINA_GL
+    m_event_poster->postEvent(CanvasEventType::PreviewLeftClick, std::make_pair(logical_pos, shift));
 }
 
 bool GLCanvas3D::_is_in_scene_viewport(const Vec2d &pos) const

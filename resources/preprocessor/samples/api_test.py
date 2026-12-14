@@ -1,3 +1,7 @@
+#/|/ Copyright (c) preFlight 2025+ oozeBot, LLC
+#/|/
+#/|/ Released under AGPLv3 or higher
+#/|/
 """Unified API test script for the preFlight pre-processor.
 
 Exercises every binding in the preFlight Python API and prints a PASS/FAIL report.
@@ -23,10 +27,102 @@ destroy the print. To run without modifications, remove this script from
 the preprocessor folder.
 """
 
+import os
 import re
 import sys
 import preFlight
 from preFlight import MoveType, ExtrusionRole, CustomEventType
+
+
+def _is_int(s):
+    return re.fullmatch(r"-?\d+", s) is not None
+
+
+def _is_float(s):
+    try:
+        float(s)
+    except ValueError:
+        return False
+    return True
+
+
+def _is_bool(s):
+    return s in ("0", "1")
+
+
+def _is_percent(s):
+    return s.endswith("%") and _is_float(s[:-1])
+
+
+def _is_float_or_percent(s):
+    return _is_float(s[:-1] if s.endswith("%") else s)
+
+
+def _is_name(s):
+    return re.fullmatch(r"[^\s,;]+", s) is not None
+
+
+def _is_point(s):
+    return s.count("x") == 1 and all(_is_float(p) for p in s.split("x"))
+
+
+# Every format comment the type stub puts on a setting, as (list separator, element test).
+# A setting without a comment is free text.
+STUB_FORMATS = {
+    "float": (None, _is_float),
+    "int": (None, _is_int),
+    "bool (0/1)": (None, _is_bool),
+    "percentage": (None, _is_percent),
+    "float or percentage": (None, _is_float_or_percent),
+    "enum name": (None, _is_name),
+    "semicolon-separated strings": (";", None),
+    "comma-separated floats": (",", _is_float),
+    "comma-separated ints": (",", _is_int),
+    "comma-separated bools (0/1)": (",", _is_bool),
+    "comma-separated percentages": (",", _is_percent),
+    "comma-separated XxY points": (",", _is_point),
+    "comma-separated enum names": (",", _is_name),
+    "comma-separated floats or percentages, nil when unset":
+        (",", lambda s: s == "nil" or _is_float_or_percent(s)),
+    "comma-separated ints, nil when unset": (",", lambda s: s == "nil" or _is_int(s)),
+}
+
+
+def read_stub_settings():
+    """The settings the preFlight.py type stub beside this script declares, as {name: format comment}.
+
+    None when there is no stub to read. The stub is read as text: "import preFlight" always
+    resolves to the module embedded in preFlight, never to that file.
+    """
+    here = globals().get("__file__")
+    if not here:
+        return None
+    try:
+        with open(os.path.join(os.path.dirname(os.path.abspath(here)), "preFlight.py"), encoding="utf-8") as f:
+            text = f.read()
+    except OSError:
+        return None
+    block = re.search(r"^class Settings:\n(.*?)^class ", text, re.S | re.M)
+    if not block:
+        return {}
+    return dict(re.findall(r"^    (\w+): str(?:  # (.*))?$", block.group(1), re.M))
+
+
+def stub_format_problem(comment, value):
+    """Why a runtime value breaks the format its stub comment declares, or None when it holds."""
+    if not comment:
+        return None
+    if comment not in STUB_FORMATS:
+        return "unknown format comment"
+    separator, element_ok = STUB_FORMATS[comment]
+    if element_ok is None:
+        return None
+    if separator is None:
+        return None if element_ok(value) else "value does not fit"
+    # An empty string is a list with no entries
+    if value == "" or all(element_ok(item) for item in value.split(separator)):
+        return None
+    return f"not every '{separator}' separated entry fits"
 
 
 def process(gcode: preFlight.GCode):
@@ -81,6 +177,10 @@ def process(gcode: preFlight.GCode):
 
     check("extruder_colors is list", isinstance(gcode.extruder_colors, list),
           f"got {type(gcode.extruder_colors)}")
+    check("extruder_colors holds one #RRGGBB color per extruder",
+          len(gcode.extruder_colors) == gcode.extruder_count
+          and all(re.match(r"#[0-9A-Fa-f]{6}", c) for c in gcode.extruder_colors),
+          f"got {gcode.extruder_colors} for {gcode.extruder_count} extruders")
 
     check("spiral_vase_mode is bool", isinstance(gcode.spiral_vase_mode, bool),
           f"got {type(gcode.spiral_vase_mode)}")
@@ -129,11 +229,46 @@ def process(gcode: preFlight.GCode):
     # Both dot notation and bracket notation work
     check("dot and bracket match", settings.nozzle_diameter == settings["nozzle_diameter"])
 
+    # The z_offset setting is the Z offset added to every Z height, the number gcode.z_offset gives in single precision
+    check("settings.z_offset matches gcode.z_offset",
+          "z_offset" in settings and abs(float(settings.z_offset) - gcode.z_offset) <= 0.000001,
+          f"got {settings['z_offset'] if 'z_offset' in settings else 'no z_offset'} and {gcode.z_offset}")
+
     print(f"    nozzle_diameter = {settings.nozzle_diameter}")
     print(f"    layer_height = {settings.layer_height}")
     print(f"    travel_speed = {settings.travel_speed}")
     print(f"    temperature = {settings.temperature}")
     print(f"    bed_shape = {settings.bed_shape[:40]}...")
+
+    # ---------------------------------------------------------------
+    # 1c. Type stub (the preFlight.py beside this script) against the runtime settings
+    # ---------------------------------------------------------------
+    print("\n--- Type Stub ---")
+
+    stub = read_stub_settings()
+    if stub is None:
+        print("    skipped: no preFlight.py stub beside this script")
+    else:
+        runtime_keys = set(settings.keys())
+        undeclared = sorted(runtime_keys - set(stub))
+        absent = sorted(set(stub) - runtime_keys)
+        check("stub declares every runtime setting", not undeclared,
+              f"{len(undeclared)} undeclared: {', '.join(undeclared[:5])}")
+        check("stub declares no setting the runtime lacks", not absent,
+              f"{len(absent)} absent at runtime: {', '.join(absent[:5])}")
+
+        problems = []
+        for key in sorted(runtime_keys & set(stub)):
+            problem = stub_format_problem(stub[key], settings[key])
+            if problem:
+                problems.append(f"{key} = '{settings[key][:30]}' ({stub[key]}): {problem}")
+        check("runtime values fit the stub's format comments", not problems,
+              f"{len(problems)} settings: {'; '.join(problems[:5])}")
+        extruders = len(settings.nozzle_diameter.split(","))
+        print(f"    {len(stub)} settings declared, {extruders} extruder(s)")
+        if extruders == 1:
+            print("    one extruder: every per-extruder list holds a single value, so its separator"
+                  " went unchecked; slice a multi-extruder project to check them")
 
     # ---------------------------------------------------------------
     # 2. Filament configuration

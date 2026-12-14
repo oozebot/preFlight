@@ -10,6 +10,9 @@
 
 #include <wx/string.h>
 
+#include <bitset>
+#include <type_traits>
+
 #include "luminary/geometry/primitives/Point.hpp"
 #include "luminary/colour/rgb/Color.hpp"
 #include "luminary/geometry/contours/Polygon.hpp"
@@ -49,6 +52,12 @@ class ImGuiWrapper
     bool m_disabled{false};
     bool m_new_frame_open{false};
     bool m_requires_extra_frame{false};
+    using KeyBits = std::bitset<std::extent_v<decltype(ImGuiIO::KeysDown)>>;
+    // Keys pressed while ImGui wanted the keyboard that no NewFrame has read yet: the next NewFrame
+    // reads them as their event set them, whatever the keyboard's state is by then.
+    KeyBits m_keys_held_to_frame;
+    // Releases of held keys that came before their NewFrame; they are applied before the NewFrame after it.
+    KeyBits m_keys_up_deferred;
     std::map<wchar_t, int> m_custom_glyph_rects_ids;
     std::string m_clipboard_text;
 
@@ -156,6 +165,8 @@ private:
     void init_font(bool compress);
     void init_input();
     void init_style();
+    // Opens ImGui's frame unless one is open. by_mouse: a mouse event opens it and has just written the buttons.
+    void open_frame(bool by_mouse);
     void render_draw_data(ImDrawData *draw_data);
     bool display_initialized() const;
     void destroy_font();
@@ -176,4 +187,3 @@ ColorRGBA from_ImVec4(const ImVec4 &color);
 } // namespace ImGuiPSWrap
 
 } // namespace DSKY
-

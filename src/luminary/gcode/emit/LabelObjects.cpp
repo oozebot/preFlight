@@ -100,6 +100,68 @@ std::string label_name_for_gcode(std::string name, LabelObjectsStyle style, GCod
     return name;
 }
 
+size_t make_klipper_labels_unique(std::vector<std::string> &names)
+{
+    // Whether a and b may name one object once a reader folds letter case: equal, equal once ASCII
+    // a to z are upper-cased, or either holds a byte above 0x7F (no case table is read, so such a
+    // pair is taken to be able to fold together)
+    auto may_differ_only_in_case = [](const std::string &a, const std::string &b)
+    {
+        if (a == b)
+            return true;
+        auto above_ascii = [](const std::string &s)
+        {
+            return std::any_of(s.begin(), s.end(), [](char c) { return static_cast<unsigned char>(c) > 0x7F; });
+        };
+        if (above_ascii(a) || above_ascii(b))
+            return true;
+        if (a.size() != b.size())
+            return false;
+        auto upper = [](char c)
+        {
+            return c >= 'a' && c <= 'z' ? char(c - 'a' + 'A') : c;
+        };
+        for (size_t k = 0; k < a.size(); ++k)
+            if (upper(a[k]) != upper(b[k]))
+                return false;
+        return true;
+    };
+
+    // A name is renamed when an earlier name of the list is equal to it byte for byte
+    std::vector<bool> duplicate(names.size(), false);
+    for (size_t i = 1; i < names.size(); ++i)
+        duplicate[i] = std::find(names.begin(), names.begin() + i, names[i]) != names.begin() + i;
+
+    size_t changed = 0;
+    for (size_t i = 0; i < names.size(); ++i)
+    {
+        if (!duplicate[i])
+            continue;
+        // A suffix is taken while another name of the list, as it stands, ends in it after a name
+        // that may differ from this one only in letter case
+        const std::string base = names[i];
+        for (size_t n = 2;; ++n)
+        {
+            const std::string ending = "_" + std::to_string(n);
+            bool taken = false;
+            for (size_t j = 0; j < names.size() && !taken; ++j)
+            {
+                const std::string &other = names[j];
+                taken = j != i && other.size() >= ending.size() &&
+                        other.compare(other.size() - ending.size(), ending.size(), ending) == 0 &&
+                        may_differ_only_in_case(other.substr(0, other.size() - ending.size()), base);
+            }
+            if (!taken)
+            {
+                names[i] = base + ending;
+                break;
+            }
+        }
+        ++changed;
+    }
+    return changed;
+}
+
 void LabelObjects::init(const SpanOfConstPtrs<PrintObject> &objects, LabelObjectsStyle label_object_style,
                         GCodeFlavor gcode_flavor)
 {
@@ -219,6 +281,20 @@ void LabelObjects::init(const SpanOfConstPtrs<PrintObject> &objects, LabelObject
             m_label_data.emplace_back(LabelData{pi, name, center_str, polygon_str, unique_id});
             ++unique_id;
         }
+    }
+
+    // Klipper files an object under its name, so two equal labels would be one object to it: the
+    // later ones get a numbered suffix. Every label line reads LabelData::name.
+    if (m_label_objects_style == LabelObjectsStyle::Firmware && m_flavor == gcfKlipper)
+    {
+        std::vector<std::string> names;
+        names.reserve(m_label_data.size());
+        for (const LabelData &label : m_label_data)
+            names.push_back(label.name);
+        const size_t changed = make_klipper_labels_unique(names);
+        for (size_t i = 0; i < m_label_data.size(); ++i)
+            m_label_data[i].name = std::move(names[i]);
+        DBG_COUNT_ADD("LABEL_NAME_MADE_UNIQUE", changed);
     }
 }
 

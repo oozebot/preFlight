@@ -192,8 +192,6 @@ void TopBarItemsCtrl::Button::sys_color_changed()
     m_foreground_color = wxGetApp().get_label_clr_default();
 }
 
-const int login_icon_sz = 24;
-
 TopBarItemsCtrl::ButtonWithPopup::ButtonWithPopup(wxWindow *parent, const wxString &label, const std::string &icon_name,
                                                   const int px_cnt, wxSize size)
     : TopBarItemsCtrl::Button(parent, label, icon_name, px_cnt, size)
@@ -331,11 +329,6 @@ void TopBarItemsCtrl::TriggerSearch()
 
 void TopBarItemsCtrl::UpdateSearchSizeAndPosition()
 {
-    int em = em_unit(this);
-
-    wxWindow *parent_win = GetParent()->GetParent();
-    int top_win_without_sidebar = parent_win->GetSize().GetWidth() - 42 * em;
-
     bool update_bnts{false};
 
     if (update_bnts)

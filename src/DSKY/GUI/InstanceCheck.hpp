@@ -16,6 +16,8 @@
 
 #include <boost/filesystem.hpp>
 
+#include "luminary/platform/instance/InstanceMessage.hpp"
+
 #if __linux__
 #include <boost/thread.hpp>
 #include <mutex>
@@ -28,6 +30,13 @@ namespace Luminary
 // if there is --single-instance argument or AppConfig is set to single_instance=1
 // returns true if this instance should terminate
 bool instance_check(int argc, char **argv, bool app_config_single_instance);
+
+#ifndef _WIN32
+// Takes the single-instance lock file for an editor a crash restarted: its instance check ran while the crashed
+// process still held the lock, so it takes the lock once that process has ended. True when this process holds the
+// lock afterwards.
+bool take_instance_lock();
+#endif // !_WIN32
 
 #if __APPLE__
 // apple implementation of inner functions of instance_check
@@ -65,10 +74,10 @@ class OtherInstanceMessageHandler
 public:
     OtherInstanceMessageHandler()
     {
-        m_message_handlers["CLI"] = std::bind(&OtherInstanceMessageHandler::handle_message_type_cli, this,
-                                              std::placeholders::_1);
-        m_message_handlers["STORE_READ"] = std::bind(&OtherInstanceMessageHandler::handle_message_type_store_read, this,
-                                                     std::placeholders::_1);
+        m_message_handlers[INSTANCE_MESSAGE_TYPE_CLI] = std::bind(&OtherInstanceMessageHandler::handle_message_type_cli,
+                                                                  this, std::placeholders::_1);
+        m_message_handlers[INSTANCE_MESSAGE_TYPE_STORE_READ] =
+            std::bind(&OtherInstanceMessageHandler::handle_message_type_store_read, this, std::placeholders::_1);
     }
     OtherInstanceMessageHandler(OtherInstanceMessageHandler const &) = delete;
     void operator=(OtherInstanceMessageHandler const &) = delete;
@@ -79,8 +88,16 @@ public:
     // stops listening, on linux stops the background thread
     void shutdown(MainFrame *main_frame);
 
-    // message in format { "type" : "TYPE", "data" : "data" }
+    // message in format { "type" : "TYPE", "data" : "data" }; one that fails read_instance_message is dropped
     void handle_message(const std::string &message);
+
+    // Drops a message from another instance: one warning line with the reason and the fault's counter.
+    static void drop_message(InstanceMessageFault fault, const std::string &reason);
+
+#ifdef _WIN32
+    // A WM_COPYDATA message's buffer of UTF-16 units, read no further than its byte count.
+    void handle_message_utf16(const void *data, size_t bytes);
+#endif //_WIN32
 
     void multicast_message(const std::string &message_type, const std::string &message_data = std::string());
 #ifdef __APPLE__

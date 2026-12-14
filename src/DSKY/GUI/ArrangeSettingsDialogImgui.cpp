@@ -12,6 +12,8 @@
 // way of detecting if complete_objects is used.
 #include "DSKY/GUI/GUI_App.hpp"
 #include "luminary/presets/bundle/PresetBundle.hpp"
+// The plater answers whether the scene's print is sequential
+#include "DSKY/GUI/Plater.hpp"
 
 namespace DSKY
 {
@@ -52,7 +54,8 @@ void ArrangeSettingsDialogImgui::render(float pos_x, float pos_y, bool current_b
     ImGuiPureWrap::begin(_u8L("Arrange options"),
                          ImGuiWindowFlags_NoMove | ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoCollapse);
 
-    if (!wxGetApp().preset_bundle->prints.get_edited_preset().config.opt_bool("complete_objects"))
+    // Sequential as the scene's print is: with a calibration test open, its print's value
+    if (!wxGetApp().plater()->scene_complete_objects())
     {
         Settings settings;
         read_settings(settings, m_db.get());
@@ -84,7 +87,7 @@ void ArrangeSettingsDialogImgui::render(float pos_x, float pos_y, bool current_b
             m_db->set_distance_from_objects(settings.d_obj);
         }
 
-        if (m_imgui->slider_float(_L("Spacing from bed"), &settings.d_bed, dbed_min, dbed_max, "%5.2f"))
+        if (m_imgui->slider_float(_L("Spacing from build plate"), &settings.d_bed, dbed_min, dbed_max, "%5.2f"))
         {
             settings.d_bed = std::max(dbed_min, settings.d_bed);
             m_db->set_distance_from_bed(settings.d_bed);
@@ -151,7 +154,7 @@ void ArrangeSettingsDialogImgui::render(float pos_x, float pos_y, bool current_b
     {
         m_on_arrange_btn();
     }
-    if (current_bed && ImGuiPureWrap::button(_u8L("Arrange bed")) && m_on_arrange_bed_btn)
+    if (current_bed && ImGuiPureWrap::button(_u8L("Arrange plate")) && m_on_arrange_bed_btn)
     {
         m_on_arrange_bed_btn();
     }

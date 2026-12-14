@@ -2374,7 +2374,7 @@ PageVendors::PageVendors(ConfigWizard *parent, std::string repo_id /*= wxEmptySt
         auto *cbox = new ::CheckBox(this, vendor->name);
         cbox->Bind(
             wxEVT_CHECKBOX,
-            [=](wxCommandEvent &event)
+            [=, this](wxCommandEvent &event)
             {
                 if (cbox->GetValue())
                 {
@@ -2527,9 +2527,10 @@ public:
 };
 
 PageBedShape::PageBedShape(ConfigWizard *parent)
-    : ConfigWizardPage(parent, _L("Bed Shape and Size"), _L("Bed Shape"), 1), shape_panel(new BedShapePanel(this))
+    : ConfigWizardPage(parent, _L("Build plate shape and size"), _L("Build Plate Shape"), 1)
+    , shape_panel(new BedShapePanel(this))
 {
-    append_text(_L("Set the shape of your printer's bed."));
+    append_text(_L("Set the shape of your printer's build plate."));
 
     shape_panel->build_panel(*wizard_p()->custom_config->option<ConfigOptionPoints>("bed_shape"),
                              *wizard_p()->custom_config->option<ConfigOptionString>("bed_custom_texture"),
@@ -2709,7 +2710,7 @@ public:
 };
 
 PageTemperatures::PageTemperatures(ConfigWizard *parent)
-    : ConfigWizardPage(parent, _L("Nozzle and Bed Temperatures"), _L("Temperatures"), 1)
+    : ConfigWizardPage(parent, _L("Nozzle and build plate temperatures"), _L("Temperatures"), 1)
     , spin_extr(new SpinCtrlDouble(this))
     , spin_bed(new SpinCtrlDouble(this))
 {
@@ -2739,11 +2740,13 @@ PageTemperatures::PageTemperatures(ConfigWizard *parent)
 
     append_spacer(GetScaledVerticalSpacing());
 
-    append_text(_L("Enter the bed temperature needed for getting your filament to stick to your heated bed."));
-    append_text(_L("A rule of thumb is 60 °C for PLA and 110 °C for ABS. Leave zero if you have no heated bed."));
+    append_text(
+        _L("Enter the build plate temperature needed for getting your filament to stick to your heated build plate."));
+    append_text(
+        _L("A rule of thumb is 60 °C for PLA and 110 °C for ABS. Leave zero if you have no heated build plate."));
 
     auto *sizer_bed = new wxFlexGridSizer(3, wxGetApp().em_unit() / 2, wxGetApp().em_unit() / 2);
-    auto *text_bed = new wxStaticText(this, wxID_ANY, _L("Bed Temperature") + ":");
+    auto *text_bed = new wxStaticText(this, wxID_ANY, _L("Build Plate Temperature") + ":");
     auto *unit_bed = new wxStaticText(this, wxID_ANY, _L("°C"));
     sizer_bed->AddGrowableCol(0, 1);
     sizer_bed->Add(text_bed, 0, wxALIGN_CENTRE_VERTICAL);
@@ -3250,8 +3253,6 @@ void ConfigWizard::priv::load_vendors()
     // Load all vendor profiles from data_dir()/vendor/
     bundles = BundleMap::load();
 
-    // Load up the set of vendors / models / variants the user has had enabled up till now
-    AppConfig *app_config = wxGetApp().app_config;
     // Don't copy previous vendor selections - wizard starts fresh
 
     for (const auto &printer : wxGetApp().preset_bundle->printers)
@@ -4215,24 +4216,6 @@ void ConfigWizard::priv::set_config_updated_from_archive(bool load_installed_pri
         page_filaments->reload_presets();
 
     load_pages();
-}
-
-static bool to_delete(PagePrinters *page, const std::set<std::string> &selected_uuids)
-{
-    const SharedArchiveRepositoryVector &archs = wxGetApp().get_preset_updater_wrapper()->get_all_archive_repositories();
-
-    bool unselect_all = true;
-
-    for (const auto &archive : archs)
-    {
-        if (page->get_vendor_repo_id() == archive->get_manifest().id)
-        {
-            if (selected_uuids.find(archive->get_uuid()) != selected_uuids.end())
-                unselect_all = false;
-            //break; ! don't break here, because there can be several archives with same repo_id
-        }
-    }
-    return unselect_all;
 }
 
 static void unselect(PagePrinters *page)

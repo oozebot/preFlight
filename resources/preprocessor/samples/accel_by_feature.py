@@ -1,3 +1,7 @@
+#/|/ Copyright (c) preFlight 2025+ oozeBot, LLC
+#/|/
+#/|/ Released under AGPLv3 or higher
+#/|/
 """Per-feature acceleration control via M204.
 
 Sample script - set acceleration values for your printer's capabilities.

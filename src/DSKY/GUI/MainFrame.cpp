@@ -24,6 +24,12 @@
 //#include <wx/glcanvas.h>
 #include <wx/filename.h>
 #include <wx/debug.h>
+#include <wx/dialog.h>
+#include <wx/modalhook.h>
+#include <wx/spinctrl.h>
+#include <wx/textctrl.h>
+#include <wx/uilocale.h>
+#include <wx/display.h>
 #if wxUSE_SECRETSTORE
 #include <wx/secretstore.h>
 #endif
@@ -43,6 +49,15 @@
 #include "luminary/geometry/contours/Polygon.hpp"
 #include "luminary/presets/bundle/PresetBundle.hpp"
 #include "luminary/platform/process/Process.hpp"
+// The Calibration menu's entries, made from the release's table of tests
+#include "luminary/calibration/CalibrationCodes.hpp"
+#include "luminary/calibration/CalibrationWindowModel.hpp"
+#ifdef PREFLIGHT_TEST_HOOKS
+#include "luminary/platform/instance/InstanceMessage.hpp"
+#endif
+
+#include <boost/filesystem/operations.hpp>
+#include <boost/filesystem/path.hpp>
 
 #include "Tab.hpp"
 #include "3DScene.hpp"
@@ -61,8 +76,10 @@
 #include "format.hpp"
 #include "DSKY/GUI/InstanceCheck.hpp" // IWYU pragma: keep
 
+#include <atomic>
 #include <fstream>
 #include <string_view>
+#include <vector>
 
 #ifdef __linux__
 #include <boost/filesystem.hpp>
@@ -78,6 +95,10 @@
 #include "Widgets/CustomMenu.hpp"
 #include "PrinterWebViewPanel.hpp"
 #include "luminary/core/diagnostics/DebugCounters.hpp"
+// A close after a fault ends the process at once; the recovery stops at shutdown
+#include "luminary/platform/crash/CrashReport.hpp"
+#include "CrashRecovery.hpp"
+#include "RenderCrashGuard.hpp"
 #include "GUI_Factories.hpp"
 #include "GUI_ObjectList.hpp"
 #include "GalleryDialog.hpp"
@@ -87,6 +108,7 @@
 // #include "UserAccount.hpp"
 
 #ifdef _WIN32
+#include <wx/msw/wrapwin.h>
 #include <dbt.h>
 #include <shlobj.h>
 #endif // _WIN32
@@ -174,6 +196,96 @@ static wxIcon main_frame_icon(GUI_App::EAppMode app_mode)
     return icon;
 #endif // _WIN32
 }
+
+namespace
+{
+// The close's counters that no expected run raises. They are registered when the frame is built, so the exit
+// block lists them at zero whether or not their sites ran
+struct CloseCounters
+{
+    std::atomic<uint64_t> &field_kept_focus;
+    std::atomic<uint64_t> &under_modal_returned;
+};
+
+CloseCounters &close_counters()
+{
+    static CloseCounters counters{::Luminary::DbgCounters::inst().reg("CLOSE_FIELD_KEPT_FOCUS", true),
+                                  ::Luminary::DbgCounters::inst().reg("CLOSE_UNDER_MODAL_RETURNED", true)};
+    return counters;
+}
+
+// Whether a wx dialog is shown modal
+bool modal_dialog_shown()
+{
+    for (wxWindow *window : wxTopLevelWindows)
+        if (auto *dialog = dynamic_cast<wxDialog *>(window); dialog != nullptr && dialog->IsModal())
+            return true;
+    return false;
+}
+
+// The window holding the keyboard focus when it is a text or spin field, else null
+wxWindow *focused_text_field()
+{
+    wxWindow *focused = wxWindow::FindFocus();
+    if (focused != nullptr && (focused->IsKindOf(CLASSINFO(wxTextCtrl)) || focused->IsKindOf(CLASSINFO(wxSpinCtrl)) ||
+                               focused->IsKindOf(CLASSINFO(wxSpinCtrlDouble))))
+        return focused;
+    return nullptr;
+}
+
+#ifdef _WIN32
+// Whether a close arrives under a modal window: a wx dialog shown modal, or the frame disabled, which a native
+// modal dialog and an application-modal progress window leave
+bool closing_under_modal(const MainFrame &frame)
+{
+    return modal_dialog_shown() || !::IsWindowEnabled(static_cast<HWND>(frame.GetHWND()));
+}
+#endif
+
+// Stops the plater's scheduled update; its timer handler does nothing from then on
+void stop_scheduled_update(Plater &plater)
+{
+    if (plater.is_background_process_update_scheduled())
+        DBG_COUNT_LOAD("CLOSE_BACKGROUND_UPDATE_STOPPED");
+    plater.suppress_background_process(true);
+}
+
+// Whether the frame's teardown has run: its plater is no longer the application's
+bool teardown_has_run(MainFrame &frame)
+{
+    return frame.plater() != nullptr && wxGetApp().plater() != frame.plater();
+}
+
+// A close that reached a frame already torn down: nothing is asked and nothing is torn down again. The default
+// handling runs and the close reports closed
+bool absorbed_after_teardown(MainFrame &frame, wxCloseEvent &event)
+{
+    if (!teardown_has_run(frame))
+        return false;
+    DBG_COUNT_LOAD("CLOSE_AFTER_TEARDOWN");
+    event.Skip();
+    return true;
+}
+
+// Notes whether a modal dialog shown while it lives ended with Cancel; every dialog is shown as usual
+class CancelledDialogWatch : public wxModalDialogHook
+{
+public:
+    CancelledDialogWatch() { Register(); }
+    bool cancelled() const { return m_cancelled; }
+
+protected:
+    int Enter(wxDialog *) override { return wxID_NONE; }
+    void Exit(wxDialog *dialog) override
+    {
+        if (dialog != nullptr && dialog->GetReturnCode() == wxID_CANCEL)
+            m_cancelled = true;
+    }
+
+private:
+    bool m_cancelled{false};
+};
+} // namespace
 
 MainFrame::MainFrame(const int font_point_size)
     : DPIFrame(NULL, wxID_ANY, "", wxDefaultPosition, wxDefaultSize, wxDEFAULT_FRAME_STYLE, "mainframe",
@@ -297,9 +409,31 @@ MainFrame::MainFrame(const int font_point_size)
     update_title();
 
     // declare events
+    close_counters();
     Bind(wxEVT_CLOSE_WINDOW,
          [this](wxCloseEvent &event)
          {
+             // After a fault nothing is saved or torn down in the damaged process: its report is on disk and the
+             // next launch shows it. Checked again after every prompt below, since the fault can come while one
+             // is open.
+             const auto end_if_tainted = []()
+             {
+                 if (!Luminary::crash::tainted())
+                     return;
+                 // A close during the capture waits for the report (at most 2 s) so ending does not cut it
+                 for (int i = 0; i < 40 && !Luminary::crash::report_written(); ++i)
+                     wxMilliSleep(50);
+                 Luminary::crash::terminate_now(1);
+             };
+             end_if_tainted();
+             // A close that reaches a frame already torn down asks nothing and tears nothing down again
+             if (absorbed_after_teardown(*this, event))
+                 return;
+#ifdef _WIN32
+             // Whether the close arrives under a modal window, read before any question of the close: a question
+             // enables the frame again when it closes, also under a native dialog that had disabled it
+             const bool under_modal = closing_under_modal(*this);
+#endif
              GuiBudget::snapshot("frame.close");
              if (event.CanVeto() && m_plater->canvas3D()->get_gizmos_manager().is_in_editing_mode(true))
              {
@@ -308,10 +442,42 @@ MainFrame::MainFrame(const int font_point_size)
                  return;
              }
 
+             // A field being edited is stored first, as a press on another control stores it, so the close's
+             // questions list its value. A store that was refused, or asked a question answered Cancel, refuses
+             // the close.
+             if (event.CanVeto() && m_plater != nullptr && !modal_dialog_shown() && focused_text_field() != nullptr)
+             {
+                 CancelledDialogWatch watch;
+                 const bool refused = m_plater->sidebar().CommitFocusedField();
+                 // A field still holds the focus (the sidebar is not on screen, or a question of the store gave
+                 // the focus back to it): the frame itself takes the focus
+                 if (!refused && focused_text_field() != nullptr)
+                     this->SetFocus();
+                 // Whether neither move took, read before the pending events, which may move the focus again
+                 const bool kept_focus = !refused && focused_text_field() != nullptr;
+                 // What the store queued runs now, on a whole application
+                 wxTheApp->ProcessPendingEvents();
+                 end_if_tainted();
+                 if (kept_focus)
+                     close_counters().field_kept_focus.fetch_add(1, std::memory_order_relaxed);
+                 else
+                     DBG_COUNT_LOAD("CLOSE_FIELD_COMMITTED");
+                 // A close queued behind this one may have run in those events and torn the frame down
+                 if (absorbed_after_teardown(*this, event))
+                     return;
+                 if (refused || watch.cancelled())
+                 {
+                     DBG_COUNT_LOAD("CLOSE_REFUSED_BY_FIELD");
+                     event.Veto();
+                     return;
+                 }
+             }
+
              if (m_plater != nullptr)
              {
                  int saved_project = m_plater->save_project_if_dirty(
                      _L("Closing preFlight. Current project is modified."));
+                 end_if_tainted();
                  if (saved_project == wxID_CANCEL)
                  {
                      event.Veto();
@@ -319,19 +485,28 @@ MainFrame::MainFrame(const int font_point_size)
                  }
                  // check unsaved changes only if project wasn't saved
                  else if (plater()->is_project_dirty() && saved_project == wxID_NO && event.CanVeto() &&
-                          (plater()->is_presets_dirty() &&
-                           !wxGetApp().check_and_save_current_preset_changes(
-                               _L("preFlight is closing"), _L("Closing preFlight while some presets are modified."))))
+                          plater()->is_presets_dirty())
+                 {
+                     const bool presets_handled = wxGetApp().check_and_save_current_preset_changes(
+                         _L("preFlight is closing"), _L("Closing preFlight while some presets are modified."));
+                     end_if_tainted();
+                     if (!presets_handled)
+                     {
+                         event.Veto();
+                         return;
+                     }
+                 }
+             }
+
+             if (event.CanVeto())
+             {
+                 const bool uploads_handled = wxGetApp().check_print_host_queue();
+                 end_if_tainted();
+                 if (!uploads_handled)
                  {
                      event.Veto();
                      return;
                  }
-             }
-
-             if (event.CanVeto() && !wxGetApp().check_print_host_queue())
-             {
-                 event.Veto();
-                 return;
              }
 #ifdef _WIN32
              // A modal dialog running now (the session is ending, or a close reached the disabled
@@ -339,7 +514,39 @@ MainFrame::MainFrame(const int font_point_size)
              // the dialog its caller holds on the stack
              wxGetApp().end_modal_dialogs();
 #endif
+             // The application is closing: a fault from here on writes its report and ends the process
+             end_if_tainted();
+             // A close that ran inside one of the questions above may have torn the frame down
+             if (absorbed_after_teardown(*this, event))
+                 return;
+             CrashRecovery::on_shutdown();
              this->shutdown();
+#ifdef _WIN32
+             // Under a modal window the process ends here by the session-end path, so nothing returns to that
+             // window's caller: wx deletes every window of the top-level list, runs OnExit and exits
+             if (under_modal)
+             {
+                 DBG_COUNT_LOAD("CLOSE_ENDED_UNDER_MODAL");
+                 // Every other top-level window leaves its parent and the top-level list, so this frame is deleted
+                 // alone: a dialog object its caller holds on the stack, shown modal or not, is not deleted with it
+                 std::vector<wxWindow *> others;
+                 for (wxWindow *window : wxTopLevelWindows)
+                     if (window != this)
+                         others.push_back(window);
+                 for (wxWindow *window : others)
+                 {
+                     if (wxWindow *parent = window->GetParent())
+                         parent->RemoveChild(window);
+                     wxTopLevelWindows.DeleteObject(window);
+                 }
+                 wxCloseEvent end(wxEVT_END_SESSION, wxID_ANY);
+                 end.SetEventObject(wxTheApp);
+                 end.SetCanVeto(false);
+                 wxTheApp->ProcessEvent(end);
+                 // Not reached; if it ever is, the close goes on as below
+                 close_counters().under_modal_returned.fetch_add(1, std::memory_order_relaxed);
+             }
+#endif
 #ifdef __APPLE__
              // wxWidgets' SetDrawingEnabled calls enableFlushWindow
              // (deprecated since 10.14), which throws on macOS 26+.  The exception
@@ -347,6 +554,12 @@ MainFrame::MainFrame(const int font_point_size)
              // window destruction chain, triggering std::terminate / abort.
              // All important state is already saved by shutdown() above, so
              // exit cleanly instead of running the crashy Cocoa teardown.
+             // That exit skips OnExit(), so what OnExit() does for a clean exit runs here: the budget
+             // trace's end line, the render guard's session end, and the crash report's clean-exit
+             // marker, without which the next launch would report this close as a crash.
+             GuiBudget::finish();
+             RenderCrashGuard::get().end_session();
+             Luminary::crash::clean_exit();
              _exit(0);
 #endif
              // propagate event
@@ -734,6 +947,17 @@ void MainFrame::shutdown()
         // Cleanup of canvases' volumes needs to be done here or a crash may happen on some Linux Debian flavours
         // Fix for save project dialog issue
         m_plater->reset_canvas_volumes();
+
+        // No update of the plater runs once the teardown has started
+        stop_scheduled_update(*m_plater);
+    }
+
+    // The field being edited stores nothing from here on: its control handles no event, so the focus loss the
+    // hide causes stores nothing, asks nothing and queues nothing
+    if (wxWindow *field = focused_text_field())
+    {
+        field->SetEvtHandlerEnabled(false);
+        DBG_COUNT_LOAD("CLOSE_FIELD_DROPPED");
     }
 
     // Weird things happen as the Paint messages are floating around the windows being destructed.
@@ -773,6 +997,8 @@ void MainFrame::shutdown()
     wxGetApp().plater_ = nullptr;
 }
 
+MainFrame::~MainFrame() = default;
+
 GalleryDialog *MainFrame::gallery_dialog()
 {
     if (!m_gallery_dialog)
@@ -783,7 +1009,14 @@ GalleryDialog *MainFrame::gallery_dialog()
 void MainFrame::update_title()
 {
     wxString title = wxEmptyString;
-    if (m_plater != nullptr)
+    if (m_plater != nullptr && m_plater->is_calibration_open())
+    {
+        // A test is never saved: its title stands in the place of the project's name, with no mark of a change
+        const wxString test = from_u8(m_plater->calibration_title());
+        if (!test.empty())
+            title = test + " - ";
+    }
+    else if (m_plater != nullptr)
     {
         // m_plater->get_project_filename() produces file name including path, but excluding extension.
         // Don't try to remove the extension, it would remove part of the file name after the last dot!
@@ -1181,6 +1414,23 @@ void MainFrame::register_win32_callbacks()
         if (!RegisterRawInputDevices(devices, device_count, sizeof(RAWINPUTDEVICE)))
             BOOST_LOG_TRIVIAL(error) << "RegisterRawInputDevices failed";
     }
+}
+#endif // _WIN32
+
+#ifdef _WIN32
+WXLRESULT MainFrame::MSWWindowProc(WXUINT message, WXWPARAM wParam, WXLPARAM lParam)
+{
+    // The native menu is detached, so Windows cannot refresh an item before an accelerator reaches it.
+    // The owning menu is refreshed here, as showing it would, before wx judges the item's enabled state.
+    if (message == WM_COMMAND && HIWORD(wParam) == 1 && lParam == 0)
+    {
+        if (wxMenuItem *item = FindItemInMenuBar((signed short) LOWORD(wParam)))
+        {
+            if (wxMenu *menu = item->GetMenu())
+                menu->UpdateUI(GetEventHandler());
+        }
+    }
+    return DPIFrame::MSWWindowProc(message, wParam, lParam);
 }
 #endif // _WIN32
 
@@ -1689,19 +1939,24 @@ bool MainFrame::is_active_and_shown_tab(Tab *tab)
 
 bool MainFrame::can_start_new_project() const
 {
-    return m_plater && (!m_plater->get_project_filename(".3mf").IsEmpty() || GetTitle().StartsWith('*') ||
-                        wxGetApp().has_current_preset_changes() || !m_plater->model().objects.empty());
+    // New Project is the way out of a calibration test, whose plate may be empty
+    return m_plater && (m_plater->is_calibration_open() || !m_plater->get_project_filename(".3mf").IsEmpty() ||
+                        GetTitle().StartsWith('*') || wxGetApp().has_current_preset_changes() ||
+                        !m_plater->model().objects.empty());
 }
 
 bool MainFrame::can_save() const
 {
-    return (m_plater != nullptr) && !m_plater->canvas3D()->get_gizmos_manager().is_in_editing_mode(false) &&
-           m_plater->is_project_dirty();
+    // A calibration test is never saved
+    return (m_plater != nullptr) && !m_plater->is_calibration_open() &&
+           !m_plater->canvas3D()->get_gizmos_manager().is_in_editing_mode(false) && m_plater->is_project_dirty();
 }
 
 bool MainFrame::can_save_as() const
 {
-    return (m_plater != nullptr) && !m_plater->canvas3D()->get_gizmos_manager().is_in_editing_mode(false);
+    // A calibration test is never saved, so ending one asks nothing about saving
+    return (m_plater != nullptr) && !m_plater->is_calibration_open() &&
+           !m_plater->canvas3D()->get_gizmos_manager().is_in_editing_mode(false);
 }
 
 void MainFrame::save_project()
@@ -1711,7 +1966,21 @@ void MainFrame::save_project()
 
 bool MainFrame::save_project_as(const wxString &filename)
 {
-    bool ret = (m_plater != nullptr) ? m_plater->export_3mf(into_path(filename)) : false;
+    // A process a fault has damaged never writes the user's project
+    if (Luminary::crash::tainted())
+        return false;
+    // Refused while a calibration test is open, before the save dialog
+    if (m_plater != nullptr && m_plater->calibration_refuses("save_project"))
+        return false;
+    // A recovery copy is never saved over by name (Ctrl+S, the close prompt's Save): its first save is a Save As
+    const bool ask = m_plater != nullptr && m_plater->is_recovery_copy_open();
+#ifdef PREFLIGHT_TEST_HOOKS
+    // The test hooks' dismissal cannot answer the system file dialog: the save is declined, so a close goes on
+    if (ask && auto_dismiss_dialogs())
+        return false;
+#endif
+    bool ret = (m_plater != nullptr) ? m_plater->export_3mf(ask ? boost::filesystem::path() : into_path(filename))
+                                     : false;
     if (ret)
     {
         // Make a copy of the active presets for detecting changes in preset values.
@@ -1921,14 +2190,18 @@ void MainFrame::update_mode_markers()
         tab->update_mode_markers();
 }
 
-// Previously used "\t\xA0" to "spoil" accelerators, but this broke all keyboard shortcuts
-// and generated debug warnings. Standard "\t" works correctly.
+// On Windows the text after a tab in a menu label becomes a frame-wide accelerator. The non-breaking
+// space makes that text unparsable, so the key stays with the window that has the focus (the 3D view,
+// the object list, a text field) while the menu still shows the shortcut. sep_live keeps the
+// accelerator for an item the frame itself must run.
 #ifdef _MSC_VER
-static const wxString sep = "\t";
-static const wxString sep_space = "";
+static const wxString sep = L"\t\u00A0";
+static const wxString sep_space = L"\u00A0";
+static const wxString sep_live = L"\t";
 #else
 static const wxString sep = " - ";
 static const wxString sep_space = "";
+static const wxString sep_live = " - ";
 #endif
 
 static void append_about_menu_item(wxMenu *target_menu, int insert_pos = wxNOT_FOUND)
@@ -1984,6 +2257,10 @@ static wxMenu *generate_help_menu()
                          wxGetApp().open_browser_with_warning_dialog("https://github.com/oozebot/preFlight/releases",
                                                                      nullptr, false);
                      });
+    // The editor's only, and only when this release has notes; the file does not change while the app runs
+    if (wxGetApp().is_editor() && wxGetApp().has_release_notes())
+        append_menu_item(helpMenu, wxID_ANY, _L("I&mportant Changes"), wxEmptyString,
+                         [](wxCommandEvent &) { wxGetApp().release_notes(); });
     helpMenu->AppendSeparator();
     append_menu_item(helpMenu, wxID_ANY, _L("System &Info"), _L("Show system information"),
                      [](wxCommandEvent &) { wxGetApp().system_info(); });
@@ -2023,36 +2300,294 @@ static wxMenu *generate_help_menu()
 static void add_common_view_menu_items(wxMenu *view_menu, MainFrame *mainFrame,
                                        std::function<bool(void)> can_change_view)
 {
-    // The actual key handling is in GLCanvas3D::on_char() and only works on Prepare/Preview tabs.
-    // Using " (N)" format instead of "\tN" to avoid global accelerators that block text input.
+    // The digit keys are handled by the 3D view on the Prepare and Preview tabs; the labels show them
+    // as shortcuts without installing accelerators.
     append_menu_item(
-        view_menu, wxID_ANY, _L("Iso") + " (0)", _L("Iso View"), [mainFrame](wxCommandEvent &)
+        view_menu, wxID_ANY, _L("Iso") + sep + "0", _L("Iso View"), [mainFrame](wxCommandEvent &)
         { mainFrame->select_view("iso"); }, "", nullptr, [can_change_view]() { return can_change_view(); }, mainFrame);
     view_menu->AppendSeparator();
     //TRN Main menu: View->Top
     append_menu_item(
-        view_menu, wxID_ANY, _L("Top") + " (1)", _L("Top View"), [mainFrame](wxCommandEvent &)
+        view_menu, wxID_ANY, _L("Top") + sep + "1", _L("Top View"), [mainFrame](wxCommandEvent &)
         { mainFrame->select_view("top"); }, "", nullptr, [can_change_view]() { return can_change_view(); }, mainFrame);
     //TRN Main menu: View->Bottom
     append_menu_item(
-        view_menu, wxID_ANY, _L("Bottom") + " (2)", _L("Bottom View"),
+        view_menu, wxID_ANY, _L("Bottom") + sep + "2", _L("Bottom View"),
         [mainFrame](wxCommandEvent &) { mainFrame->select_view("bottom"); }, "", nullptr,
         [can_change_view]() { return can_change_view(); }, mainFrame);
     append_menu_item(
-        view_menu, wxID_ANY, _L("Front") + " (3)", _L("Front View"),
+        view_menu, wxID_ANY, _L("Front") + sep + "3", _L("Front View"),
         [mainFrame](wxCommandEvent &) { mainFrame->select_view("front"); }, "", nullptr,
         [can_change_view]() { return can_change_view(); }, mainFrame);
     append_menu_item(
-        view_menu, wxID_ANY, _L("Rear") + " (4)", _L("Rear View"), [mainFrame](wxCommandEvent &)
+        view_menu, wxID_ANY, _L("Rear") + sep + "4", _L("Rear View"), [mainFrame](wxCommandEvent &)
         { mainFrame->select_view("rear"); }, "", nullptr, [can_change_view]() { return can_change_view(); }, mainFrame);
     append_menu_item(
-        view_menu, wxID_ANY, _L("Left") + " (5)", _L("Left View"), [mainFrame](wxCommandEvent &)
+        view_menu, wxID_ANY, _L("Left") + sep + "5", _L("Left View"), [mainFrame](wxCommandEvent &)
         { mainFrame->select_view("left"); }, "", nullptr, [can_change_view]() { return can_change_view(); }, mainFrame);
     append_menu_item(
-        view_menu, wxID_ANY, _L("Right") + " (6)", _L("Right View"),
+        view_menu, wxID_ANY, _L("Right") + sep + "6", _L("Right View"),
         [mainFrame](wxCommandEvent &) { mainFrame->select_view("right"); }, "", nullptr,
         [can_change_view]() { return can_change_view(); }, mainFrame);
 }
+
+wxMenu *MainFrame::create_calibration_menu()
+{
+    // The entries are the files of the release's table, each read from this folder. The files of one test are the
+    // objects of its submenu, and the tests of one family are the entries of the family's submenu, where a test of
+    // several files has its own submenu inside the family's. A file that is
+    // missing or refused fails and is counted by calibration_menu_entries: in a test's own submenu it keeps its place
+    // while another file of the test reads, and otherwise it gets a line after the tests that says it cannot be opened.
+    const boost::filesystem::path folder = m_plater->calibration_menu_folder();
+    // The menu's items are ordered as the system orders names in the language the application runs in
+    const CalibrationLabelOrder collated = [](const std::string &a, const std::string &b)
+    {
+        return wxUILocale::GetCurrent().CompareStrings(from_u8(a), from_u8(b), wxCompare_CaseInsensitive) < 0;
+    };
+    m_calibration_menu = calibration_menu_entries(folder.string(), calibration_supported_tests(),
+                                                  m_plater->calibration_language(), collated);
+    m_calibration_menu_items.clear();
+
+    wxMenu *menu = new wxMenu();
+    m_calibration_menu_root = menu;
+    // The submenus open for the entry before, outermost first. The entries of one submenu stand together in the list,
+    // so each submenu is appended once, titled by the family or the test, at the place of its first entry.
+    std::vector<wxMenu *> open;
+    for (size_t i = 0; i < m_calibration_menu.size(); ++i)
+    {
+        const CalibrationMenuEntry &entry = m_calibration_menu[i];
+        const std::vector<std::string> labels = calibration_menu_submenus(entry);
+        // The entry before stands in every submenu the two share, so no more than those are kept open
+        open.resize(i > 0 ? calibration_menu_shared(m_calibration_menu[i - 1], entry) : 0);
+        while (open.size() < labels.size())
+        {
+            wxMenu *submenu = new wxMenu();
+            append_submenu(open.empty() ? menu : open.back(), submenu, wxID_ANY, from_u8(labels[open.size()]), "");
+            open.push_back(submenu);
+        }
+        // No entry is greyed: a change of printer can make a test usable. Every entry opens its test by its id with its
+        // object's number, and so does an entry that cannot be opened: its file is read again when it is picked, so it
+        // opens if it reads now, and otherwise a box names the file and says why.
+        m_calibration_menu_items.push_back(append_menu_item(
+            open.empty() ? menu : open.back(), wxID_ANY, from_u8(entry.label), "",
+            [this, id = entry.id, object = entry.object_number](wxCommandEvent &)
+            {
+                if (m_plater != nullptr)
+                    m_plater->open_calibration_test(id, object);
+            },
+            "", nullptr, []() { return true; }, this));
+    }
+    return menu;
+}
+
+#ifdef PREFLIGHT_TEST_HOOKS
+// Finds item in menu or in its submenus at any depth. Where it is found, place ends with the item's place among the
+// items that are not separators at each depth from menu inward, and passed holds the submenus' items walked through.
+static bool calibration_place_of(const wxMenu &menu, const wxMenuItem *item, std::vector<int> &place,
+                                 std::vector<const wxMenuItem *> &passed)
+{
+    int k = 0;
+    for (const wxMenuItem *inner : menu.GetMenuItems())
+    {
+        if (inner->IsSeparator())
+            continue;
+        if (inner == item)
+        {
+            place.push_back(k);
+            return true;
+        }
+        if (const wxMenu *sub = inner->GetSubMenu(); sub != nullptr)
+        {
+            place.push_back(k);
+            passed.push_back(inner);
+            if (calibration_place_of(*sub, item, place, passed))
+                return true;
+            place.pop_back();
+            passed.pop_back();
+        }
+        ++k;
+    }
+    return false;
+}
+
+// The separators in menu and in its submenus at any depth
+static int calibration_separators_in(const wxMenu &menu)
+{
+    int count = 0;
+    for (const wxMenuItem *inner : menu.GetMenuItems())
+    {
+        if (inner->IsSeparator())
+            ++count;
+        else if (const wxMenu *sub = inner->GetSubMenu(); sub != nullptr)
+            count += calibration_separators_in(*sub);
+    }
+    return count;
+}
+
+std::string MainFrame::calibration_menu_probe() const
+{
+    const auto text = [](const std::string &value)
+    {
+        return "\"" + escape_json_string(value) + "\"";
+    };
+    const auto yes_no = [](bool value)
+    {
+        return std::string(value ? "\"yes\"" : "\"no\"");
+    };
+    const auto drawn_of = [](const wxString &label)
+    {
+#ifdef __APPLE__
+        // The Mac draws no menu of its own: the native one shows the label's text, && as one &
+        return into_u8(wxMenuItem::GetLabelText(label));
+#else
+        // The drawn menu reads this text as it builds its own item from it
+        return into_u8(CustomMenuItem(wxID_ANY, label).displayLabel);
+#endif
+    };
+    // The text the menu shows an item from: on the Mac the item's whole label, elsewhere the text the drawn menu builds
+    // its own item from, so that the probe reads a submenu's item as the drawn menu does
+    const auto source_of = [](const wxMenuItem &item)
+    {
+#ifdef __APPLE__
+        return item.GetItemLabel();
+#else
+        return CustomMenuItem::SourceLabel(item);
+#endif
+    };
+    // Where an item stands, found by walking the menus from the Calibration menu: its place among the items that are
+    // not separators at each depth, outermost first, -1 past the item's own depth; with the submenus' items passed
+    struct Place
+    {
+        std::vector<int> at;
+        std::vector<const wxMenuItem *> submenu_items;
+    };
+    const auto place_of = [this](const wxMenuItem *item)
+    {
+        Place place;
+        if (item != nullptr && m_calibration_menu_root != nullptr)
+            calibration_place_of(*m_calibration_menu_root, item, place.at, place.submenu_items);
+        if (place.at.size() < 3)
+            place.at.resize(3, -1);
+        return place;
+    };
+    std::string entries = "[";
+    for (size_t i = 0; i < m_calibration_menu.size(); ++i)
+    {
+        const CalibrationMenuEntry &entry = m_calibration_menu[i];
+        const wxMenuItem *item = i < m_calibration_menu_items.size() ? m_calibration_menu_items[i] : nullptr;
+        const wxString label = item != nullptr ? source_of(*item) : from_u8(entry.label);
+        const Place place = place_of(item);
+        std::string at;
+        for (const int k : place.at)
+            at += std::string(at.empty() ? "" : ", ") + std::to_string(k);
+        std::string drawn_path;
+        for (const wxMenuItem *submenu_item : place.submenu_items)
+            drawn_path += std::string(drawn_path.empty() ? "" : ", ") + text(drawn_of(source_of(*submenu_item)));
+        entries += std::string(i > 0 ? ", " : "") + "{\"label\": " + text(entry.label) +
+                   ", \"label_drawn\": " + text(drawn_of(label)) + ", \"file\": " + text(entry.path) +
+                   ", \"id\": " + text(entry.id) + ", \"object\": " + std::to_string(entry.object_number) +
+                   ", \"version\": " + text(entry.version) + ", \"failed\": " + yes_no(entry.failed) +
+                   ", \"code\": " + text(entry.failed ? entry.refused.code : std::string()) +
+                   ", \"family\": " + text(entry.family) + ", \"family_label\": " + text(entry.family_label) +
+                   ", \"submenu\": " + text(entry.group) + ", \"submenu_label\": " + text(entry.group_label) +
+                   ", \"place\": [" + at + "], \"drawn_path\": [" + drawn_path + "]}";
+    }
+    entries += "]";
+    // The Calibration menu's own separators, each by the count of the menu's items that are not separators in front of
+    // it, as a place counts them; and the separators inside its submenus at every depth together
+    std::string separators = "[";
+    int separators_inside = 0;
+    if (m_calibration_menu_root != nullptr)
+    {
+        int k = 0;
+        for (const wxMenuItem *top : m_calibration_menu_root->GetMenuItems())
+        {
+            if (top->IsSeparator())
+            {
+                separators += std::string(separators.size() > 1 ? ", " : "") + std::to_string(k);
+                continue;
+            }
+            if (const wxMenu *sub = top->GetSubMenu(); sub != nullptr)
+                separators_inside += calibration_separators_in(*sub);
+            ++k;
+        }
+    }
+    separators += "]";
+    return ", \"entries\": " + entries + ", \"separators\": " + separators +
+           ", \"separators_inside\": " + std::to_string(separators_inside);
+}
+
+bool MainFrame::calibration_menu_run(const std::string &file_name)
+{
+    if (file_name.empty())
+        return false;
+    wxMenuItem *item = nullptr;
+    for (size_t i = 0; item == nullptr && i < m_calibration_menu.size() && i < m_calibration_menu_items.size(); ++i)
+        if (m_calibration_menu[i].file_name == file_name)
+            item = m_calibration_menu_items[i];
+    if (item == nullptr || item->GetMenu() == nullptr)
+        return false;
+    // The item's state as its condition gives it now: a disabled item is sent nothing
+    item->GetMenu()->UpdateUI(GetEventHandler());
+    if (!item->IsEnabled())
+        return false;
+    // The item's command goes to its menu and then to the frame
+    item->GetMenu()->SendEvent(item->GetId());
+    return true;
+}
+
+std::string MainFrame::drawn_menu_probe() const
+{
+    const auto text = [](const wxString &value)
+    {
+        return "\"" + escape_json_string(into_u8(value)) + "\"";
+    };
+    const auto rect_of = [](const wxRect &rect)
+    {
+        return "[" + std::to_string(rect.x) + ", " + std::to_string(rect.y) + ", " + std::to_string(rect.width) + ", " +
+               std::to_string(rect.height) + "]";
+    };
+    // The client area of the display the frame stands on, or of the first display where none is found
+    wxRect screen;
+    if (wxDisplay::GetCount() > 0)
+    {
+        const int found = wxDisplay::GetFromWindow(this);
+        screen = wxDisplay(found == wxNOT_FOUND || found >= (int) wxDisplay::GetCount() ? 0u : unsigned(found))
+                     .GetClientArea();
+    }
+    // The test the plate holds, as the plate's probe reads it
+    std::string open;
+    if (m_plater != nullptr)
+        if (const CalibrationPtr &calibration = m_plater->model().calibration(); calibration != nullptr)
+            open = calibration->recipe().id + "#" + std::to_string(calibration->recipe().object_number);
+    // The bar's entries, and the chain of the one whose menu is shown
+    std::string bar;
+    std::string menus;
+    bool shown = false;
+    if (m_customMenuBar != nullptr)
+        for (const CustomMenuBar::DrawnEntry &entry : m_customMenuBar->DrawnEntries())
+        {
+            bar += std::string(bar.empty() ? "" : ", ") + "{\"label\": " + text(entry.label) +
+                   ", \"rect\": " + rect_of(entry.rect) + "}";
+            // A menu not yet opened has no window, and wx reports such a window as shown
+            if (shown || entry.menu == nullptr || entry.menu->GetHandle() == nullptr || !entry.menu->IsShown())
+                continue;
+            shown = true;
+            for (const CustomMenu::DrawnMenu &menu : entry.menu->DrawnChain())
+            {
+                std::string items;
+                for (const CustomMenu::DrawnItem &item : menu.items)
+                    items += std::string(items.empty() ? "" : ", ") + "{\"label\": " + text(item.label) +
+                             ", \"rect\": " + rect_of(item.rect) +
+                             ", \"submenu\": " + (item.submenu ? "\"yes\"" : "\"no\"") + "}";
+                menus += std::string(menus.empty() ? "" : ", ") + "{\"rect\": " + rect_of(menu.rect) +
+                         ", \"marked\": " + std::to_string(menu.marked) + ", \"items\": [" + items + "]}";
+            }
+        }
+    return "\"frame\": " + rect_of(GetScreenRect()) + ", \"screen\": " + rect_of(screen) + ", \"open\": \"" +
+           escape_json_string(open) + "\", \"bar\": [" + bar + "], \"menus\": [" + menus + "]";
+}
+#endif
 
 void MainFrame::init_menubar_as_editor()
 {
@@ -2346,13 +2881,14 @@ void MainFrame::init_menubar_as_editor()
             editMenu, wxID_ANY, _L("&Delete Selected") + sep + hotkey_delete, _L("Deletes the current selection"),
             [this](wxCommandEvent &)
             {
-                // The accelerator can fire before the item's enabled state is refreshed
+                // The item's enabled state can be older than the selection when the command runs
                 if (can_delete())
                     m_plater->remove_selected();
             },
             "remove_menu", nullptr, [this]() { return can_delete(); }, this);
+        // Ctrl+Del stays a frame accelerator so it runs this item and asks for confirmation
         append_menu_item(
-            editMenu, wxID_ANY, _L("Delete &All") + sep + DSKY::shortkey_ctrl_prefix() + sep_space + hotkey_delete,
+            editMenu, wxID_ANY, _L("Delete &All") + sep_live + DSKY::shortkey_ctrl_prefix() + hotkey_delete,
             _L("Deletes all objects"), [this](wxCommandEvent &) { m_plater->reset_with_confirm(); }, "delete_all_menu",
             nullptr, [this]() { return can_delete_all(); }, this);
 
@@ -2429,10 +2965,6 @@ void MainFrame::init_menubar_as_editor()
             [this]() { return m_plater->is_view3D_shown(); }, [this]() { return m_plater->are_view3D_labels_shown(); },
             this);
         append_menu_check_item(
-            viewMenu, wxID_ANY, _L("Show Legen&d") + "\tCtrl+Shift+L", _L("Show legend in preview"),
-            [this](wxCommandEvent &) { m_plater->show_legend(!m_plater->is_legend_shown()); }, this,
-            [this]() { return m_plater->is_preview_shown(); }, [this]() { return m_plater->is_legend_shown(); }, this);
-        append_menu_check_item(
             viewMenu, wxID_ANY, _L("&Collapse Sidebar") + sep + "Shift+" + sep_space + "Tab", _L("Collapse sidebar"),
             [this](wxCommandEvent &) { m_plater->collapse_sidebar(!m_plater->is_sidebar_collapsed()); }, this,
             []() { return true; }, [this]() { return m_plater->is_sidebar_collapsed(); }, this);
@@ -2451,6 +2983,9 @@ void MainFrame::init_menubar_as_editor()
 #endif // __APPLE__
     }
 
+    // Calibration menu: the tests of the calibration folder, listed once at the start
+    wxMenu *calibrationMenu = m_plater != nullptr ? create_calibration_menu() : nullptr;
+
     // Help menu
     auto helpMenu = generate_help_menu();
 
@@ -2464,6 +2999,9 @@ void MainFrame::init_menubar_as_editor()
         m_menubar->Append(editMenu, _L("&Edit"));
     if (viewMenu)
         m_menubar->Append(viewMenu, _L("&View"));
+    // Right of View; its letter is A, since C is Configuration's
+    if (calibrationMenu)
+        m_menubar->Append(calibrationMenu, _L("C&alibration"));
     // Add additional menus from C++
     m_menubar->Append(wxGetApp().get_config_menu(this), _L("&Configuration"));
     m_menubar->Append(helpMenu, _L("&Help"));
@@ -2491,6 +3029,8 @@ void MainFrame::init_menubar_as_editor()
         m_customMenuBar->Append(editMenu, _L("&Edit"));
     if (viewMenu)
         m_customMenuBar->Append(viewMenu, _L("&View"));
+    if (calibrationMenu)
+        m_customMenuBar->Append(calibrationMenu, _L("C&alibration"));
     m_customMenuBar->Append(wxGetApp().get_config_menu(this), _L("&Configuration"));
     m_customMenuBar->Append(helpMenu, _L("&Help"));
     m_customMenuBar->Hide(); // Will be shown in update_layout()
@@ -2590,11 +3130,6 @@ void MainFrame::init_menubar_as_gcodeviewer()
     {
         viewMenu = new wxMenu();
         add_common_view_menu_items(viewMenu, this, std::bind(&MainFrame::can_change_view, this));
-        viewMenu->AppendSeparator();
-        append_menu_check_item(
-            viewMenu, wxID_ANY, _L("Show Legen&d") + "\tCtrl+L", _L("Show legend"),
-            [this](wxCommandEvent &) { m_plater->show_legend(!m_plater->is_legend_shown()); }, this,
-            [this]() { return m_plater->is_preview_shown(); }, [this]() { return m_plater->is_legend_shown(); }, this);
     }
 
     // helpmenu
@@ -2673,6 +3208,9 @@ void MainFrame::repair_stl()
             return;
         output_file = dlg.GetPath();
     }
+    // A calibration file is never written over
+    if (m_plater != nullptr && m_plater->refuses_calibration_target(into_path(output_file)))
+        return;
 
     Luminary::TriangleMesh tmesh;
     if (!tmesh.ReadSTLFile(input_file.ToUTF8().data()))
@@ -2708,6 +3246,9 @@ void MainFrame::export_config()
     wxString file;
     if (ShowFileDialogModal(dlg) == wxID_OK)
         file = dlg.GetPath();
+    // A calibration file is never written over
+    if (!file.IsEmpty() && m_plater != nullptr && m_plater->refuses_calibration_target(into_path(file)))
+        return;
     if (!file.IsEmpty())
     {
         wxGetApp().app_config->update_config_dir(get_dir_name(file));
@@ -2742,7 +3283,8 @@ void MainFrame::load_config_file()
                 text += s;
             }
 
-            InfoDialog msg_dlg(nullptr, msg, from_u8(text), true, wxOK | wxICON_WARNING);
+            // Not marked, so every character of the script is shown as it is and none is read as markup
+            InfoDialog msg_dlg(nullptr, msg, from_u8(text), false, wxOK | wxICON_WARNING);
             msg_dlg.set_caption(wxString(PREFLIGHT_APP_NAME " - ") + _L("Attention!"));
             msg_dlg.ShowModal();
         }
@@ -2760,11 +3302,16 @@ bool MainFrame::load_config_file(const std::string &path)
     {
         ConfigSubstitutions config_substitutions = wxGetApp().preset_bundle->load_config_file(
             path, ForwardCompatibilitySubstitutionRule::Enable, &capped_extruders);
+        // Told before any box: a file another instance hands over could load while a box is open
+        m_plater->notify_bed_type_installed_by_file();
+        m_plater->notify_about_installed_presets();
         if (!config_substitutions.empty())
             show_substitutions_info(config_substitutions, path);
     }
     catch (const std::exception &ex)
     {
+        // A load that fails after it changed a printer's installed build plate still tells so
+        m_plater->notify_bed_type_installed_by_file();
         show_error(this, ex.what());
         return false;
     }
@@ -2772,7 +3319,6 @@ bool MainFrame::load_config_file(const std::string &path)
     if (capped_extruders > 0)
         m_plater->notify_extruders_capped(boost::filesystem::path(path).filename().string(), capped_extruders);
     m_plater->notify_capped_printer_presets();
-    m_plater->notify_about_installed_presets();
     wxGetApp().load_current_presets();
     return true;
 }
@@ -2798,6 +3344,9 @@ void MainFrame::export_configbundle(bool export_physical_printers /*= false*/)
     wxString file;
     if (dlg.ShowModal() == wxID_OK)
         file = dlg.GetPath();
+    // A calibration file is never written over
+    if (!file.IsEmpty() && m_plater != nullptr && m_plater->refuses_calibration_target(into_path(file)))
+        return;
     if (!file.IsEmpty())
     {
         // Export the config bundle.

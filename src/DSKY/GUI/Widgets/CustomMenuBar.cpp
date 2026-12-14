@@ -64,14 +64,10 @@ wxBEGIN_EVENT_TABLE(CustomMenuBarItem, wxPanel) EVT_PAINT(CustomMenuBarItem::OnP
 {
     SetBackgroundStyle(wxBG_STYLE_PAINT);
 
-    // Parse label for accelerator key (character after &)
-    m_displayLabel = label;
-    int ampPos = m_displayLabel.Find('&');
-    if (ampPos != wxNOT_FOUND && ampPos + 1 < (int) m_displayLabel.Length())
-    {
-        m_accelerator = wxToupper(m_displayLabel[ampPos + 1]);
-        m_displayLabel.Remove(ampPos, 1); // Remove just the &
-    }
+    // The title's accelerator and drawn text are read as a menu item's label is: && is one & and no accelerator
+    const CustomMenuItem parsed(wxID_ANY, label);
+    m_displayLabel = parsed.displayLabel;
+    m_accelerator = parsed.accelerator;
 
     // Calculate size based on text - all dimensions scaled for DPI
     wxClientDC dc(this);
@@ -325,6 +321,20 @@ std::shared_ptr<CustomMenu> CustomMenuBar::GetMenu(size_t index) const
     return nullptr;
 }
 
+#ifdef PREFLIGHT_TEST_HOOKS
+std::vector<CustomMenuBar::DrawnEntry> CustomMenuBar::DrawnEntries() const
+{
+    std::vector<DrawnEntry> entries;
+    for (const CustomMenuBarItem *item : m_items)
+    {
+        // The entry draws its title as a menu item's label is read: && as one & and no accelerator
+        const CustomMenuItem parsed(wxID_ANY, item->GetMenuLabel());
+        entries.push_back({parsed.displayLabel, item->GetScreenRect(), item->GetMenu()});
+    }
+    return entries;
+}
+#endif
+
 void CustomMenuBar::RefreshMenu(size_t index, wxMenu *sourceMenu)
 {
     if (index >= m_items.size() || sourceMenu == nullptr)
@@ -376,9 +386,8 @@ void CustomMenuBar::msw_rescale()
         // Recalculate size based on text with new DPI scaling
         wxClientDC dc(item);
         dc.SetFont(wxSystemSettings::GetFont(wxSYS_DEFAULT_GUI_FONT));
-        wxString label = item->GetMenuLabel();
-        // Remove & from label for measurement
-        label.Replace("&", "");
+        // Measured as drawn: && is one &
+        const wxString label = CustomMenuItem(wxID_ANY, item->GetMenuLabel()).displayLabel;
         wxSize textSize = dc.GetTextExtent(label);
 
         int padding = GetScaledItemPadding();
@@ -400,6 +409,21 @@ bool CustomMenuBar::HandleAccelerator(wxChar key)
         if (item->GetAccelerator() == key && item->IsEnabled())
         {
             EnterMenuMode(item);
+            item->OnMenuModeEnter();
+            return true;
+        }
+    }
+    return false;
+}
+
+bool CustomMenuBar::OpenMenuAt(const wxPoint &screenPt)
+{
+    if (!m_inMenuMode)
+        return false;
+    for (auto *item : m_items)
+    {
+        if (item->IsShown() && item->IsEnabled() && item->GetScreenRect().Contains(screenPt))
+        {
             item->OnMenuModeEnter();
             return true;
         }

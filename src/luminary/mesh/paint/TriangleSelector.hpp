@@ -15,6 +15,7 @@
 #include <algorithm>
 #include <array>
 #include <memory>
+#include <string_view>
 #include <utility>
 #include <vector>
 #include <cassert>
@@ -45,6 +46,9 @@ enum class TriangleStateType : uint16_t
     BAOBAB_ENFORCER = 5,  // Baobab support (terracotta)
     // For the fuzzy skin, we use just two values (NONE and FUZZY_SKIN).
     FUZZY_SKIN = ENFORCER,
+    // Seam painting: ENFORCER is a straightened seam (fitted to straight segments across the layers),
+    // SEAM_FREEHAND a seam that follows the paint layer by layer.
+    SEAM_FREEHAND = ORGANIC_ENFORCER,
     // Extruder aliases for MMU painting (states 1-15)
     Extruder1 = ENFORCER,
     Extruder2 = BLOCKER,
@@ -482,6 +486,13 @@ public:
 
     // Load serialized data. Assumes that correct mesh is loaded.
     void deserialize(const TriangleSplittingData &data, bool needs_reset = true);
+
+    // True when text is one triangle's paint as serialize writes it: upper case hexadecimal digits that spell one whole
+    // tree of splits and pieces, with nothing after it. A split names side 0, 1 or 2, and side 0 when all three sides
+    // are split. A piece's state is spelled the one way serialize spells it: one digit for a state under 3, C and a
+    // second digit for a state from 3 to 16, and C, F and sixteen bits only for a state above 16. No piece lies more
+    // than depth_most splits deep, no piece's state is above state_most, and at least one piece is painted.
+    static bool paint_text_valid(std::string_view text, int depth_most, TriangleStateType state_most);
 
     // Extract all used facet states from the given TriangleSplittingData.
     static std::vector<TriangleStateType> extract_used_facet_states(const TriangleSplittingData &data);

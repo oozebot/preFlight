@@ -60,7 +60,7 @@ PressureEqualizer::PressureEqualizer(const Luminary::GCodeConfig &config)
 
     m_current_extruder = 0;
     // Zero the position of the XYZE axes + the current feed
-    memset(m_current_pos, 0, sizeof(float) * 5);
+    memset(m_current_pos, 0, sizeof(m_current_pos));
     m_current_extrusion_role = GCodeExtrusionRole::None;
     // Expect the first command to fill the nozzle (deretract).
     m_retracted = true;
@@ -103,6 +103,14 @@ PressureEqualizer::PressureEqualizer(const Luminary::GCodeConfig &config)
 #ifdef PRESSURE_EQUALIZER_DEBUG
     line_idx = 0;
 #endif
+}
+
+void PressureEqualizer::set_current_extruder(const size_t extruder_id)
+{
+    m_current_extruder = extruder_id;
+    // An extruder the config lists no filament diameter for takes the first one, as after a tool change
+    if (m_current_extruder >= m_filament_crossections.size())
+        DBG_COUNT("PRESSURE_EQUALIZER_FILAMENT_DIAMETER_FALLBACK");
 }
 
 void PressureEqualizer::process_layer(const std::string &gcode)
@@ -274,9 +282,9 @@ static inline int parse_int(const char *&line)
 
 // Internal linkage: this three-argument form is local to the parser and is not the
 // LocalesUtils overload every other caller in the tree uses.
-static float string_to_float_decimal_point(const char *line, const size_t str_len, size_t *pos)
+static double string_to_float_decimal_point(const char *line, const size_t str_len, size_t *pos)
 {
-    float out;
+    double out;
     size_t p = fast_float::from_chars(line, line + str_len, out).ptr - line;
     if (pos)
         *pos = p;
@@ -285,7 +293,7 @@ static float string_to_float_decimal_point(const char *line, const size_t str_le
 
 // Parse an int starting at the current position of a line.
 // If succeeded, the line pointer is advanced.
-static inline float parse_float(const char *&line, const size_t line_length)
+static inline double parse_float(const char *&line, const size_t line_length)
 {
     size_t endptr = 0;
     auto result = string_to_float_decimal_point(line, line_length, &endptr);
@@ -322,8 +330,8 @@ bool PressureEqualizer::process_line(const char *line, const char *line_end, GCo
     buf.raw[len] = 0;
     buf.raw_length = len;
 
-    memcpy(buf.pos_start, m_current_pos, sizeof(float) * 5);
-    memcpy(buf.pos_end, m_current_pos, sizeof(float) * 5);
+    memcpy(buf.pos_start, m_current_pos, sizeof(buf.pos_start));
+    memcpy(buf.pos_end, m_current_pos, sizeof(buf.pos_end));
     memset(buf.pos_provided, 0, 5);
 
     buf.volumetric_extrusion_rate = 0.f;
@@ -369,8 +377,8 @@ bool PressureEqualizer::process_line(const char *line, const char *line_end, GCo
         {
             // G0, G1: A FFF 3D printer does not make a difference between the two.
             buf.adjustable_flow = this->opened_extrude_set_speed_block;
-            float new_pos[5];
-            memcpy(new_pos, m_current_pos, sizeof(float) * 5);
+            double new_pos[5];
+            memcpy(new_pos, m_current_pos, sizeof(new_pos));
             bool changed[5] = {false, false, false, false, false};
             while (!is_eol(*line))
             {
@@ -433,7 +441,7 @@ bool PressureEqualizer::process_line(const char *line, const char *line_end, GCo
             if (changed[3])
             {
                 // Extrusion, retract or unretract.
-                float diff = new_pos[3] - m_current_pos[3];
+                float diff = float(new_pos[3] - m_current_pos[3]);
                 if (diff < 0)
                 {
                     buf.type = GCODELINETYPE_RETRACT;
@@ -453,13 +461,13 @@ bool PressureEqualizer::process_line(const char *line, const char *line_end, GCo
                     // Calculate the volumetric extrusion rate.
                     float diff[4];
                     for (size_t i = 0; i < 4; ++i)
-                        diff[i] = new_pos[i] - m_current_pos[i];
+                        diff[i] = float(new_pos[i] - m_current_pos[i]);
                     // volumetric extrusion rate = A_filament * F_xyz * L_e / L_xyz [mm^3/min]
                     float len2 = diff[0] * diff[0] + diff[1] * diff[1] + diff[2] * diff[2];
                     const float crossection =
                         m_filament_crossections[m_current_extruder < m_filament_crossections.size() ? m_current_extruder
                                                                                                     : 0];
-                    float rate = crossection * new_pos[4] * sqrt((diff[3] * diff[3]) / len2);
+                    float rate = crossection * float(new_pos[4]) * sqrt((diff[3] * diff[3]) / len2);
                     buf.volumetric_extrusion_rate = rate;
                     buf.volumetric_extrusion_rate_start = rate;
                     buf.volumetric_extrusion_rate_end = rate;
@@ -483,7 +491,7 @@ bool PressureEqualizer::process_line(const char *line, const char *line_end, GCo
                 // Moving without extrusion.
                 buf.type = GCODELINETYPE_MOVE;
             }
-            memcpy(m_current_pos, new_pos, sizeof(float) * 5);
+            memcpy(m_current_pos, new_pos, sizeof(m_current_pos));
             break;
         }
         case 92:
@@ -570,14 +578,14 @@ bool PressureEqualizer::process_line(const char *line, const char *line_end, GCo
     }
 
     buf.extruder_id = m_current_extruder;
-    memcpy(buf.pos_end, m_current_pos, sizeof(float) * 5);
+    memcpy(buf.pos_end, m_current_pos, sizeof(buf.pos_end));
 #ifdef PRESSURE_EQUALIZER_DEBUG
     ++line_idx;
 #endif
     return true;
 }
 
-void PressureEqualizer::GCodeLine::update_end_position(const float *position_end,
+void PressureEqualizer::GCodeLine::update_end_position(const double *position_end,
                                                        const bool *position_provided_original)
 {
     assert(position_end != nullptr);
@@ -591,7 +599,7 @@ void PressureEqualizer::GCodeLine::update_end_position(const float *position_end
     }
 }
 
-void PressureEqualizer::GCodeLine::update_end_position(const float *position_start, const float *position_end,
+void PressureEqualizer::GCodeLine::update_end_position(const double *position_start, const double *position_end,
                                                        const float t, const bool *position_provided_original)
 {
     assert(position_start != nullptr && position_end != nullptr);
@@ -631,7 +639,7 @@ void PressureEqualizer::output_gcode_line(const size_t line_idx)
     if (std::abs(feedrate_avg - line.pos_end[4]) <= min_emitted_feedrate_change)
     {
         // The average feedrate is close to the original feedrate, so we emit the line with the original feedrate.
-        push_line_to_output(line_idx, line.pos_end[4], comment);
+        push_line_to_output(line_idx, line.feedrate(), comment);
     }
     else if (auto nSegments = size_t(ceil(l / max_segment_length)); nSegments == 1)
     { // Just update this segment.
@@ -670,11 +678,11 @@ void PressureEqualizer::output_gcode_line(const size_t line_idx)
                 nSegments = size_t(ceil(l_acc / max_segment_length));
         }
 
-        float pos_start[5];
-        float pos_end[5];
-        float pos_end2[4];
-        memcpy(pos_start, line.pos_start, sizeof(float) * 5);
-        memcpy(pos_end, line.pos_end, sizeof(float) * 5);
+        double pos_start[5];
+        double pos_end[5];
+        double pos_end2[4];
+        memcpy(pos_start, line.pos_start, sizeof(pos_start));
+        memcpy(pos_end, line.pos_end, sizeof(pos_end));
 
         bool pos_provided_original[5];
         memcpy(pos_provided_original, line.pos_provided, sizeof(bool) * 5);
@@ -684,7 +692,7 @@ void PressureEqualizer::output_gcode_line(const size_t line_idx)
             if (accelerating)
             {
                 // Prepare the final steady feed rate segment.
-                memcpy(pos_end2, pos_end, sizeof(float) * 4);
+                memcpy(pos_end2, pos_end, sizeof(pos_end2));
                 float t = l_acc / l;
                 for (int i = 0; i < 4; ++i)
                 {
@@ -696,13 +704,13 @@ void PressureEqualizer::output_gcode_line(const size_t line_idx)
                 // Emit the steady feed rate segment.
                 const float t = l_steady / l;
                 line.update_end_position(pos_start, pos_end, t, pos_provided_original);
-                push_line_to_output(line_idx, pos_start[4], comment);
+                push_line_to_output(line_idx, float(pos_start[4]), comment);
                 comment = nullptr;
 
-                float new_pos_start_feedrate = pos_start[4];
+                const double new_pos_start_feedrate = pos_start[4];
 
-                memcpy(line.pos_start, line.pos_end, sizeof(float) * 5);
-                memcpy(pos_start, line.pos_end, sizeof(float) * 5);
+                memcpy(line.pos_start, line.pos_end, sizeof(line.pos_start));
+                memcpy(pos_start, line.pos_end, sizeof(pos_start));
 
                 line.pos_start[4] = new_pos_start_feedrate;
                 pos_start[4] = new_pos_start_feedrate;
@@ -717,21 +725,22 @@ void PressureEqualizer::output_gcode_line(const size_t line_idx)
 
             // Interpolate the feed rate at the center of the segment.
             push_line_to_output(line_idx,
-                                pos_start[4] + (pos_end[4] - pos_start[4]) * (float(i) - 0.5f) / float(nSegments),
+                                float(pos_start[4] +
+                                      (pos_end[4] - pos_start[4]) * (float(i) - 0.5f) / float(nSegments)),
                                 comment);
             comment = nullptr;
-            memcpy(line.pos_start, line.pos_end, sizeof(float) * 5);
+            memcpy(line.pos_start, line.pos_end, sizeof(line.pos_start));
         }
 
         if (l_steady > 0.f && accelerating)
         {
             line.update_end_position(pos_end2, pos_provided_original);
-            push_line_to_output(line_idx, pos_end[4], comment);
+            push_line_to_output(line_idx, float(pos_end[4]), comment);
         }
         else
         {
             line.update_end_position(pos_end, pos_provided_original);
-            push_line_to_output(line_idx, pos_end[4], comment);
+            push_line_to_output(line_idx, float(pos_end[4]), comment);
         }
     }
 }

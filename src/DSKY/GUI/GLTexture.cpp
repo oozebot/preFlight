@@ -4,6 +4,7 @@
 ///|/ preFlight is based on PrusaSlicer and released under AGPLv3 or higher
 ///|/
 #include "luminary/core/Prelude.hpp"
+#include "luminary/platform/concurrency/Thread.hpp"
 #include "GLTexture.hpp"
 
 #include "3DScene.hpp"
@@ -60,10 +61,7 @@ void GLTexture::Compressor::start_compressing()
     assert(m_abort_compressing == false);
     assert(m_num_levels_compressed == 0);
     if (!m_levels.empty())
-    {
-        std::thread thrd(&GLTexture::Compressor::compress, this);
-        m_thread = std::move(thrd);
-    }
+        m_thread = start_thread("pf_compress", [this]() { compress(); });
 }
 
 bool GLTexture::Compressor::unsent_compressed_data_available() const

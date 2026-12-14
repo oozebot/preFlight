@@ -1730,7 +1730,7 @@ void ViewerImpl::draw_segment_list(unsigned int segments_tex_id, unsigned int se
         return;
 
     std::array<int, 4> curr_bound_texture = {0, 0, 0, 0};
-    for (int i = 0; i < curr_bound_texture.size(); ++i)
+    for (int i = 0; size_t(i) < curr_bound_texture.size(); ++i)
     {
         glsafe(glActiveTexture(GL_TEXTURE0 + i));
         glsafe(glGetIntegerv(GL_TEXTURE_BINDING_BUFFER, &curr_bound_texture[i]));
@@ -1761,7 +1761,7 @@ void ViewerImpl::draw_segment_list(unsigned int segments_tex_id, unsigned int se
     if (clipping && !curr_clip_distance)
         glsafe(glDisable(GL_CLIP_DISTANCE0));
 
-    for (int i = 0; i < curr_bound_texture.size(); ++i)
+    for (int i = 0; size_t(i) < curr_bound_texture.size(); ++i)
     {
         glsafe(glActiveTexture(GL_TEXTURE0 + i));
         glsafe(glBindTexture(GL_TEXTURE_BUFFER, curr_bound_texture[i]));
@@ -3633,7 +3633,7 @@ void ViewerImpl::render_options(const Mat4x4 &view_matrix, const Mat4x4 &project
     glsafe(glEnable(GL_CULL_FACE));
 
     std::array<int, 4> curr_bound_texture = {0, 0, 0, 0};
-    for (int i = 0; i < curr_bound_texture.size(); ++i)
+    for (int i = 0; size_t(i) < curr_bound_texture.size(); ++i)
     {
         glsafe(glActiveTexture(GL_TEXTURE0 + i));
         glsafe(glGetIntegerv(GL_TEXTURE_BINDING_BUFFER, &curr_bound_texture[i]));
@@ -3668,7 +3668,7 @@ void ViewerImpl::render_options(const Mat4x4 &view_matrix, const Mat4x4 &project
         glsafe(glDisable(GL_CULL_FACE));
 
     glsafe(glUseProgram(curr_shader));
-    for (int i = 0; i < curr_bound_texture.size(); ++i)
+    for (int i = 0; size_t(i) < curr_bound_texture.size(); ++i)
     {
         glsafe(glActiveTexture(GL_TEXTURE0 + i));
         glsafe(glBindTexture(GL_TEXTURE_BUFFER, curr_bound_texture[i]));

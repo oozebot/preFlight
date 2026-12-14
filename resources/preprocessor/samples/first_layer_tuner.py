@@ -1,3 +1,7 @@
+#/|/ Copyright (c) preFlight 2025+ oozeBot, LLC
+#/|/
+#/|/ Released under AGPLv3 or higher
+#/|/
 """Fine-tune first layer behavior beyond what slicer settings offer.
 
 Sample script - adjust the ramp and role factors for your bed surface

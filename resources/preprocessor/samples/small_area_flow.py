@@ -1,3 +1,7 @@
+#/|/ Copyright (c) preFlight 2025+ oozeBot, LLC
+#/|/
+#/|/ Released under AGPLv3 or higher
+#/|/
 """Small area flow compensation - reduce over-extrusion in tight features.
 
 Sample script - adjust the thresholds and flow factors for your hotend

@@ -283,9 +283,11 @@ using Perimeters = std::vector<Perimeter>;
 namespace Luminary
 {
 
+// Append the wall paths of Arachne lines. min_bead_width is the generator's minimum bead width
+// (scaled): a path that prints at that width keeps the bead it was built with.
 void extrusion_paths_append(ExtrusionPaths &dst, const ClipperZUtils::ZPaths &extrusion_paths, const ExtrusionRole role,
-                            const Flow &flow, uint32_t perimeter_index);
+                            const Flow &flow, uint32_t perimeter_index, coord_t min_bead_width);
 void extrusion_paths_append(ExtrusionPaths &dst, const Arachne::ExtrusionLine &extrusion, const ExtrusionRole role,
-                            const Flow &flow, uint32_t perimeter_index);
+                            const Flow &flow, uint32_t perimeter_index, coord_t min_bead_width);
 
 } // namespace Luminary

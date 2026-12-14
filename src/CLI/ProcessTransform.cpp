@@ -35,6 +35,11 @@ namespace Luminary::CLI
 
 bool process_transform(Data &cli, const DynamicPrintConfig &print_config, std::vector<Model> &models)
 {
+    // A calibration's body stands where the builder put it: every transform was refused with --calibration, and the
+    // lift onto the bed below is not applied to it either
+    if (cli.input_config.has("calibration"))
+        return true;
+
     DynamicPrintConfig &transform = cli.transform_config;
     DynamicPrintConfig &actions = cli.actions_config;
 
@@ -51,8 +56,8 @@ bool process_transform(Data &cli, const DynamicPrintConfig &print_config, std::v
         for (auto &model : models)
             for (ModelObject *o : model.objects)
                 m.add_object(*o);
-        // Rearrange instances unless --dont-arrange is supplied
-        if (!transform.has("dont_arrange") && !transform.opt_bool("dont_arrange"))
+        // Rearrange instances unless --dont-arrange is supplied. The option is read only when it is present.
+        if (!transform.has("dont_arrange") || !transform.opt_bool("dont_arrange"))
         {
             m.add_default_instances();
             if (actions.has("slice"))
